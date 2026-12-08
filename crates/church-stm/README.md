@@ -25,3 +25,7 @@ transaction. They are ports of the Kotlin helpers in [arrow-resilience-kit](http
 **Rules:** the closure may run several times and must have no effects of its own (no printing, no sending): do those after `atomically` returns.
 **Cost:** validated commits are installed one at a time under a lock (the scheme of TL2); reads run in parallel. Fine for control state, not for a hot loop.
 **Checked** with stress tests, a model-based property test, a fuzz target and loom (exhaustive interleavings). `unsafe` is forbidden.
+
+## License
+
+MIT OR Apache-2.0, at your option.
