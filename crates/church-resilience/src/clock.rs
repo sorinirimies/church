@@ -38,6 +38,25 @@ impl Clock for SystemClock {
     }
 }
 
+/// The wall clock: milliseconds since the Unix epoch. For state shared between processes (a distributed limiter or breaker), where every instance must agree what time it
+/// is; the instances' clocks must be synchronised (NTP) to within the windows they use.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpochClock;
+
+impl Clock for EpochClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// [`EpochClock`], ready to share.
+#[must_use]
+pub fn epoch_clock() -> SharedClock {
+    Arc::new(EpochClock)
+}
+
 /// A clock you move by hand, for tests: shared between clones.
 #[derive(Debug, Clone, Default)]
 pub struct ManualClock {

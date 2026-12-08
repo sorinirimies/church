@@ -21,6 +21,7 @@ mod hedge;
 mod policy;
 mod rate_limiter;
 mod retry;
+mod shared_state;
 mod sliding_window;
 mod time_limiter;
 
@@ -31,7 +32,9 @@ pub use cache::{
     LoadingCache,
 };
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
-pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
+pub use clock::{
+    Clock, EpochClock, ManualClock, SharedClock, SystemClock, epoch_clock, system_clock,
+};
 pub use failover::{
     AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
     FailoverExhausted, FailoverRegistry, HealthProbe, ProviderStatistics,
@@ -40,6 +43,10 @@ pub use hedge::{Hedge, HedgeConfig};
 pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
 pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};
+pub use shared_state::{
+    DistributedCircuitBreaker, DistributedRateLimiter, InMemorySharedStateStore, OnStoreError,
+    SharedStateStore,
+};
 pub use sliding_window::{
     SlidingWindowCircuitBreaker, SlidingWindowConfig, SlidingWindowStatistics,
 };
