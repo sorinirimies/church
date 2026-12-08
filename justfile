@@ -65,6 +65,10 @@ clippy:
 test-all-nu: test test-nu
     @echo "✅ All Rust and Nu tests passed!"
 
+# Fail when line coverage of the workspace is below 95 % (needs cargo-llvm-cov)
+coverage-check:
+    cargo llvm-cov --workspace --all-features --fail-under-lines 95
+
 # Line coverage (needs cargo-llvm-cov); writes target/llvm-cov/html
 coverage:
     cargo llvm-cov --workspace --html
@@ -208,7 +212,7 @@ validate-tag version:
 release-preview: _check-git-cliff
     @print $"Current version: (nu scripts/version.nu)\n"
     @git-cliff --unreleased
-    @echo "Ships: church-stm (crates.io, docs on docs.rs)"
+    @echo "Ships: church-stm, church-resilience, church-saga (crates.io, in that order; docs on docs.rs)"
 
 # Everything in check-all plus a release build and the docs
 check-release: check-all build-release doc

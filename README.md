@@ -15,6 +15,17 @@ compose. A workspace, one crate per idea, only where Rust does not already have 
 | [`church-resilience`](crates/church-resilience) | Bulkhead, adaptive limiter, rate limiter, circuit breaker, time limiter, retry with a budget and hedged requests, composable as policies, on STM (the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit)) | usable, 0.1 |
 | [`church-saga`](crates/church-saga) | Sagas: a typed chain of steps with compensations, undone newest first when a later step fails | usable, 0.1 |
 
+## Install
+
+```
+cargo add church-stm           # software transactional memory
+cargo add church-resilience    # needs church-stm (pulled in) and tokio
+cargo add church-saga          # no dependencies
+```
+
+Rust **1.93** or newer (`church-resilience` composes generic async policies, which older compilers reject: rust-lang/rust#100013). `unsafe` is forbidden in every crate.
+Licensed MIT OR Apache-2.0.
+
 ## `church-stm` in a minute
 
 ```rust
@@ -54,6 +65,20 @@ An STM transaction costs **8 to 25 times** what a short critical section under a
 several variables changing together without ordering locks, waiting on a condition without polling (`retry`), and composing two operations into one (`or_else`). It is for the control
 state of a program (admission, queues, state machines), **not** for a hot inner loop. Commits lock only the variables they write, so transactions on different variables run in parallel;
 a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock.
+
+## How it is checked
+
+- **Tests:** unit, integration and doc tests for every crate; the patterns are driven with a hand-moved clock (`ManualClock`) or paused tokio time, so no test sleeps
+  to make time pass and the timing assertions are exact.
+- **Coverage:** about **98 % of lines and 99 % of functions** (`cargo llvm-cov`); `just coverage-check` fails below 95 %. The few uncovered lines are branches that cannot be reached
+  by construction (a variable of the wrong type under one id).
+- **Concurrency:** stress tests, a model-based property test, a fuzz target, and [loom](https://github.com/tokio-rs/loom) models of the STM core that explore every interleaving of
+  the small cases; deliberately breaking the wake-up or the read validation makes them fail.
+- **Gate:** formatting, clippy with `-D warnings` and the `unwrap`/`missing_docs` lints, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub
+  and Gitea.
+- **Not measured:** the resilience patterns have no benchmark; the STM benchmark is one workload on one machine.
+
+Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
 
 ## Development
 

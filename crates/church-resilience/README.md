@@ -1,5 +1,9 @@
 # church-resilience
 
+```
+cargo add church-resilience
+```
+
 Composable resilience for async Rust, built on software transactional memory ([`church-stm`](../church-stm)): bulkhead, adaptive limiter, rate limiter, circuit breaker,
 time limiter, retry with a budget, and hedged requests. Ported from [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit).
 

@@ -1,5 +1,9 @@
 # church-stm
 
+```
+cargo add church-stm
+```
+
 Software transactional memory for Rust: `TVar`, `atomically`, `retry` and `or_else`, for plain threads and for async code.
 
 ```rust

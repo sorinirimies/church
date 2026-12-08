@@ -311,3 +311,13 @@ async fn a_cart_checkout_across_three_services_ends_done_or_undone() {
         "the failed checkout changed nothing"
     );
 }
+
+#[test]
+fn a_saga_can_be_printed_without_its_steps_types_being_debug() {
+    let saga = Saga::start(
+        "a",
+        |()| async { Ok::<u32, String>(1) },
+        |_| async { Ok(()) },
+    );
+    assert!(format!("{saga:?}").contains("Saga"));
+}

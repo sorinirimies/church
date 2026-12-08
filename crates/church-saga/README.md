@@ -1,5 +1,9 @@
 # church-saga
 
+```
+cargo add church-saga
+```
+
 Sagas for async Rust: a typed chain of steps, each with a **compensation** that undoes it. If a step fails, the compensations of the steps that already succeeded run,
 newest first, so an operation across services that cannot share a transaction ends either done or undone.
 

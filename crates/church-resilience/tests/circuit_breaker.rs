@@ -241,3 +241,54 @@ async fn trip_and_reset_work_by_hand_and_a_dropped_trial_gives_its_slot_back() {
         "the cancelled trial freed its slot and counted as neither success nor failure"
     );
 }
+
+#[tokio::test]
+async fn a_call_admitted_while_closed_that_succeeds_after_the_breaker_opened_does_not_close_it() {
+    let (b, _) = breaker(1, 1, 1);
+    let gate = Arc::new(Notify::new());
+    let (b2, g2) = (b.clone(), Arc::clone(&gate));
+    let slow = tokio::spawn(async move {
+        b2.execute(move || {
+            let g = Arc::clone(&g2);
+            async move {
+                g.notified().await;
+                Ok::<u32, Rejected<String>>(1)
+            }
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // meanwhile the dependency fails for others and the breaker opens
+    let _ = fail(&b).await;
+    assert_eq!(b.state(), CircuitState::Open);
+    gate.notify_waiters();
+    assert_eq!(
+        slow.await.unwrap(),
+        Ok(1),
+        "its own result is returned to it"
+    );
+    assert_eq!(
+        b.state(),
+        CircuitState::Open,
+        "a success from before the breaker opened is not evidence that it has recovered"
+    );
+}
+
+#[tokio::test]
+async fn a_trial_that_is_refused_by_an_inner_policy_frees_its_slot_without_counting_either_way() {
+    let (b, clock) = breaker(1, 1, 1);
+    let _ = fail(&b).await;
+    clock.advance_ms(10_000);
+    let refused: Result<(), _> = b.execute(|| async { Err(Rejected::<String>::Full) }).await;
+    assert_eq!(refused, Err(Rejected::Full));
+    assert_eq!(
+        b.state(),
+        CircuitState::HalfOpen,
+        "neither a success nor a failure of the dependency"
+    );
+    assert!(
+        ok(&b).await.is_ok(),
+        "the trial slot was given back, and a real success closes it"
+    );
+    assert_eq!(b.state(), CircuitState::Closed);
+}

@@ -136,3 +136,14 @@ async fn a_time_limiter_around_a_hedge_bounds_the_whole_thing() {
         .await;
     assert_eq!(r, Err(Rejected::TimedOut));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_early_failure_does_not_end_the_call_while_a_slower_attempt_is_still_running() {
+    let calls = Arc::new(AtomicU32::new(0));
+    // attempt 0 is slow and would succeed at 500 ms; the hedge at 100 ms fails at once: the slow one is still the answer
+    let r = hedge(100, 1)
+        .execute(timed(vec![500, 0], &calls, vec![false, true]))
+        .await;
+    assert_eq!(r, Ok(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
