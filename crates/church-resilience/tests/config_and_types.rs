@@ -166,6 +166,7 @@ async fn a_retry_never_waits_longer_than_its_maximum_delay() {
         base: Duration::from_millis(50),
         factor: 10.0,
         max_delay: Duration::from_millis(60),
+        jitter: 0.0,
     };
     let started = std::time::Instant::now();
     let r: Out<u32> = Retry::new(cfg)

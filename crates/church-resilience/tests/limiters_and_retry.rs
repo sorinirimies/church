@@ -197,6 +197,7 @@ fn quick(retries: u32) -> RetryConfig {
         base: Duration::from_millis(1),
         factor: 2.0,
         max_delay: Duration::from_millis(10),
+        jitter: 0.0,
     }
 }
 
@@ -287,4 +288,44 @@ async fn retry_wraps_a_limiter_so_each_retry_goes_through_it_again() {
         3,
         "every attempt was admitted by the limiter"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_schedule_can_drive_a_retry_and_a_waiting_budget_ends_it() {
+    use church_schedule::Schedule;
+    // Fibonacci delays, 10 ms base: 10, 10, 20, 30...; a budget of 45 ms of waiting allows the first three
+    let schedule = Schedule::fibonacci(Duration::from_millis(10)).within(Duration::from_millis(45));
+    let calls = Arc::new(AtomicU32::new(0));
+    let start = tokio::time::Instant::now();
+    let r = Retry::with_schedule(schedule)
+        .execute(flaky(100, &calls))
+        .await;
+    assert_eq!(r, Err(Rejected::Failed("attempt 3".into())));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "three retries fit the budget"
+    );
+    assert_eq!(start.elapsed(), Duration::from_millis(40), "10 + 10 + 20");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_config_describes_a_capped_exponential_schedule_and_jitter_stays_in_its_band() {
+    let cfg = RetryConfig {
+        retries: 4,
+        base: Duration::from_millis(100),
+        factor: 2.0,
+        max_delay: Duration::from_millis(250),
+        jitter: 0.1,
+    };
+    let mut step = cfg.schedule().start();
+    let delays: Vec<_> = (0..5).map(|_| step(&())).collect();
+    for (d, nominal) in delays.iter().zip([100u64, 200, 250, 250]) {
+        let d = d.expect("a retry").as_millis() as u64;
+        assert!(
+            d >= nominal * 9 / 10 && d <= nominal * 11 / 10,
+            "{d} ms is within 10 % of {nominal}"
+        );
+    }
+    assert_eq!(delays[4], None, "four retries");
 }

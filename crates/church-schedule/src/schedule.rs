@@ -1,0 +1,254 @@
+//! The schedule algebra: a recipe that, given what just happened (`I`), says how long to wait before trying again, or that it is done.
+//!
+//! A [`Schedule`] is a *recipe*: it holds no state, so one schedule can drive any number of runs. [`Schedule::start`] makes the state of one run (how many
+//! steps so far, the current delay) as a [`Stepper`]: call it with the input of each round; `Some(delay)` means go again after that long, `None` means stop.
+//!
+//! Combine them: `exponential(..).jittered(0.1).and(recurs(5))` is "exponential backoff with 10 % jitter, at most 5 retries".
+
+use crate::rng::Rng;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The state of one run of a schedule: given the input of a round, the delay before the next round, or `None` to stop.
+pub type Stepper<I> = Box<dyn FnMut(&I) -> Option<Duration> + Send>;
+
+/// A recipe for delays between rounds. `I` is what a round produced (the error of a failed attempt for a retry, the value for a repeat).
+pub struct Schedule<I> {
+    make: Arc<dyn Fn() -> Stepper<I> + Send + Sync>,
+}
+
+impl<I> Clone for Schedule<I> {
+    fn clone(&self) -> Self {
+        Self {
+            make: Arc::clone(&self.make),
+        }
+    }
+}
+
+impl<I> std::fmt::Debug for Schedule<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Schedule").finish_non_exhaustive()
+    }
+}
+
+/// `base * factor^n`, saturating at the largest duration instead of overflowing or panicking.
+fn scaled(base: Duration, factor: f64, n: u32) -> Duration {
+    let exponent = i32::try_from(n).unwrap_or(i32::MAX);
+    Duration::try_from_secs_f64(base.as_secs_f64() * factor.powi(exponent)).unwrap_or(Duration::MAX)
+}
+
+fn sane_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    }
+}
+
+impl<I: 'static> Schedule<I> {
+    /// A schedule from a function that makes the state of one run.
+    pub fn from_fn(make: impl Fn() -> Stepper<I> + Send + Sync + 'static) -> Self {
+        Self {
+            make: Arc::new(make),
+        }
+    }
+
+    /// The state of one run: a fresh stepper, starting from the beginning.
+    pub fn start(&self) -> Stepper<I> {
+        (self.make)()
+    }
+
+    /// Go again immediately, `n` times, then stop. As a retry schedule this means `n` retries.
+    #[must_use]
+    pub fn recurs(n: u32) -> Self {
+        Self::from_fn(move || {
+            let mut done = 0;
+            Box::new(move |_| {
+                if done < n {
+                    done += 1;
+                    Some(Duration::ZERO)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Go again immediately, for ever.
+    #[must_use]
+    pub fn forever() -> Self {
+        Self::from_fn(|| Box::new(|_| Some(Duration::ZERO)))
+    }
+
+    /// Always the same delay, for ever (stop it with [`and`](Self::and) [`recurs`](Self::recurs) or [`take`](Self::take)).
+    #[must_use]
+    pub fn constant(delay: Duration) -> Self {
+        Self::from_fn(move || Box::new(move |_| Some(delay)))
+    }
+
+    /// `base`, `2 * base`, `3 * base`, ...
+    #[must_use]
+    pub fn linear(base: Duration) -> Self {
+        Self::from_fn(move || {
+            let mut n = 0u32;
+            Box::new(move |_| {
+                n = n.saturating_add(1);
+                Some(base.saturating_mul(n))
+            })
+        })
+    }
+
+    /// `base`, `base * factor`, `base * factor^2`, ... A `factor` that is not a positive number counts as 1 (a constant delay).
+    #[must_use]
+    pub fn exponential(base: Duration, factor: f64) -> Self {
+        let factor = sane_factor(factor);
+        Self::from_fn(move || {
+            let mut n = 0u32;
+            Box::new(move |_| {
+                let d = scaled(base, factor, n);
+                n = n.saturating_add(1);
+                Some(d)
+            })
+        })
+    }
+
+    /// `base * 1`, `base * 1`, `base * 2`, `base * 3`, `base * 5`, ...
+    #[must_use]
+    pub fn fibonacci(base: Duration) -> Self {
+        Self::from_fn(move || {
+            let (mut a, mut b) = (1u64, 1u64);
+            Box::new(move |_| {
+                let d = base.saturating_mul(u32::try_from(a).unwrap_or(u32::MAX));
+                let next = a.saturating_add(b);
+                a = b;
+                b = next;
+                Some(d)
+            })
+        })
+    }
+
+    /// Both schedules must want another round; the delay is the longer of the two. Both advance every round, so their counts stay in step.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self::from_fn(move || {
+            let (mut x, mut y) = (self.start(), other.start());
+            Box::new(move |i| match (x(i), y(i)) {
+                (Some(p), Some(q)) => Some(p.max(q)),
+                _ => None,
+            })
+        })
+    }
+
+    /// Either schedule may want another round; the delay is the shorter of the ones that do. Stops when both have stopped.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        Self::from_fn(move || {
+            let (mut x, mut y) = (self.start(), other.start());
+            Box::new(move |i| match (x(i), y(i)) {
+                (Some(p), Some(q)) => Some(p.min(q)),
+                (Some(p), None) | (None, Some(p)) => Some(p),
+                (None, None) => None,
+            })
+        })
+    }
+
+    /// At most `n` more rounds: shorthand for `.and(Schedule::recurs(n))`.
+    #[must_use]
+    pub fn take(self, n: u32) -> Self {
+        self.and(Self::recurs(n))
+    }
+
+    /// Spread each delay by up to `factor` either way (0.1 is plus or minus 10 %) so that many clients that failed together do not retry together. The random
+    /// numbers are different every run; use [`jittered_seeded`](Self::jittered_seeded) for a repeatable sequence.
+    #[must_use]
+    pub fn jittered(self, factor: f64) -> Self {
+        self.jitter_with(factor, None)
+    }
+
+    /// [`jittered`](Self::jittered) with a fixed seed: every run of the schedule jitters the same way.
+    #[must_use]
+    pub fn jittered_seeded(self, factor: f64, seed: u64) -> Self {
+        self.jitter_with(factor, Some(seed))
+    }
+
+    fn jitter_with(self, factor: f64, seed: Option<u64>) -> Self {
+        let factor = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let mut rng = seed.map_or_else(Rng::from_entropy, Rng::seeded);
+            Box::new(move |i| {
+                inner(i).map(|d| {
+                    let spread = rng.next_f64().mul_add(2.0 * factor, -factor);
+                    d.mul_f64(1.0 + spread)
+                })
+            })
+        })
+    }
+
+    /// No delay longer than `max`.
+    #[must_use]
+    pub fn capped(self, max: Duration) -> Self {
+        self.map_delay(move |d| d.min(max))
+    }
+
+    /// Change every delay with `f`.
+    #[must_use]
+    pub fn map_delay(self, f: impl Fn(Duration) -> Duration + Send + Sync + 'static) -> Self {
+        let f = Arc::new(f);
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let f = Arc::clone(&f);
+            Box::new(move |i| inner(i).map(|d| f(d)))
+        })
+    }
+
+    /// Keep going only while `keep` holds for what the last round produced; the first input it rejects ends the schedule.
+    #[must_use]
+    pub fn while_input(self, keep: impl Fn(&I) -> bool + Send + Sync + 'static) -> Self {
+        let keep = Arc::new(keep);
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let keep = Arc::clone(&keep);
+            Box::new(move |i| if keep(i) { inner(i) } else { None })
+        })
+    }
+
+    /// Stop as soon as `done` holds for what the last round produced.
+    #[must_use]
+    pub fn until_input(self, done: impl Fn(&I) -> bool + Send + Sync + 'static) -> Self {
+        self.while_input(move |i| !done(i))
+    }
+
+    /// Let `choose` set the delay from what the last round produced; where it answers `None` the schedule's own delay is used. Lets a server's own
+    /// `Retry-After` win over the backoff.
+    #[must_use]
+    pub fn delay_from_input(
+        self,
+        choose: impl Fn(&I) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        let choose = Arc::new(choose);
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let choose = Arc::clone(&choose);
+            Box::new(move |i| inner(i).map(|d| choose(i).unwrap_or(d)))
+        })
+    }
+
+    /// Stop once the delays handed out add up to more than `budget`: a retry that may spend at most this long waiting.
+    #[must_use]
+    pub fn within(self, budget: Duration) -> Self {
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let mut spent = Duration::ZERO;
+            Box::new(move |i| {
+                let d = inner(i)?;
+                spent = spent.saturating_add(d);
+                (spent <= budget).then_some(d)
+            })
+        })
+    }
+}

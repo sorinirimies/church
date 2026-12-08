@@ -2,6 +2,7 @@
 //! `retryWithExponentialBackoff`.
 
 use crate::policy::{Policy, Rejected};
+use church_schedule::Schedule;
 use church_stm::TVar;
 use std::future::Future;
 use std::sync::Arc;
@@ -85,7 +86,7 @@ impl RetryBudget {
     }
 }
 
-/// Settings of a [`Retry`].
+/// Settings of a [`Retry`] with exponential backoff.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RetryConfig {
     /// Retries after the first attempt.
@@ -96,6 +97,8 @@ pub struct RetryConfig {
     pub factor: f64,
     /// The longest wait.
     pub max_delay: Duration,
+    /// Each wait is spread by up to this fraction either way (0.1 is plus or minus 10 %) so that many callers that failed together do not retry together. 0 turns it off.
+    pub jitter: f64,
 }
 
 impl Default for RetryConfig {
@@ -105,24 +108,42 @@ impl Default for RetryConfig {
             base: Duration::from_millis(200),
             factor: 2.0,
             max_delay: Duration::from_secs(30),
+            jitter: 0.1,
         }
     }
 }
 
-/// Retries a failed call with exponential backoff, optionally paying each retry from a [`RetryBudget`]. Only the operation's own failures (and timeouts) are retried:
-/// a refusal from another policy (a full bulkhead, an open circuit) is returned at once, since retrying it cannot help.
+impl RetryConfig {
+    /// The schedule these settings describe: exponential, capped, jittered, at most `retries` retries.
+    #[must_use]
+    pub fn schedule(&self) -> Schedule<()> {
+        Schedule::exponential(self.base, self.factor)
+            .capped(self.max_delay)
+            .jittered(self.jitter)
+            .take(self.retries)
+    }
+}
+
+/// Retries a failed call after the delays of a [`Schedule`] (exponential backoff by default), optionally paying each retry from a [`RetryBudget`]. Only the operation's
+/// own failures (and timeouts) are retried: a refusal from another policy (a full bulkhead, an open circuit) is returned at once, since retrying it cannot help.
 #[derive(Debug, Clone)]
 pub struct Retry {
-    config: RetryConfig,
+    schedule: Schedule<()>,
     budget: Option<RetryBudget>,
 }
 
 impl Retry {
-    /// A retry policy.
+    /// Exponential backoff as `config` says.
     #[must_use]
     pub fn new(config: RetryConfig) -> Self {
+        Self::with_schedule(config.schedule())
+    }
+
+    /// Retry as often and as slowly as `schedule` says: any schedule (constant, Fibonacci, a time budget, a combination).
+    #[must_use]
+    pub fn with_schedule(schedule: Schedule<()>) -> Self {
         Self {
-            config,
+            schedule,
             budget: None,
         }
     }
@@ -132,15 +153,6 @@ impl Retry {
     pub fn with_budget(mut self, budget: RetryBudget) -> Self {
         self.budget = Some(budget);
         self
-    }
-
-    fn delay(&self, attempt: u32) -> Duration {
-        let c = self.config;
-        let scaled = c.base.as_secs_f64()
-            * c.factor
-                .max(1.0)
-                .powi(i32::try_from(attempt).unwrap_or(i32::MAX));
-        Duration::from_secs_f64(scaled.min(c.max_delay.as_secs_f64()).max(0.0))
     }
 }
 
@@ -156,7 +168,7 @@ impl Policy for Retry {
         E: Send + Sync + 'a,
     {
         async move {
-            let mut attempt = 0;
+            let mut step = self.schedule.start();
             loop {
                 match op().await {
                     Ok(v) => {
@@ -165,17 +177,17 @@ impl Policy for Retry {
                         }
                         return Ok(v);
                     }
-                    Err(e @ (Rejected::Failed(_) | Rejected::TimedOut))
-                        if attempt < self.config.retries =>
-                    {
+                    Err(e @ (Rejected::Failed(_) | Rejected::TimedOut)) => {
+                        let Some(delay) = step(&()) else {
+                            return Err(e);
+                        };
                         if let Some(b) = &self.budget
                             && !b.try_withdraw()
                         {
                             // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
                             return Err(e);
                         }
-                        tokio::time::sleep(self.delay(attempt)).await;
-                        attempt += 1;
+                        tokio::time::sleep(delay).await;
                     }
                     Err(e) => return Err(e),
                 }

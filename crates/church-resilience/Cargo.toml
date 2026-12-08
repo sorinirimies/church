@@ -18,6 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 church-stm = { workspace = true }
+church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
 
 [dev-dependencies]

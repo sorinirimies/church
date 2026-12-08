@@ -1,0 +1,29 @@
+[package]
+name = "church-schedule"
+description = "Composable schedules (constant, linear, exponential, fibonacci, jitter, caps, and/or) and the retry and repeat runners built on them, for async Rust"
+readme = "README.md"
+documentation = "https://docs.rs/church-schedule"
+keywords = ["retry", "backoff", "schedule", "repeat", "async"]
+categories = ["asynchronous", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_schedule"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { workspace = true, features = ["time", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

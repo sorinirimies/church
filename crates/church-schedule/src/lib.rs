@@ -1,0 +1,37 @@
+//! Composable schedules and the retry and repeat runners built on them.
+//!
+//! A [`Schedule`] says how long to wait between rounds and when to stop; [`retry`] and [`repeat`] run an async operation under one. Because schedules combine
+//! (`exponential(..).jittered(0.1).and(recurs(5))`), the many named variants of retrying (constant, Fibonacci, capped, jittered, conditional) are one idea.
+//!
+//! ```
+//! use church_schedule::{Schedule, retry};
+//! use std::time::Duration;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! // up to 3 retries, waiting 1 ms, 2 ms, 4 ms, each spread by 10 %
+//! let schedule = Schedule::exponential(Duration::from_millis(1), 2.0).jittered(0.1).take(3);
+//! let mut calls = 0;
+//! let result: Result<u32, String> = retry(&schedule, || {
+//!     calls += 1;
+//!     let n = calls;
+//!     async move { if n < 3 { Err(format!("attempt {n} failed")) } else { Ok(n) } }
+//! })
+//! .await;
+//! assert_eq!(result, Ok(3));
+//! # }
+//! ```
+
+mod repeat;
+mod retry;
+mod rng;
+mod schedule;
+
+pub use repeat::{
+    ConditionNotMet, repeat, repeat_and_collect, repeat_or_else, repeat_until, repeat_while,
+    repeat_with_timeout,
+};
+pub use retry::{
+    Attempt, Retrier, RetryOutcome, retry, retry_if, retry_or_else, retry_with_history,
+};
+pub use schedule::{Schedule, Stepper};

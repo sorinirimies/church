@@ -212,7 +212,7 @@ validate-tag version:
 release-preview: _check-git-cliff
     @print $"Current version: (nu scripts/version.nu)\n"
     @git-cliff --unreleased
-    @echo "Ships: church-stm, church-resilience, church-saga (crates.io, in that order; docs on docs.rs)"
+    @echo "Ships: church-stm, church-schedule, church-resilience, church-saga (crates.io, in that order; docs on docs.rs)"
 
 # Everything in check-all plus a release build and the docs
 check-release: check-all build-release doc

@@ -1,0 +1,210 @@
+//! The schedule algebra: pure, so every delay is asserted exactly and nothing sleeps.
+
+use church_schedule::Schedule;
+use std::time::Duration;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// The delays a schedule hands out for `rounds` rounds with input `()`, stopping at the first `None`.
+fn delays(s: &Schedule<()>, rounds: usize) -> Vec<Option<Duration>> {
+    let mut step = s.start();
+    (0..rounds).map(|_| step(&())).collect()
+}
+
+fn some(v: &[u64]) -> Vec<Option<Duration>> {
+    v.iter().map(|n| Some(ms(*n))).collect()
+}
+
+#[test]
+fn the_basic_shapes_hand_out_the_delays_they_name() {
+    assert_eq!(delays(&Schedule::constant(ms(5)), 3), some(&[5, 5, 5]));
+    assert_eq!(
+        delays(&Schedule::linear(ms(10)), 4),
+        some(&[10, 20, 30, 40])
+    );
+    assert_eq!(
+        delays(&Schedule::exponential(ms(10), 2.0), 5),
+        some(&[10, 20, 40, 80, 160])
+    );
+    assert_eq!(
+        delays(&Schedule::exponential(ms(100), 1.5), 3),
+        some(&[100, 150, 225])
+    );
+    assert_eq!(
+        delays(&Schedule::fibonacci(ms(10)), 6),
+        some(&[10, 10, 20, 30, 50, 80])
+    );
+    assert_eq!(delays(&Schedule::<()>::forever(), 3), some(&[0, 0, 0]));
+}
+
+#[test]
+fn recurs_allows_exactly_n_more_rounds_and_then_stops_for_good() {
+    let d = delays(&Schedule::recurs(2), 5);
+    assert_eq!(
+        d,
+        vec![Some(Duration::ZERO), Some(Duration::ZERO), None, None, None]
+    );
+    assert_eq!(delays(&Schedule::recurs(0), 2), vec![None, None]);
+}
+
+#[test]
+fn a_schedule_is_a_recipe_so_every_run_starts_from_the_beginning() {
+    let s = Schedule::exponential(ms(1), 2.0).take(2);
+    assert_eq!(delays(&s, 3), vec![Some(ms(1)), Some(ms(2)), None]);
+    assert_eq!(
+        delays(&s, 3),
+        vec![Some(ms(1)), Some(ms(2)), None],
+        "no state leaks from the first run"
+    );
+    let copy = s.clone();
+    assert_eq!(delays(&copy, 1), vec![Some(ms(1))]);
+    assert_eq!(
+        delays(&s, 1),
+        vec![Some(ms(1))],
+        "a clone is the same recipe, and running one does not advance the other"
+    );
+}
+
+#[test]
+fn and_needs_both_and_takes_the_longer_delay_or_needs_either_and_takes_the_shorter() {
+    let slow = Schedule::constant(ms(100)).take(2);
+    let fast = Schedule::constant(ms(10)).take(4);
+    assert_eq!(
+        delays(&slow.clone().and(fast.clone()), 5),
+        vec![Some(ms(100)), Some(ms(100)), None, None, None],
+        "stops with the shorter run, waits the longer delay"
+    );
+    assert_eq!(
+        delays(&slow.or(fast), 6),
+        vec![
+            Some(ms(10)),
+            Some(ms(10)),
+            Some(ms(10)),
+            Some(ms(10)),
+            None,
+            None
+        ],
+        "the fast one outlives the slow one; the shorter delay wins while both run"
+    );
+}
+
+#[test]
+fn exponential_with_a_cap_levels_off_and_take_ends_it() {
+    let s = Schedule::exponential(ms(100), 2.0).capped(ms(500)).take(6);
+    assert_eq!(
+        delays(&s, 7),
+        vec![
+            Some(ms(100)),
+            Some(ms(200)),
+            Some(ms(400)),
+            Some(ms(500)),
+            Some(ms(500)),
+            Some(ms(500)),
+            None
+        ]
+    );
+}
+
+#[test]
+fn jitter_stays_within_its_band_and_a_seed_makes_it_repeatable() {
+    let base = Schedule::constant(ms(1_000)).take(200);
+    let a = base.clone().jittered_seeded(0.1, 42);
+    let first = delays(&a, 200);
+    assert!(
+        first
+            .iter()
+            .flatten()
+            .all(|d| *d >= ms(900) && *d <= ms(1_100)),
+        "plus or minus 10 %"
+    );
+    assert!(
+        first.iter().flatten().any(|d| *d != ms(1_000)),
+        "and it does vary"
+    );
+    assert_eq!(first, delays(&a, 200), "same seed, same jitter, every run");
+    assert_ne!(
+        first,
+        delays(&base.clone().jittered_seeded(0.1, 43), 200),
+        "another seed, another sequence"
+    );
+    // unseeded runs differ from each other
+    let free = base.jittered(0.1);
+    assert_ne!(delays(&free, 50), delays(&free, 50));
+    // a factor of 0 or an absurd one changes nothing or is clamped
+    assert_eq!(
+        delays(&Schedule::constant(ms(7)).jittered(0.0), 3),
+        some(&[7, 7, 7])
+    );
+    assert!(
+        delays(&Schedule::constant(ms(100)).jittered(50.0), 50)
+            .iter()
+            .flatten()
+            .all(|d| *d <= ms(200)),
+        "clamped to 100 %"
+    );
+    assert_eq!(
+        delays(&Schedule::constant(ms(7)).jittered(f64::NAN), 2),
+        some(&[7, 7])
+    );
+}
+
+#[test]
+fn nonsense_numbers_cannot_panic_or_overflow() {
+    for factor in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            delays(&Schedule::exponential(ms(5), factor), 3),
+            some(&[5, 5, 5]),
+            "{factor} counts as 1"
+        );
+    }
+    // enormous growth saturates instead of overflowing
+    let mut step = Schedule::<()>::exponential(Duration::from_secs(1), 1_000_000.0).start();
+    let last = (0..400).filter_map(|_| step(&())).last();
+    assert_eq!(last, Some(Duration::MAX));
+    let mut fib = Schedule::<()>::fibonacci(Duration::from_secs(1)).start();
+    assert!((0..300).all(|_| fib(&()).is_some()));
+    let mut lin = Schedule::<()>::linear(Duration::MAX).start();
+    assert_eq!(lin(&()), Some(Duration::MAX));
+}
+
+#[test]
+fn input_decides_when_to_stop_and_which_delay_to_use() {
+    let s: Schedule<u32> = Schedule::constant(ms(10)).while_input(|n| *n < 3);
+    let mut step = s.start();
+    assert_eq!(
+        (step(&1), step(&2), step(&3), step(&1)),
+        (Some(ms(10)), Some(ms(10)), None, Some(ms(10))),
+        "the input that fails the test ends that round only"
+    );
+    let u: Schedule<u32> = Schedule::constant(ms(10)).until_input(|n| *n == 0);
+    let mut step = u.start();
+    assert_eq!((step(&5), step(&0)), (Some(ms(10)), None));
+    // a server-supplied delay wins where there is one
+    let d: Schedule<u32> =
+        Schedule::constant(ms(10)).delay_from_input(|n| (*n >= 500).then(|| ms(u64::from(*n))));
+    let mut step = d.start();
+    assert_eq!((step(&503), step(&200)), (Some(ms(503)), Some(ms(10))));
+}
+
+#[test]
+fn map_delay_and_a_total_waiting_budget() {
+    assert_eq!(
+        delays(&Schedule::constant(ms(10)).map_delay(|d| d * 3).take(2), 3),
+        vec![Some(ms(30)), Some(ms(30)), None]
+    );
+    // delays of 100, 200, 400, 800 add up to 100, 300, 700, 1500: a budget of 700 allows three rounds
+    let s = Schedule::exponential(ms(100), 2.0).within(ms(700));
+    assert_eq!(
+        delays(&s, 5),
+        vec![Some(ms(100)), Some(ms(200)), Some(ms(400)), None, None]
+    );
+}
+
+#[test]
+fn debug_prints_without_needing_the_input_type_to_be_debug() {
+    struct Opaque;
+    let s: Schedule<Opaque> = Schedule::recurs(1);
+    assert!(format!("{s:?}").contains("Schedule"));
+}

@@ -1,0 +1,54 @@
+# church-schedule
+
+```
+cargo add church-schedule
+```
+
+Composable schedules and the retry and repeat runners built on them, for async Rust (tokio). A [`Schedule`] says how long to wait between rounds and when to stop; because
+schedules combine, the many named variants of retrying (constant, Fibonacci, capped, jittered, conditional, with a time budget) are one idea, not a function each. Ported from the
+retry and repeat functions of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), which are in turn wrappers over Arrow's `Schedule`.
+
+```rust
+use church_schedule::{Schedule, retry};
+use std::time::Duration;
+
+// exponential from 200 ms, each wait spread by 10 %, capped at 30 s, at most 5 retries
+let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
+    .capped(Duration::from_secs(30))
+    .jittered(0.1)
+    .take(5);
+
+let reply = retry(&schedule, || async { fetch().await }).await;
+```
+
+| Schedule | Delays |
+|---|---|
+| `recurs(n)` | `n` rounds with no wait, then stop |
+| `constant(d)`, `forever()` | `d`, `d`, ... / no wait, for ever |
+| `linear(b)` | `b`, `2b`, `3b`, ... |
+| `exponential(b, f)` | `b`, `b*f`, `b*f^2`, ... (a factor that is not a positive number counts as 1) |
+| `fibonacci(b)` | `b`, `b`, `2b`, `3b`, `5b`, ... |
+
+| Combinator | |
+|---|---|
+| `a.and(b)`, `a.or(b)` | both must continue (longer delay) / either may (shorter delay) |
+| `take(n)`, `within(budget)` | at most `n` more rounds / at most this much waiting in total |
+| `jittered(f)`, `jittered_seeded(f, seed)` | spread each delay by up to `f` either way; the seeded form repeats exactly |
+| `capped(max)`, `map_delay(f)` | no delay above `max` / change every delay |
+| `while_input(p)`, `until_input(p)`, `delay_from_input(f)` | stop or choose the delay from what the last round produced (a server's `Retry-After`) |
+
+| Runner | |
+|---|---|
+| `retry`, `retry_if`, `retry_or_else` | retry an operation that fails; return the last error, skip non-retryable errors, or fall back |
+| `retry_with_history` | every attempt with its duration, and the total time |
+| `Retrier` | hooks: decide per error and per retry number, override the delay, observe each retry |
+| `repeat`, `repeat_and_collect`, `repeat_while`, `repeat_until`, `repeat_or_else`, `repeat_with_timeout` | run again after a success: polling, collecting, giving up |
+
+A schedule is a recipe with no state, so one value serves any number of runs (`start()` makes the state of one run). All arithmetic saturates: a huge factor or a long run cannot overflow
+or panic. The random numbers for jitter come from a small built-in generator (no dependency); it is for spreading retries apart, not for anything that needs unpredictability.
+
+`church-resilience`'s `Retry` policy is built on this crate.
+
+## License
+
+MIT OR Apache-2.0, at your option.
