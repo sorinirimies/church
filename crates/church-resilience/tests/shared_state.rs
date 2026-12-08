@@ -361,3 +361,110 @@ fn the_epoch_clock_reads_the_wall_clock_in_milliseconds_since_1970() {
     assert!(a > 1_700_000_000_000, "after Nov 2023: {a}");
     assert!(epoch_clock().now_ms() >= a, "and it does not go backwards");
 }
+
+#[tokio::test]
+async fn a_default_store_is_an_empty_store_that_works() {
+    // `default()` used to make a store that panicked on first use
+    let store = InMemorySharedStateStore::default();
+    assert_eq!(store.get("k").await.unwrap(), None);
+    store.set("k", "v").await.unwrap();
+    assert!(store.compare_and_set("k", Some("v"), "w").await.unwrap());
+    assert_eq!(store.get("k").await.unwrap().as_deref(), Some("w"));
+}
+
+#[tokio::test]
+async fn counters_at_their_limit_in_the_store_saturate_instead_of_overflowing() {
+    // another writer (or a corrupt value) can leave any number in the store: adding one to it must not overflow
+    let (_, sc) = clock();
+    let store = Arc::new(InMemorySharedStateStore::new());
+    let cb = DistributedCircuitBreaker::with_clock(
+        Arc::clone(&store),
+        "k",
+        CircuitBreakerConfig {
+            failure_threshold: 3,
+            half_open_success_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        },
+        Arc::clone(&sc),
+    );
+    store.set("cb:k", "Closed:4294967295:0:0").await.unwrap();
+    let r: Result<(), _> = cb.execute(|| async { Err(Rejected::Failed("down")) }).await;
+    assert_eq!(r, Err(Rejected::Failed("down")));
+    assert_eq!(cb.current_state().await.unwrap(), CircuitState::Open);
+
+    store.set("cb:k", "HalfOpen:0:0:4294967295").await.unwrap();
+    let r: Result<u32, Rejected<&str>> = cb.execute(|| async { Ok(1) }).await;
+    assert_eq!(r, Ok(1));
+    assert_eq!(cb.current_state().await.unwrap(), CircuitState::Closed);
+
+    let rl = DistributedRateLimiter::with_clock(
+        Arc::clone(&store),
+        "k",
+        u64::MAX,
+        Duration::from_secs(10),
+        sc,
+    );
+    store.set("rl:k", "0:18446744073709551614").await.unwrap();
+    assert!(rl.try_acquire().await.unwrap());
+    assert!(!rl.try_acquire().await.unwrap(), "the budget is used up");
+}
+
+#[tokio::test]
+async fn the_plain_constructors_use_the_wall_clock() {
+    let store = Arc::new(InMemorySharedStateStore::new());
+    let rl = DistributedRateLimiter::new(Arc::clone(&store), "wall", 1, Duration::from_secs(60));
+    assert!(rl.try_acquire().await.unwrap());
+    assert!(!rl.try_acquire().await.unwrap());
+    let start = store.get("rl:wall").await.unwrap().expect("a window");
+    let started_ms: u64 = start.split(':').next().unwrap().parse().unwrap();
+    assert!(
+        started_ms > 1_600_000_000_000,
+        "epoch milliseconds: {start}"
+    );
+
+    let cb = DistributedCircuitBreaker::new(
+        Arc::clone(&store),
+        "wall",
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        },
+    );
+    let r: Result<(), _> = cb.execute(|| async { Err(Rejected::Failed("down")) }).await;
+    assert!(r.is_err());
+    assert_eq!(cb.current_state().await.unwrap(), CircuitState::Open);
+}
+
+#[tokio::test]
+async fn a_call_that_ends_after_the_breaker_was_tripped_does_not_change_it() {
+    let (_, sc) = clock();
+    let store = Arc::new(InMemorySharedStateStore::new());
+    let cb = DistributedCircuitBreaker::with_clock(
+        Arc::clone(&store),
+        "k",
+        CircuitBreakerConfig::default(),
+        sc,
+    );
+    // another instance opens the breaker while each of these calls is running
+    let good: Result<u32, Rejected<&str>> = cb
+        .execute(|| async {
+            cb.trip().await.unwrap();
+            Ok(1)
+        })
+        .await;
+    assert_eq!(good, Ok(1));
+    assert_eq!(cb.current_state().await.unwrap(), CircuitState::Open);
+    cb.reset().await.unwrap();
+    let bad: Result<u32, _> = cb
+        .execute(|| async {
+            cb.trip().await.unwrap();
+            Err(Rejected::Failed("down"))
+        })
+        .await;
+    assert!(bad.is_err());
+    assert_eq!(
+        store.get("cb:k").await.unwrap().as_deref(),
+        Some("Open:0:0:0"),
+        "left as the trip wrote it"
+    );
+}

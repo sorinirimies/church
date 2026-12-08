@@ -96,6 +96,28 @@ struct Inner {
     successes: u32,
     last_failure_ms: Option<u64>,
     in_flight: u32,
+    /// Counts the times it went half open. A trial call carries the round it was admitted in, so one that outlives its round (the breaker opened again
+    /// and went half open again meanwhile) neither frees a slot nor counts as a success of the new round.
+    trial_round: u64,
+}
+
+impl Inner {
+    /// Closed, with nothing counted; the round is kept so a trial still running stays recognisable as stale.
+    fn closed(trial_round: u64) -> Self {
+        Self {
+            state: CircuitState::Closed,
+            failures: 0,
+            successes: 0,
+            last_failure_ms: None,
+            in_flight: 0,
+            trial_round,
+        }
+    }
+
+    /// Whether a trial admitted in `round` still belongs to the trials going on.
+    fn is_current_trial(&self, round: u64) -> bool {
+        self.state == CircuitState::HalfOpen && self.trial_round == round
+    }
 }
 
 /// A circuit breaker. Cheap to clone: clones share the same state.
@@ -120,7 +142,8 @@ impl std::fmt::Debug for CircuitBreaker {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Closed,
-    Trial,
+    /// A trial call of the half-open round with this number.
+    Trial(u64),
     Refused,
 }
 
@@ -131,13 +154,7 @@ impl CircuitBreaker {
         Self {
             config: config.sanitized(),
             clock,
-            inner: Arc::new(TVar::new(Inner {
-                state: CircuitState::Closed,
-                failures: 0,
-                successes: 0,
-                last_failure_ms: None,
-                in_flight: 0,
-            })),
+            inner: Arc::new(TVar::new(Inner::closed(0))),
             listeners: Listeners::default(),
         }
     }
@@ -180,28 +197,21 @@ impl CircuitBreaker {
     /// Close the breaker and forget its counts.
     pub fn reset(&self) {
         let change = church_stm::atomically_blocking(|tx| {
-            let old = tx.read(&self.inner)?.state;
-            tx.write(
-                &self.inner,
-                Inner {
-                    state: CircuitState::Closed,
-                    failures: 0,
-                    successes: 0,
-                    last_failure_ms: None,
-                    in_flight: 0,
-                },
-            );
+            let before = tx.read(&self.inner)?;
+            let old = before.state;
+            tx.write(&self.inner, Inner::closed(before.trial_round));
             Ok((old != CircuitState::Closed).then_some((old, CircuitState::Closed)))
         });
         self.listeners.notify(change);
     }
 
-    /// Decide whether a call may go through, moving open to half open when the timeout has passed, in one transaction.
-    async fn admit(&self) -> Admission {
+    /// Decide whether a call may go through, moving open to half open when the timeout has passed, in one transaction. A call through a closed breaker
+    /// changes nothing, so it only reads: calls admitted at the same time do not conflict with each other.
+    fn admit(&self) -> Admission {
         let now = self.clock.now_ms();
         let timeout_ms = u64::try_from(self.config.reset_timeout.as_millis()).unwrap_or(u64::MAX);
         let max_trials = self.config.half_open_max_calls;
-        let (admission, change) = church_stm::atomically(|tx| {
+        let (admission, change) = church_stm::atomically_blocking(|tx| {
             let mut s = tx.read(&self.inner)?;
             let mut change = None;
             if s.state == CircuitState::Open
@@ -211,6 +221,7 @@ impl CircuitBreaker {
                 s.state = CircuitState::HalfOpen;
                 s.successes = 0;
                 s.in_flight = 0;
+                s.trial_round += 1;
                 change = Some((CircuitState::Open, CircuitState::HalfOpen));
             }
             let admission = match s.state {
@@ -218,63 +229,64 @@ impl CircuitBreaker {
                 CircuitState::Open => Admission::Refused,
                 CircuitState::HalfOpen if s.in_flight < max_trials => {
                     s.in_flight += 1;
-                    Admission::Trial
+                    Admission::Trial(s.trial_round)
                 }
                 CircuitState::HalfOpen => Admission::Refused,
             };
-            tx.write(&self.inner, s);
+            if change.is_some() || matches!(admission, Admission::Trial(_)) {
+                tx.write(&self.inner, s);
+            }
             Ok((admission, change))
-        })
-        .await;
+        });
         self.listeners.notify(change);
         admission
     }
 
-    /// Record how a call ended, and move the state if that decides it.
-    async fn record(&self, admission: Admission, ok: bool) {
+    /// Record how a call ended, and move the state if that decides it. Not a future: once the call has ended, a caller that is dropped cannot leave
+    /// its result uncounted or its trial slot taken.
+    fn record(&self, admission: Admission, ok: bool) {
         let now = self.clock.now_ms();
         let cfg = self.config;
-        let change = church_stm::atomically(|tx| {
+        let change = church_stm::atomically_blocking(|tx| {
             let mut s = tx.read(&self.inner)?;
             let before = s.state;
-            if admission == Admission::Trial {
-                s.in_flight = s.in_flight.saturating_sub(1);
-            }
-            match (s.state, ok) {
-                (CircuitState::Closed, true) => s.failures = 0,
-                (CircuitState::Closed, false) => {
-                    s.failures += 1;
-                    s.last_failure_ms = Some(now);
-                    if s.failures >= cfg.failure_threshold {
+            match admission {
+                Admission::Closed if s.state == CircuitState::Closed => {
+                    if ok {
+                        if s.failures == 0 {
+                            // nothing to forget: a success through a healthy breaker stays a read
+                            return Ok(None);
+                        }
+                        s.failures = 0;
+                    } else {
+                        s.failures += 1;
+                        s.last_failure_ms = Some(now);
+                        if s.failures >= cfg.failure_threshold {
+                            s.state = CircuitState::Open;
+                        }
+                    }
+                }
+                Admission::Trial(round) if s.is_current_trial(round) => {
+                    s.in_flight = s.in_flight.saturating_sub(1);
+                    if ok {
+                        s.successes += 1;
+                        if s.successes >= cfg.half_open_success_threshold {
+                            s = Inner::closed(s.trial_round);
+                        }
+                    } else {
+                        s.successes = 0;
+                        s.last_failure_ms = Some(now);
                         s.state = CircuitState::Open;
+                        s.in_flight = 0;
                     }
                 }
-                (CircuitState::HalfOpen, true) if admission == Admission::Trial => {
-                    s.successes += 1;
-                    if s.successes >= cfg.half_open_success_threshold {
-                        s = Inner {
-                            state: CircuitState::Closed,
-                            failures: 0,
-                            successes: 0,
-                            last_failure_ms: None,
-                            in_flight: 0,
-                        };
-                    }
-                }
-                (CircuitState::HalfOpen, false) if admission == Admission::Trial => {
-                    s.successes = 0;
-                    s.last_failure_ms = Some(now);
-                    s.state = CircuitState::Open;
-                    s.in_flight = 0;
-                }
-                // a call admitted while closed that finishes after the state moved on does not decide the new state
-                _ => {}
+                // a call admitted in an earlier state (or an earlier half-open round) that finishes after the state moved on does not decide the new one
+                _ => return Ok(None),
             }
             let after = s.state;
             tx.write(&self.inner, s);
             Ok((before != after).then_some((before, after)))
-        })
-        .await;
+        });
         self.listeners.notify(change);
     }
 }
@@ -291,24 +303,27 @@ impl Policy for CircuitBreaker {
         E: Send + Sync + 'a,
     {
         async move {
-            let admission = self.admit().await;
+            let admission = self.admit();
             if admission == Admission::Refused {
                 return Err(Rejected::CircuitOpen);
             }
             // a call dropped before it finishes counts as nothing: it frees its trial slot but is neither a success nor a failure
             let mut guard = TrialGuard {
                 breaker: self,
-                armed: admission == Admission::Trial,
+                round: match admission {
+                    Admission::Trial(round) => Some(round),
+                    _ => None,
+                },
             };
             let result = op().await;
-            guard.armed = false;
+            let trial = guard.round.take();
             // only the operation's own failures count against the breaker; a refusal from an inner policy (full, rate limited) is not the dependency's fault
             let counts_as_failure = matches!(result, Err(Rejected::Failed(_) | Rejected::TimedOut));
             let ok = result.is_ok();
             if ok || counts_as_failure {
-                self.record(admission, ok).await;
-            } else if admission == Admission::Trial {
-                self.release_trial();
+                self.record(admission, ok);
+            } else if let Some(round) = trial {
+                self.release_trial(round);
             }
             result
         }
@@ -316,11 +331,14 @@ impl Policy for CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    fn release_trial(&self) {
+    /// Free the slot of a trial that ended without a verdict, if its round is still the one going on.
+    fn release_trial(&self, round: u64) {
         church_stm::atomically_blocking(|tx| {
             let mut s = tx.read(&self.inner)?;
-            s.in_flight = s.in_flight.saturating_sub(1);
-            tx.write(&self.inner, s);
+            if s.is_current_trial(round) {
+                s.in_flight = s.in_flight.saturating_sub(1);
+                tx.write(&self.inner, s);
+            }
             Ok(())
         });
     }
@@ -328,13 +346,14 @@ impl CircuitBreaker {
 
 struct TrialGuard<'a> {
     breaker: &'a CircuitBreaker,
-    armed: bool,
+    /// The round of the trial slot it holds, if it holds one.
+    round: Option<u64>,
 }
 
 impl Drop for TrialGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.breaker.release_trial();
+        if let Some(round) = self.round {
+            self.breaker.release_trial(round);
         }
     }
 }

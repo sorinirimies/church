@@ -91,6 +91,8 @@ struct Entry<V> {
     created_ms: u64,
     /// Where it stands in the eviction index.
     rank: (u64, u64),
+    /// The tick it was put at: its key in the age index.
+    born: u64,
     count: u64,
 }
 
@@ -98,10 +100,23 @@ struct Inner<K, V> {
     entries: HashMap<K, Entry<V>>,
     /// The eviction order: the smallest key is evicted first. Keys are `(primary, tick)`; a tick is never reused, so a key is never shared.
     index: BTreeMap<(u64, u64), K>,
+    /// The entries by the tick they were put at, oldest first. Every entry lives equally long, so the oldest is the first to expire: finding an
+    /// expired entry is a look at the front, not a walk over the whole cache.
+    by_age: BTreeMap<u64, K>,
     tick: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
+}
+
+impl<K: Hash + Eq, V> Inner<K, V> {
+    /// Take an entry out, and out of both indexes.
+    fn take(&mut self, key: &K) -> Option<Entry<V>> {
+        let e = self.entries.remove(key)?;
+        self.index.remove(&e.rank);
+        self.by_age.remove(&e.born);
+        Some(e)
+    }
 }
 
 type Listeners<K, V> = Vec<Arc<dyn CacheListener<K, V>>>;
@@ -164,6 +179,7 @@ where
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
                 index: BTreeMap::new(),
+                by_age: BTreeMap::new(),
                 tick: 0,
                 hits: 0,
                 misses: 0,
@@ -178,6 +194,25 @@ where
         self.config.ttl.is_some_and(|t| {
             now.saturating_sub(e.created_ms) >= u64::try_from(t.as_millis()).unwrap_or(u64::MAX)
         })
+    }
+
+    /// The key of the oldest entry, when it has expired (then it is the one to go first; when it has not, nothing has).
+    fn oldest_if_expired(&self, s: &Inner<K, V>, now: u64) -> Option<K> {
+        let (_, key) = s.by_age.first_key_value()?;
+        s.entries
+            .get(key)
+            .is_some_and(|e| self.expired(e, now))
+            .then(|| key.clone())
+    }
+
+    /// The live value for `key`, without counting a lookup or renewing the entry.
+    fn peek(&self, key: &K) -> Option<V> {
+        let now = self.clock.now_ms();
+        lock(&self.inner)
+            .entries
+            .get(key)
+            .filter(|e| !self.expired(e, now))
+            .map(|e| e.value.clone())
     }
 
     /// Tell the listeners what happened, each isolated from the others' panics.
@@ -232,8 +267,7 @@ where
                     None
                 }
                 Some(true) => {
-                    if let Some(e) = s.entries.remove(key) {
-                        s.index.remove(&e.rank);
+                    if let Some(e) = s.take(key) {
                         s.evictions += 1;
                         events.push(Event::Evict(key.clone(), e.value, EvictionReason::Expired));
                     }
@@ -278,35 +312,33 @@ where
         {
             let mut s = lock(&self.inner);
             // replacing a key removes the old entry from the index first
-            if let Some(old) = s.entries.remove(&key) {
-                s.index.remove(&old.rank);
-            } else if s.entries.len() >= self.config.max_size {
-                let expired: Option<K> = s
-                    .entries
-                    .iter()
-                    .find(|(_, e)| self.expired(e, now))
-                    .map(|(k, _)| k.clone());
-                let (victim, reason) = match expired {
+            if s.take(&key).is_none() && s.entries.len() >= self.config.max_size {
+                let (victim, reason) = match self.oldest_if_expired(&s, now) {
                     Some(k) => (Some(k), EvictionReason::Expired),
-                    None => (s.index.pop_first().map(|(_, k)| k), EvictionReason::Size),
+                    None => (
+                        s.index.first_key_value().map(|(_, k)| k.clone()),
+                        EvictionReason::Size,
+                    ),
                 };
                 if let Some(k) = victim
-                    && let Some(e) = s.entries.remove(&k)
+                    && let Some(e) = s.take(&k)
                 {
-                    s.index.remove(&e.rank);
                     s.evictions += 1;
                     events.push(Event::Evict(k, e.value, reason));
                 }
             }
             s.tick += 1;
-            let rank = self.rank_for(s.tick, 0);
+            let born = s.tick;
+            let rank = self.rank_for(born, 0);
             s.index.insert(rank, key.clone());
+            s.by_age.insert(born, key.clone());
             s.entries.insert(
                 key.clone(),
                 Entry {
                     value: value.clone(),
                     created_ms: now,
                     rank,
+                    born,
                     count: 0,
                 },
             );
@@ -319,10 +351,7 @@ where
     pub fn remove(&self, key: &K) -> Option<V> {
         let removed = {
             let mut s = lock(&self.inner);
-            s.entries.remove(key).map(|e| {
-                s.index.remove(&e.rank);
-                e.value
-            })
+            s.take(key).map(|e| e.value)
         };
         if let Some(v) = &removed {
             self.notify(vec![Event::Remove(key.clone(), v.clone())]);
@@ -351,6 +380,7 @@ where
             let mut s = lock(&self.inner);
             s.entries.clear();
             s.index.clear();
+            s.by_age.clear();
         }
         self.notify(vec![Event::Clear]);
     }
@@ -401,15 +431,9 @@ where
         let mut events = Vec::new();
         {
             let mut s = lock(&self.inner);
-            let dead: Vec<K> = s
-                .entries
-                .iter()
-                .filter(|(_, e)| self.expired(e, now))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in dead {
-                if let Some(e) = s.entries.remove(&k) {
-                    s.index.remove(&e.rank);
+            // oldest first, stopping at the first entry that is still alive
+            while let Some(k) = self.oldest_if_expired(&s, now) {
+                if let Some(e) = s.take(&k) {
                     s.evictions += 1;
                     events.push(Event::Evict(k, e.value, EvictionReason::Expired));
                 }
@@ -450,7 +474,8 @@ where
     }
 
     /// The cached value, or else load it. **Single flight:** if several callers miss the same key together, one runs its `loader` and the others wait for that answer, so
-    /// the source is asked once. A failed load is not cached and does not stop a waiting caller from trying its own loader.
+    /// the source is asked once. A failed load is not cached and does not stop a waiting caller from trying its own loader. A caller that is dropped
+    /// while it loads hands the load to the next one waiting, and leaves nothing behind when no one is.
     ///
     /// # Errors
     ///
@@ -463,25 +488,63 @@ where
         if let Some(v) = self.get(&key) {
             return Ok(v);
         }
-        let cell = Arc::clone(
-            lock(&self.loading)
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(OnceCell::new())),
-        );
-        let outcome = cell
+        // ends the flight when this caller is done with it, however it ends (an answer, an error, a drop)
+        let flight = Flight {
+            flights: &self.loading,
+            key: &key,
+            cell: Some(Arc::clone(
+                lock(&self.loading)
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )),
+        };
+        let outcome = flight
+            .cell()
             .get_or_try_init(|| async {
+                // another flight may have landed between the miss above and joining this one: its answer is in the cache
+                if let Some(v) = self.peek(&key) {
+                    return Ok(v);
+                }
                 let v = loader().await?;
                 self.put(key.clone(), v.clone());
                 Ok(v)
             })
             .await
             .cloned();
-        // the flight is over: forget this cell (unless another one has taken its place)
-        let mut flights = lock(&self.loading);
-        if flights.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-            flights.remove(&key);
-        }
+        drop(flight);
         outcome
+    }
+}
+
+/// One caller's share of a single-flight load.
+struct Flight<'a, K: Hash + Eq, V> {
+    flights: &'a Mutex<HashMap<K, Arc<OnceCell<V>>>>,
+    key: &'a K,
+    cell: Option<Arc<OnceCell<V>>>,
+}
+
+impl<K: Hash + Eq, V> Flight<'_, K, V> {
+    fn cell(&self) -> &OnceCell<V> {
+        self.cell
+            .as_deref()
+            .expect("a flight holds its cell until it is dropped")
+    }
+}
+
+impl<K: Hash + Eq, V> Drop for Flight<'_, K, V> {
+    /// Forget the cell when the load is done, or when this caller was the last one interested in it (a cancelled load no one else waits for). A cell
+    /// that others still wait on stays: one of them runs its loader next.
+    fn drop(&mut self) {
+        let mut flights = lock(self.flights);
+        let Some(cell) = self.cell.take() else { return };
+        // the handles are taken and given back under this lock, so the count is exact: the map's and this one
+        let last = Arc::strong_count(&cell) == 2;
+        if (cell.initialized() || last)
+            && flights.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &cell))
+        {
+            flights.remove(self.key);
+        }
+        drop(cell);
     }
 }
 

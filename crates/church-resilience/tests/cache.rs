@@ -406,3 +406,142 @@ fn defaults_and_nonsense_settings() {
         "a ttl of 0 became 1 ms, and no time has passed"
     );
 }
+
+#[test]
+fn when_full_the_expired_entry_goes_even_if_the_strategy_would_pick_a_live_one() {
+    let (c, clock) = cache(2, Some(100), EvictionStrategy::Lru);
+    c.put("a", 1);
+    clock.advance_ms(10);
+    c.put("b", 2);
+    clock.advance_ms(50);
+    c.put("a", 10); // put again at 60 ms: lives until 160
+    assert_eq!(c.get(&"b"), Some(2)); // "a" is now the least recently used
+    clock.advance_ms(55); // 115 ms: "b" (put at 10) has expired, "a" has not
+    c.put("c", 3);
+    assert_eq!(keys(&c), ["a", "c"], "the expired entry made the room");
+    assert_eq!(c.get(&"a"), Some(10));
+    // and a clean-up takes exactly the entries whose time is over, oldest first
+    clock.advance_ms(50); // 165 ms: "a" (160) is over, "c" (215) is not
+    assert_eq!(c.clean_up(), 1);
+    assert_eq!(keys(&c), ["c"]);
+}
+
+/// A key that says how many copies of it exist (through the count of the handle it carries).
+#[derive(Clone)]
+struct Tracked(
+    u32,
+    #[expect(dead_code, reason = "held for its reference count")] Arc<()>,
+);
+impl PartialEq for Tracked {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Tracked {}
+impl std::hash::Hash for Tracked {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_that_is_dropped_leaves_nothing_behind_and_the_next_caller_loads() {
+    let c: Cache<Tracked, u32> = Cache::new(CacheConfig::default(), Arc::new(ManualClock::new()));
+    let alive = Arc::new(());
+    let key = Tracked(1, Arc::clone(&alive));
+    // a loader that never answers, given up on after 10 ms
+    let stuck = tokio::time::timeout(
+        Duration::from_millis(10),
+        c.get_or_load(key.clone(), || {
+            std::future::pending::<Result<u32, String>>()
+        }),
+    )
+    .await;
+    assert!(stuck.is_err());
+    drop(key);
+    assert_eq!(
+        Arc::strong_count(&alive),
+        1,
+        "the cancelled flight must not stay in the cache's books"
+    );
+    let loaded: Result<u32, String> = c
+        .get_or_load(Tracked(1, Arc::clone(&alive)), || async { Ok(7) })
+        .await;
+    assert_eq!(loaded, Ok(7));
+    assert_eq!(
+        Arc::strong_count(&alive),
+        4,
+        "this one, the entry and its two indexes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_loader_hands_the_load_to_the_caller_waiting_behind_it() {
+    let (c, _) = cache(10, None, EvictionStrategy::Lru);
+    let loads = Arc::new(AtomicU32::new(0));
+    // the first caller's loader never answers and is abandoned after 50 ms; the second joined its flight at 10 ms
+    let first = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                c.get_or_load("k", std::future::pending::<Result<u32, String>>),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let second = {
+        let (c, loads) = (c.clone(), Arc::clone(&loads));
+        tokio::spawn(async move {
+            c.get_or_load("k", || async move {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, String>(9)
+            })
+            .await
+        })
+    };
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(second.await.unwrap(), Ok(9));
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(c.get(&"k"), Some(9));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiter_whose_flight_failed_takes_a_value_put_meanwhile_instead_of_loading_again() {
+    let (c, _) = cache(10, None, EvictionStrategy::Lru);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let first = {
+        let (c, gate) = (c.clone(), Arc::clone(&gate));
+        tokio::spawn(async move {
+            c.get_or_load("k", || async move {
+                gate.notified().await;
+                Err::<u32, String>("source down".into())
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let loads = Arc::new(AtomicU32::new(0));
+    let second = {
+        let (c, loads) = (c.clone(), Arc::clone(&loads));
+        tokio::spawn(async move {
+            c.get_or_load("k", || async move {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, String>(0)
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // someone puts the value while both are in flight, then the first loader fails
+    c.put("k", 5);
+    gate.notify_waiters();
+    assert_eq!(first.await.unwrap(), Err("source down".to_string()));
+    assert_eq!(second.await.unwrap(), Ok(5));
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        0,
+        "the value was there already"
+    );
+}

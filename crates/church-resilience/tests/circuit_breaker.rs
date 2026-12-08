@@ -292,3 +292,96 @@ async fn a_trial_that_is_refused_by_an_inner_policy_frees_its_slot_without_count
     );
     assert_eq!(b.state(), CircuitState::Closed);
 }
+
+#[tokio::test]
+async fn a_trial_that_outlives_its_half_open_round_does_not_decide_the_next_one() {
+    // one success closes it, two trials at a time
+    let (b, clock) = breaker(1, 1, 2);
+    let _ = fail(&b).await;
+    clock.advance_ms(10_000);
+    // round one: a slow trial starts...
+    let old_gate = Arc::new(Notify::new());
+    let (b2, g2) = (b.clone(), Arc::clone(&old_gate));
+    let old_trial = tokio::spawn(async move {
+        b2.execute(move || {
+            let g = Arc::clone(&g2);
+            async move {
+                g.notified().await;
+                Ok::<u32, Rejected<String>>(1)
+            }
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(b.state(), CircuitState::HalfOpen);
+    // ...and another trial fails, which opens the breaker again
+    let _ = fail(&b).await;
+    assert_eq!(b.state(), CircuitState::Open);
+    // round two, a timeout later: both trial slots are taken by calls still running
+    clock.advance_ms(10_000);
+    let new_gate = Arc::new(Notify::new());
+    let new_trials: Vec<_> = (0..2)
+        .map(|_| {
+            let (b2, g2) = (b.clone(), Arc::clone(&new_gate));
+            tokio::spawn(async move {
+                b2.execute(move || {
+                    let g = Arc::clone(&g2);
+                    async move {
+                        g.notified().await;
+                        Ok::<u32, Rejected<String>>(2)
+                    }
+                })
+                .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(b.state(), CircuitState::HalfOpen);
+    // the trial of round one succeeds at last: it is news about the past
+    old_gate.notify_waiters();
+    assert_eq!(old_trial.await.unwrap(), Ok(1));
+    assert_eq!(
+        b.state(),
+        CircuitState::HalfOpen,
+        "a success from an earlier round must not close the breaker"
+    );
+    assert_eq!(
+        ok(&b).await,
+        Err(Rejected::CircuitOpen),
+        "nor free a trial slot of this round"
+    );
+    // this round's own trials decide it
+    new_gate.notify_waiters();
+    for t in new_trials {
+        assert_eq!(t.await.unwrap(), Ok(2));
+    }
+    assert_eq!(b.state(), CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn a_trial_still_running_when_the_breaker_is_reset_does_not_count_afterwards() {
+    let (b, clock) = breaker(1, 1, 1);
+    let _ = fail(&b).await;
+    clock.advance_ms(10_000);
+    let gate = Arc::new(Notify::new());
+    let (b2, g2) = (b.clone(), Arc::clone(&gate));
+    let trial = tokio::spawn(async move {
+        b2.execute(move || {
+            let g = Arc::clone(&g2);
+            async move {
+                g.notified().await;
+                Err::<u32, _>(Rejected::Failed("late".to_string()))
+            }
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    b.reset();
+    gate.notify_waiters();
+    assert!(trial.await.unwrap().is_err());
+    assert_eq!(
+        (b.state(), b.failures()),
+        (CircuitState::Closed, 0),
+        "a trial from before the reset says nothing about the closed breaker"
+    );
+}

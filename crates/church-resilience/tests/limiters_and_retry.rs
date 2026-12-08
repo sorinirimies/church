@@ -329,3 +329,27 @@ async fn a_config_describes_a_capped_exponential_schedule_and_jitter_stays_in_it
     }
     assert_eq!(delays[4], None, "four retries");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_for_its_token_is_one_request_and_never_a_refusal() {
+    struct TokioClock(tokio::time::Instant);
+    impl Clock for TokioClock {
+        fn now_ms(&self) -> u64 {
+            u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+    }
+    let rl = RateLimiter::waiting(
+        RateLimiterConfig {
+            per_second: 10.0,
+            burst: 1,
+        },
+        Arc::new(TokioClock(tokio::time::Instant::now())),
+    );
+    for _ in 0..4 {
+        let r: Out<u32> = rl.execute(|| async { Ok(1) }).await;
+        assert_eq!(r, Ok(1));
+    }
+    // three of the four waited (and asked again after the wait): still four requests, four accepted, none refused
+    let s = rl.statistics();
+    assert_eq!((s.total, s.accepted, s.rejected), (4, 4, 0));
+}

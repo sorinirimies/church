@@ -32,7 +32,7 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 | `CircuitBreaker` | opens after N failures in a row, lets a few trial calls through after a timeout, closes after enough successes |
 | `TimeLimiter` | drops a call that takes too long |
 | `Retry` + `RetryBudget` | exponential backoff; a shared budget stops retries from burying a struggling service |
-| `SlidingWindowCircuitBreaker` | opens when the failure *rate* over the last N calls or the last T seconds is too high |
+| `SlidingWindowCircuitBreaker` | opens when the failure *rate* over the last N calls is too high |
 | `Hedge` | a second identical call after a delay; the first success wins (for idempotent reads) |
 | `Failover` / `FailoverRegistry` | ordered providers, each behind its own breaker; open ones are skipped, a background probe heals back to the preferred one |
 | `Cache` / `LoadingCache` | TTL, LRU/LFU/FIFO eviction, listeners, statistics, and single-flight loading (concurrent misses of one key run the loader once) |
@@ -42,12 +42,23 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` runs a fallback when the *policy* (not the operation) refuses.
 
 Features (off by default): `stream` (`through_policy`: a whole stream under a policy), `config` (`ResilienceConfig::from_toml`: named breakers, bulkheads and limiters in a TOML file,
-unknown keys refused).
+unknown keys refused; limiters built from a file are the refusing kind, and retry, hedge, the sliding-window breaker and the adaptive limiter are not configurable from a file yet).
 
 Retry and repeat use [`church-schedule`](../church-schedule) (`Retry::with_schedule`, jitter on by default).
 
 Only the operation's own failures (and timeouts) count against a breaker, a limiter or a retry; a refusal from another policy in the chain does not (a full bulkhead is not the
 service failing). Time is a `Clock`, so tests move it by hand (`ManualClock`) instead of sleeping. A call dropped mid-way gives back its slot, trial or permit.
+
+Edges that are decided, and tested:
+
+- **Bulkhead:** everyone in line counts towards the limit, so with `max_waiting = 0` callers racing for the last slot are refused, never queued.
+- **Breakers:** a trial call belongs to the half-open round it was admitted in; one that finishes after the breaker opened and went half open again (or was reset) decides
+  nothing and frees no slot. A call through a closed, healthy breaker only reads its state, so such calls do not contend with each other.
+- **Rate limiter:** a call that waits for its token is one request in the statistics, and not a refusal.
+- **Hedge:** the next attempt starts one `delay` after the previous one started; an attempt failing in between does not push it back (if none is left running it starts at once).
+- **Cache:** a load that is dropped hands over to the next caller waiting on the same key and leaves nothing behind when there is none; finding an expired entry is a look
+  at the oldest one, not a walk over the cache.
+- **Distributed breaker and limiter:** a counter of any size in the store (another writer, a corrupt value) saturates instead of overflowing.
 
 **Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots; a bulkhead's active, waiting and counts) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain

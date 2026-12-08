@@ -1,6 +1,6 @@
 [package]
 name = "church-resilience"
-description = "Composable resilience for async Rust: bulkhead, adaptive limiter, rate limiter, circuit breaker, retry budget, hedging and saga, built on software transactional memory"
+description = "Composable resilience for async Rust: bulkhead, adaptive limiter, rate limiter, circuit breakers, retry budget, hedging, failover and cache, built on software transactional memory"
 readme = "README.md"
 documentation = "https://docs.rs/church-resilience"
 keywords = ["resilience", "circuit-breaker", "bulkhead", "rate-limiter", "async"]
@@ -28,7 +28,7 @@ tokio = { workspace = true, features = ["time", "sync", "rt"] }
 [features]
 # Named breakers, bulkheads, rate and time limiters from a TOML file (`ResilienceConfig`, `ResilienceInstances`).
 config = ["dep:serde", "dep:toml"]
-# Stream adapters (`retry_stream`, `through_policy`).
+# `through_policy`: a whole stream under one policy.
 stream = ["dep:futures-core", "dep:futures-util", "church-schedule/stream"]
 
 [dev-dependencies]

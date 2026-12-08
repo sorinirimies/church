@@ -317,3 +317,71 @@ async fn execute_or_fallback_answers_instead_of_a_policy_refusal_and_leaves_the_
         .await;
     assert_eq!(r, Ok(5));
 }
+
+#[tokio::test]
+async fn a_trial_that_outlives_its_half_open_round_does_not_decide_the_next_one() {
+    use tokio::sync::Notify;
+    // one failure opens it, one success closes it, two trials at a time
+    let (b, clock) = window(2, 1, 0.5, 1, 2);
+    let _ = fail(&b).await;
+    clock.advance_ms(10_000);
+    let slow = |gate: &Arc<Notify>, answer: u32| {
+        let (b, gate) = (b.clone(), Arc::clone(gate));
+        tokio::spawn(async move {
+            b.execute(move || {
+                let g = Arc::clone(&gate);
+                async move {
+                    g.notified().await;
+                    Ok::<u32, Rejected<String>>(answer)
+                }
+            })
+            .await
+        })
+    };
+    // round one: a slow trial starts, another fails and opens the breaker again
+    let old_gate = Arc::new(Notify::new());
+    let old_trial = slow(&old_gate, 1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = fail(&b).await;
+    assert_eq!(b.state(), CircuitState::Open);
+    // round two: both slots taken
+    clock.advance_ms(10_000);
+    let new_gate = Arc::new(Notify::new());
+    let new_trials = [slow(&new_gate, 2), slow(&new_gate, 2)];
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(b.state(), CircuitState::HalfOpen);
+    old_gate.notify_waiters();
+    assert_eq!(old_trial.await.unwrap(), Ok(1));
+    assert_eq!(
+        b.state(),
+        CircuitState::HalfOpen,
+        "a success from an earlier round must not close the breaker"
+    );
+    assert_eq!(
+        ok(&b).await,
+        Err(Rejected::CircuitOpen),
+        "nor free a trial slot of this round"
+    );
+    new_gate.notify_waiters();
+    for t in new_trials {
+        assert_eq!(t.await.unwrap(), Ok(2));
+    }
+    assert_eq!(b.state(), CircuitState::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trial_that_is_dropped_frees_its_slot_without_counting() {
+    let (b, clock) = window(2, 1, 0.5, 1, 1);
+    let _ = fail(&b).await;
+    clock.advance_ms(10_000);
+    // the only trial slot is taken by a call that is then given up on
+    let stuck = tokio::time::timeout(
+        Duration::from_millis(10),
+        b.execute(std::future::pending::<R>),
+    )
+    .await;
+    assert!(stuck.is_err());
+    assert_eq!(b.state(), CircuitState::HalfOpen, "no verdict");
+    assert_eq!(ok(&b).await, Ok(1), "the slot was given back");
+    assert_eq!(b.state(), CircuitState::Closed);
+}

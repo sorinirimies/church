@@ -147,3 +147,23 @@ async fn an_early_failure_does_not_end_the_call_while_a_slower_attempt_is_still_
     assert_eq!(r, Ok(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_fails_while_another_runs_does_not_push_the_next_hedge_back() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let start = tokio::time::Instant::now();
+    // the first fails at 150 ms, while the second (started at 100 ms) is still running; the third is due at 200 ms whatever the first did
+    let r = hedge(100, 2)
+        .execute(timed(
+            vec![150, 10_000, 10],
+            &calls,
+            vec![true, false, false],
+        ))
+        .await;
+    assert_eq!(r, Ok(2));
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_millis(210),
+        "started at 200 ms, not a full delay after the failure"
+    );
+}

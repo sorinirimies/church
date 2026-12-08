@@ -92,7 +92,9 @@ impl Bulkhead {
         atomically(|tx| {
             let mut c = tx.read(&self.state)?;
             c.total += 1;
-            let room = c.active < cfg.max_concurrent || c.waiting < cfg.max_waiting;
+            // everyone in line counts, the callers about to take a free slot too: otherwise two callers racing for the last slot are both let in,
+            // and the loser waits although no waiting is allowed
+            let room = c.active + c.waiting < cfg.max_concurrent.saturating_add(cfg.max_waiting);
             if room {
                 c.waiting += 1;
             } else {
@@ -118,9 +120,9 @@ impl Bulkhead {
         .await;
     }
 
-    /// Give up a place in line (a wait that timed out, or was cancelled).
-    async fn leave_line(&self, rejected: bool) {
-        atomically(|tx| {
+    /// Give up a place in line: a wait that timed out (`rejected`) or was cancelled. Not a future, so it also runs from a `Drop`.
+    fn leave_line(&self, rejected: bool) {
+        church_stm::atomically_blocking(|tx| {
             let mut c = tx.read(&self.state)?;
             c.waiting = c.waiting.saturating_sub(1);
             if rejected {
@@ -128,23 +130,22 @@ impl Bulkhead {
             }
             tx.write(&self.state, c);
             Ok(())
-        })
-        .await;
+        });
     }
 
-    async fn release(&self, ok: bool) {
-        atomically(|tx| {
+    /// Give the slot back; `outcome` is how the call ended, or `None` for a call that was dropped before it did.
+    fn release(&self, outcome: Option<bool>) {
+        church_stm::atomically_blocking(|tx| {
             let mut c = tx.read(&self.state)?;
             c.active = c.active.saturating_sub(1);
-            if ok {
-                c.succeeded += 1;
-            } else {
-                c.failed += 1;
+            match outcome {
+                Some(true) => c.succeeded += 1,
+                Some(false) => c.failed += 1,
+                None => {}
             }
             tx.write(&self.state, c);
             Ok(())
-        })
-        .await;
+        });
     }
 }
 
@@ -158,13 +159,7 @@ impl Drop for LineGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             // a dropped future cannot await: undo the reservation with a blocking transaction (short and never waits)
-            let b = self.bulkhead;
-            church_stm::atomically_blocking(|tx| {
-                let mut c = tx.read(&b.state)?;
-                c.waiting = c.waiting.saturating_sub(1);
-                tx.write(&b.state, c);
-                Ok(())
-            });
+            self.bulkhead.leave_line(false);
         }
     }
 }
@@ -178,13 +173,7 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let b = self.bulkhead;
-            church_stm::atomically_blocking(|tx| {
-                let mut c = tx.read(&b.state)?;
-                c.active = c.active.saturating_sub(1);
-                tx.write(&b.state, c);
-                Ok(())
-            });
+            self.bulkhead.release(None);
         }
     }
 }
@@ -217,7 +206,7 @@ impl Policy for Bulkhead {
             };
             line.armed = false;
             if !got {
-                self.leave_line(true).await;
+                self.leave_line(true);
                 return Err(Rejected::TimedOut);
             }
             let mut slot = SlotGuard {
@@ -226,7 +215,7 @@ impl Policy for Bulkhead {
             };
             let result = op().await;
             slot.armed = false;
-            self.release(result.is_ok()).await;
+            self.release(Some(result.is_ok()));
             result
         }
     }

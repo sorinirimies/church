@@ -43,23 +43,18 @@ pub trait SharedStateStore: Send + Sync {
 /// A store in this process's memory: for tests, and for a single instance that wants the same code path. Cheap to clone: clones share the entries.
 #[derive(Clone, Debug, Default)]
 pub struct InMemorySharedStateStore {
-    entries: Option<TMap<String, String>>,
+    entries: TMap<String, String>,
 }
 
 impl InMemorySharedStateStore {
     /// An empty store.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            entries: Some(TMap::new()),
-        }
+        Self::default()
     }
 
     fn map(&self) -> &TMap<String, String> {
-        // `Default` leaves this empty only so the derive works; `new` always fills it
-        self.entries
-            .as_ref()
-            .expect("an InMemorySharedStateStore is made with `new`")
+        &self.entries
     }
 }
 
@@ -228,7 +223,7 @@ impl<S: SharedStateStore> DistributedRateLimiter<S> {
                         None
                     }
                     (Some(s), Some(c)) if now.saturating_sub(s) < window => {
-                        Some((format!("{s}:{}", c + 1), true))
+                        Some((format!("{s}:{}", c.saturating_add(1)), true))
                     }
                     _ => Some((format!("{now}:1"), true)),
                 }
@@ -433,9 +428,11 @@ impl<S: SharedStateStore> DistributedCircuitBreaker<S> {
         let need = self.config.half_open_success_threshold;
         self.update(|s| match s.state {
             CircuitState::Closed => (s.failures > 0).then(Snapshot::closed),
-            CircuitState::HalfOpen if s.successes + 1 >= need => Some(Snapshot::closed()),
+            CircuitState::HalfOpen if s.successes.saturating_add(1) >= need => {
+                Some(Snapshot::closed())
+            }
             CircuitState::HalfOpen => Some(Snapshot {
-                successes: s.successes + 1,
+                successes: s.successes.saturating_add(1),
                 ..s
             }),
             CircuitState::Open => None,
@@ -447,13 +444,13 @@ impl<S: SharedStateStore> DistributedCircuitBreaker<S> {
         let now = self.clock.now_ms();
         let limit = self.config.failure_threshold;
         self.update(|s| match s.state {
-            CircuitState::Closed if s.failures + 1 >= limit => Some(Snapshot {
+            CircuitState::Closed if s.failures.saturating_add(1) >= limit => Some(Snapshot {
                 state: CircuitState::Open,
                 opened_at: now,
                 ..Snapshot::closed()
             }),
             CircuitState::Closed => Some(Snapshot {
-                failures: s.failures + 1,
+                failures: s.failures.saturating_add(1),
                 ..s
             }),
             CircuitState::HalfOpen => Some(Snapshot {

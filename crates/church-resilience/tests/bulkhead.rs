@@ -163,3 +163,53 @@ async fn policies_compose_with_then_and_identity_changes_nothing() {
     let r: Out<u32> = plain.execute(|| async { Ok(9) }).await;
     assert_eq!(r, Ok(9));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_waiting_allowed_callers_racing_for_the_last_slot_are_refused_not_queued() {
+    // every caller arrives at once; one gets the slot and holds it. The others must be refused at once: a caller that slipped into the line
+    // (seeing the slot still free while the winner was taking it) would hang here until the gate opens
+    for _ in 0..50 {
+        let b = Bulkhead::new(cfg(1, 0, None));
+        let gate = Arc::new(Notify::new());
+        let start = Arc::new(tokio::sync::Barrier::new(8));
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let (b, gate, start) = (b.clone(), Arc::clone(&gate), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    b.execute(move || {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            gate.notified().await;
+                            Ok::<(), Rejected<String>>(())
+                        }
+                    })
+                    .await
+                })
+            })
+            .collect();
+        // give them up to five seconds (a loaded machine is slow, not wrong); a queued caller never finishes before the gate opens
+        let answered = || calls.iter().filter(|c| c.is_finished()).count();
+        for _ in 0..1_000 {
+            if answered() == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            answered(),
+            7,
+            "all but the one holding the slot were answered"
+        );
+        assert_eq!(b.statistics().rejected, 7);
+        gate.notify_waiters();
+        let mut ran = 0;
+        for c in calls {
+            match c.await.unwrap() {
+                Ok(()) => ran += 1,
+                Err(r) => assert_eq!(r, Rejected::Full),
+            }
+        }
+        assert_eq!(ran, 1);
+    }
+}

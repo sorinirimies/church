@@ -29,11 +29,11 @@ impl Default for RateLimiterConfig {
 /// What a rate limiter has counted.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RateLimiterStatistics {
-    /// Requests that asked for a token.
+    /// Requests that asked for a token. A call that waits for its token is one request, however long it waits.
     pub total: u64,
     /// Requests that got one.
     pub accepted: u64,
-    /// Requests that did not.
+    /// Requests that were refused. A waiting limiter refuses none; `total - accepted - rejected` is how many are waiting now.
     pub rejected: u64,
     /// Tokens in the bucket now.
     pub available: f64,
@@ -110,8 +110,10 @@ impl RateLimiter {
         Self::make(config, clock, Mode::Wait)
     }
 
-    /// Take `permits` tokens if they are there; the time to wait for them (in milliseconds) when they are not.
-    fn take(&self, permits: u32) -> Result<(), u64> {
+    /// Take `permits` tokens if they are there; the time to wait for them (in milliseconds) when they are not. `first` is false when the same request
+    /// asks again after waiting: it was counted when it first asked, and a wait is not a refusal.
+    fn take(&self, permits: u32, first: bool) -> Result<(), u64> {
+        let refusing = self.mode == Mode::Refuse;
         let now = self.clock.now_ms();
         let cfg = self.config;
         let need = f64::from(permits);
@@ -123,13 +125,17 @@ impl RateLimiter {
                     (b.tokens + elapsed as f64 / 1000.0 * cfg.per_second).min(f64::from(cfg.burst));
                 b.last_ms = now;
             }
-            b.total += 1;
+            if first {
+                b.total += 1;
+            }
             let result = if b.tokens >= need {
                 b.tokens -= need;
                 b.accepted += 1;
                 Ok(())
             } else {
-                b.rejected += 1;
+                if refusing {
+                    b.rejected += 1;
+                }
                 // the time until enough tokens have been added, at least 1 ms
                 let wait = ((need - b.tokens) / cfg.per_second * 1000.0).ceil();
                 Err(wait.max(1.0) as u64)
@@ -139,10 +145,10 @@ impl RateLimiter {
         })
     }
 
-    /// Take one token if there is one, without waiting.
+    /// Take one token if there is one, without waiting. On a waiting limiter a `false` is counted in `total` only (the caller decides what it means).
     #[must_use]
     pub fn try_acquire(&self) -> bool {
-        self.take(1).is_ok()
+        self.take(1, true).is_ok()
     }
 
     /// The counts and the tokens now.
@@ -170,12 +176,14 @@ impl Policy for RateLimiter {
         E: Send + Sync + 'a,
     {
         async move {
+            let mut first = true;
             loop {
-                match self.take(1) {
+                match self.take(1, first) {
                     Ok(()) => break,
                     Err(_) if self.mode == Mode::Refuse => return Err(Rejected::RateLimited),
                     Err(wait_ms) => tokio::time::sleep(Duration::from_millis(wait_ms)).await,
                 }
+                first = false;
             }
             op().await
         }

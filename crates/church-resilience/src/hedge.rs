@@ -59,10 +59,14 @@ impl Policy for Hedge {
             let cfg = self.config;
             let mut attempts: Attempts<'a, T, E> = vec![Box::pin(op())];
             let mut started = 1u32; // attempts started so far; at most 1 + max_hedges
+            // while more attempts may still be started, a timer says when to start the next. It is set when an attempt starts and left alone when one
+            // fails, so a failure does not push the next hedge back
+            let hedge_timer = |started: u32| {
+                (started <= cfg.max_hedges).then(|| Box::pin(tokio::time::sleep(cfg.delay)))
+            };
+            let mut timer = hedge_timer(started);
             loop {
-                // while more attempts may still be started, a timer says when to start the next
-                let timer = (started <= cfg.max_hedges).then(|| tokio::time::sleep(cfg.delay));
-                match poll_any(&mut attempts, timer).await {
+                match poll_any(&mut attempts, timer.as_mut()).await {
                     Step::Finished(Ok(v)) => return Ok(v),
                     Step::Finished(Err(e)) => {
                         // another attempt is still running: it may yet succeed
@@ -70,18 +74,15 @@ impl Policy for Hedge {
                             continue;
                         }
                         // none is running: start the next now if one is allowed, otherwise this was the last attempt and its error is the answer
-                        if started <= cfg.max_hedges {
-                            attempts.push(Box::pin(op()));
-                            started += 1;
-                        } else {
+                        if started > cfg.max_hedges {
                             return Err(e);
                         }
                     }
-                    Step::TimeToHedge => {
-                        attempts.push(Box::pin(op()));
-                        started += 1;
-                    }
+                    Step::TimeToHedge => {}
                 }
+                attempts.push(Box::pin(op()));
+                started += 1;
+                timer = hedge_timer(started);
             }
         }
     }
@@ -99,9 +100,8 @@ enum Step<T, E> {
 /// Wait for the first of the attempts to finish (removing it), or for the hedge timer when there is one.
 async fn poll_any<'a, T, E>(
     attempts: &mut Attempts<'a, T, E>,
-    timer: Option<tokio::time::Sleep>,
+    mut timer: Option<&mut std::pin::Pin<Box<tokio::time::Sleep>>>,
 ) -> Step<T, E> {
-    let mut timer = timer.map(Box::pin);
     std::future::poll_fn(|cx| {
         use std::task::Poll;
         for i in 0..attempts.len() {
