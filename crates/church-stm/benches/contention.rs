@@ -44,7 +44,7 @@ fn church(threads: usize, accounts: usize) {
         })
         .collect();
     for h in hs {
-        h.join().unwrap();
+        h.join().expect("benchmark thread");
     }
 }
 
@@ -60,7 +60,7 @@ fn mutex(threads: usize, accounts: usize) {
                     if x == y {
                         continue;
                     }
-                    let mut g = a.lock().unwrap();
+                    let mut g = a.lock().expect("benchmark thread");
                     if g[x] >= 1 {
                         g[x] -= 1;
                         g[y] += 1;
@@ -70,7 +70,7 @@ fn mutex(threads: usize, accounts: usize) {
         })
         .collect();
     for h in hs {
-        h.join().unwrap();
+        h.join().expect("benchmark thread");
     }
 }
 
@@ -88,8 +88,8 @@ fn mutex_per_account(threads: usize, accounts: usize) {
                         continue;
                     }
                     let (lo, hi) = (x.min(y), x.max(y));
-                    let mut first = a[lo].lock().unwrap();
-                    let mut second = a[hi].lock().unwrap();
+                    let mut first = a[lo].lock().expect("benchmark thread");
+                    let mut second = a[hi].lock().expect("benchmark thread");
                     let (from, to) = if x == lo {
                         (&mut *first, &mut *second)
                     } else {
@@ -104,7 +104,7 @@ fn mutex_per_account(threads: usize, accounts: usize) {
         })
         .collect();
     for h in hs {
-        h.join().unwrap();
+        h.join().expect("benchmark thread");
     }
 }
 
@@ -114,7 +114,7 @@ fn async_stm(threads: usize, accounts: usize) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .build()
-        .unwrap();
+        .expect("benchmark thread");
     rt.block_on(async {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
@@ -143,7 +143,7 @@ fn async_stm(threads: usize, accounts: usize) {
             })
             .collect();
         for h in hs {
-            h.await.unwrap();
+            h.await.expect("benchmark thread");
         }
     });
 }
