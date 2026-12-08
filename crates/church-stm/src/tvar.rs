@@ -23,7 +23,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Loom's mutex does not poison.
 #[cfg(loom)]
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap()
+    m.lock().expect("loom mutexes do not poison")
 }
 
 /// What a transaction needs from a variable without knowing its type.
