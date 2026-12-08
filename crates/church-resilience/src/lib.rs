@@ -13,6 +13,7 @@
 
 mod adaptive_limiter;
 mod bulkhead;
+mod cache;
 mod circuit_breaker;
 mod clock;
 mod hedge;
@@ -24,6 +25,10 @@ mod time_limiter;
 
 pub use adaptive_limiter::{AdaptiveLimiter, AdaptiveLimiterConfig, AdaptiveLimiterStatistics};
 pub use bulkhead::{Bulkhead, BulkheadConfig, BulkheadStatistics};
+pub use cache::{
+    Cache, CacheConfig, CacheListener, CacheStatistics, EvictionReason, EvictionStrategy,
+    LoadingCache,
+};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
 pub use hedge::{Hedge, HedgeConfig};
