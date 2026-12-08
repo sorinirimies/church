@@ -2,7 +2,8 @@
 //!
 //! The scheme is the one of TL2: a global clock counts commits; a transaction notes the clock when it starts (its read version) and refuses to read
 //! anything committed after it, so it never sees half of someone else's commit (a transaction that did would be a zombie, acting on a state that
-//! never existed). Writes are kept in a log and installed by one commit under a lock, after checking that nothing the transaction read has changed.
+//! never existed). Writes are kept in a log and installed by a commit that locks only the variables it writes, after checking that nothing the
+//! transaction read has changed.
 
 use crate::sync::{Arc, AtomicU64, Ordering};
 use crate::tvar::{Erased, TVar};
@@ -275,9 +276,17 @@ impl Tx {
         !self.reads.is_empty()
     }
 
-    /// After a retry: arrange to be woken when something read changes. `false`: something already has, run again now. With nothing read there is
-    /// nothing to wait for, and the wait never ends.
-    pub(crate) fn watch(&self, waker: &Waker) -> bool {
-        self.reads.values().all(|r| r.var.watch(r.version, waker))
+    /// After a retry: arrange for `waiter` to be woken when something read changes, and return the variables it now waits on (to be
+    /// [`unwatch`](Erased::unwatch)ed when the wait is over). `None`: something has changed already, run again now (nothing is left registered).
+    pub(crate) fn watch(self, waiter: u64, waker: &Waker) -> Option<Vec<Arc<dyn Erased>>> {
+        let mut watched: Vec<Arc<dyn Erased>> = Vec::with_capacity(self.reads.len());
+        for r in self.reads.into_values() {
+            if !r.var.watch(r.version, waiter, waker) {
+                watched.iter().for_each(|v| v.unwatch(waiter));
+                return None;
+            }
+            watched.push(r.var);
+        }
+        Some(watched)
     }
 }

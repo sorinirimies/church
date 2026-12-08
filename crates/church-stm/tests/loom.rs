@@ -98,3 +98,30 @@ fn two_takers_and_one_item_exactly_one_gets_it() {
         assert_eq!(taken.load(loom::sync::atomic::Ordering::SeqCst), 1);
     });
 }
+
+#[test]
+fn a_waiter_on_two_variables_is_woken_by_either_and_never_left_asleep() {
+    // the waiter registers with both variables and takes its registration back when it runs again: whichever commit comes first, and however the
+    // re-registration interleaves with the other commit, it must end
+    loom::model(|| {
+        let (a, b) = (TVar::new(false), TVar::new(false));
+        let waiter = {
+            let (a, b) = (a.clone(), b.clone());
+            thread::spawn(move || {
+                atomically_blocking(|tx| {
+                    let (x, y) = (tx.read(&a)?, tx.read(&b)?);
+                    check(x && y)
+                });
+            })
+        };
+        atomically_blocking(|tx| {
+            tx.write(&a, true);
+            Ok(())
+        });
+        atomically_blocking(|tx| {
+            tx.write(&b, true);
+            Ok(())
+        });
+        waiter.join().unwrap();
+    });
+}

@@ -33,9 +33,10 @@
 //! # How it works, and what it costs
 //!
 //! Variables carry the version of the commit that wrote them; a transaction notes the clock when it starts and never reads anything newer (the scheme of
-//! TL2). Commits are installed one at a time under a lock after the reads are checked: reads run in parallel, and writers take turns. That is simple and
-//! correct, and fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free
-//! data structure on a hot path.
+//! TL2). A commit locks only the variables it writes, checks its reads again and installs the writes: reads run in parallel, commits to different
+//! variables run in parallel, and a commit never waits for a lock (it runs again instead), so commits cannot deadlock. That is simple and correct, and
+//! fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free data structure
+//! on a hot path. A transaction that stops waiting (woken, finished or dropped) takes its waker back from every variable it read.
 
 mod containers;
 mod helpers;

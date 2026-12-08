@@ -34,6 +34,15 @@ fn a_gauge_tracks_its_extremes_and_ignores_nan() {
 }
 
 #[test]
+fn a_gauge_that_starts_at_nan_takes_its_extremes_from_the_first_real_value() {
+    let g = Gauge::new(f64::NAN);
+    atomically_blocking(|tx| g.set(tx, 3.0));
+    atomically_blocking(|tx| g.set(tx, -1.0));
+    let (min, max) = atomically_blocking(|tx| Ok((g.min(tx)?, g.max(tx)?)));
+    assert_eq!((min, max), (-1.0, 3.0));
+}
+
+#[test]
 fn of_many_threads_racing_for_one_transition_exactly_one_wins() {
     #[derive(Clone, PartialEq, Debug)]
     enum S {

@@ -38,8 +38,17 @@ pub(crate) trait Erased: Send + Sync {
     fn unlock(&self);
     /// Replace the value (a `Arc<T>` of this variable's own type), stamp it with `version` and release the lock; the waiters that were watching it are returned to be woken.
     fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker>;
-    /// Ask to be woken when the variable changes from `seen`. `false` when it has changed already: do not wait.
-    fn watch(&self, seen: u64, waker: &Waker) -> bool;
+    /// Ask to be woken when the variable changes from `seen`. `false` when it has changed already: do not wait. `waiter` names the waiting transaction
+    /// (see [`waiter_id`]), which [`unwatch`](Erased::unwatch)es before it asks again, so it is in line at most once.
+    fn watch(&self, seen: u64, waiter: u64, waker: &Waker) -> bool;
+    /// Forget the waker of `waiter`: it was woken through another variable, finished, or was dropped. Without this a variable that never changes
+    /// would keep the waker of every transaction that ever waited on it.
+    fn unwatch(&self, waiter: u64);
+}
+
+/// A name for one waiting transaction, unique in the process.
+pub(crate) fn waiter_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 struct Slot<T> {
@@ -47,7 +56,8 @@ struct Slot<T> {
     /// Held by a commit that is about to replace the value: reads see "busy" until it is installed or released.
     locked: bool,
     value: Arc<T>,
-    waiters: Vec<Waker>,
+    /// The transactions asleep on this variable, by [`waiter_id`].
+    waiters: Vec<(u64, Waker)>,
 }
 
 pub(crate) struct Inner<T> {
@@ -103,17 +113,22 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         s.version = version;
         s.locked = false;
         std::mem::take(&mut s.waiters)
+            .into_iter()
+            .map(|(_, waker)| waker)
+            .collect()
     }
 
-    fn watch(&self, seen: u64, waker: &Waker) -> bool {
+    fn watch(&self, seen: u64, waiter: u64, waker: &Waker) -> bool {
         let mut s = lock(&self.slot);
         if s.version != seen {
             return false;
         }
-        if !s.waiters.iter().any(|w| w.will_wake(waker)) {
-            s.waiters.push(waker.clone());
-        }
+        s.waiters.push((waiter, waker.clone()));
         true
+    }
+
+    fn unwatch(&self, waiter: u64) {
+        lock(&self.slot).waiters.retain(|(id, _)| *id != waiter);
     }
 }
 

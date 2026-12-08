@@ -76,7 +76,7 @@ pub struct Gauge {
 }
 
 impl Gauge {
-    /// A gauge starting at `initial` (which is also its first minimum and maximum).
+    /// A gauge starting at `initial` (which is also its first minimum and maximum; a NaN `initial` leaves them unset until the first real value).
     #[must_use]
     pub fn new(initial: f64) -> Self {
         Self {
@@ -105,10 +105,13 @@ impl Gauge {
             return Ok(());
         }
         tx.write(&self.value, value);
-        if value < tx.read(&self.min)? {
+        // a gauge that started at NaN has no minimum or maximum yet: the first real value is both
+        let min = tx.read(&self.min)?;
+        if value < min || min.is_nan() {
             tx.write(&self.min, value);
         }
-        if value > tx.read(&self.max)? {
+        let max = tx.read(&self.max)?;
+        if value > max || max.is_nan() {
             tx.write(&self.max, value);
         }
         Ok(())
@@ -326,12 +329,16 @@ impl RateWindow {
     ///
     /// An [`Abort`](crate::Abort) to pass on with `?`.
     pub fn try_acquire(&self, tx: &mut Tx, max: usize, now_ms: u64) -> Stm<bool> {
-        let mut live = self.live(&tx.read(&self.requests)?, now_ms);
+        let recorded = tx.read(&self.requests)?;
+        let mut live = self.live(&recorded, now_ms);
         let ok = live.len() < max;
         if ok {
             live.push(now_ms);
         }
-        tx.write(&self.requests, live);
+        // a refusal with nothing to forget changes nothing: leave the variable alone, so it wakes and conflicts with no one
+        if live.len() != recorded.len() || ok {
+            tx.write(&self.requests, live);
+        }
         Ok(ok)
     }
 
@@ -341,9 +348,13 @@ impl RateWindow {
     ///
     /// An [`Abort`](crate::Abort) to pass on with `?`.
     pub fn count(&self, tx: &mut Tx, now_ms: u64) -> Stm<usize> {
-        let live = self.live(&tx.read(&self.requests)?, now_ms);
+        let recorded = tx.read(&self.requests)?;
+        let live = self.live(&recorded, now_ms);
         let n = live.len();
-        tx.write(&self.requests, live);
+        // forget what has left the window; with nothing to forget this stays a read
+        if n != recorded.len() {
+            tx.write(&self.requests, live);
+        }
         Ok(n)
     }
 

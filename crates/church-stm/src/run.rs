@@ -1,5 +1,6 @@
 //! Running a transaction: again after a conflict, asleep after a retry.
 
+use crate::tvar::{Erased, waiter_id};
 use crate::tx::{Kind, Stm, Tx};
 #[cfg(loom)]
 use loom::thread::{self, Thread};
@@ -17,9 +18,40 @@ struct Run<F, T> {
     f: F,
     /// Whether a result is to be committed. A failed result of [`atomically_try`] is returned as it is and its writes are dropped.
     keep: fn(&T) -> bool,
+    /// The name this transaction waits under, drawn the first time it has to wait.
+    waiter: Option<u64>,
+    /// The variables that hold its waker while it is asleep in a retry.
+    watched: Vec<Arc<dyn Erased>>,
 }
 
 impl<F, T> Unpin for Run<F, T> {}
+
+impl<F, T> Run<F, T> {
+    fn new(f: F, keep: fn(&T) -> bool) -> Self {
+        Self {
+            f,
+            keep,
+            waiter: None,
+            watched: Vec::new(),
+        }
+    }
+
+    /// Take the waker back from every variable it was left with: the wait is over (woken, finished or dropped).
+    fn stop_watching(&mut self) {
+        if let Some(waiter) = self.waiter {
+            for var in self.watched.drain(..) {
+                var.unwatch(waiter);
+            }
+        }
+    }
+}
+
+impl<F, T> Drop for Run<F, T> {
+    /// A transaction dropped while it waits (a cancelled task, a lost `select!`) must not leave its waker behind.
+    fn drop(&mut self) {
+        self.stop_watching();
+    }
+}
 
 impl<T, F> Future for Run<F, T>
 where
@@ -29,6 +61,8 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let this = self.get_mut();
+        // woken through one variable, the waker is still with the others it read
+        this.stop_watching();
         let mut conflicts = 0;
         loop {
             let mut tx = Tx::begin();
@@ -47,7 +81,9 @@ where
                         tx.has_reads(),
                         "church-stm: a transaction retried without reading any TVar, so nothing could ever wake it"
                     );
-                    if tx.watch(cx.waker()) {
+                    let waiter = *this.waiter.get_or_insert_with(waiter_id);
+                    if let Some(watched) = tx.watch(waiter, cx.waker()) {
+                        this.watched = watched;
                         return Poll::Pending;
                     }
                     // something it read has changed already: run again now
@@ -83,7 +119,7 @@ pub fn atomically<T, F>(f: F) -> impl Future<Output = T>
 where
     F: FnMut(&mut Tx) -> Stm<T>,
 {
-    Run { f, keep: |_| true }
+    Run::new(f, |_| true)
 }
 
 /// Like [`atomically`], for a transaction that can fail: when `f` returns `Ok(Err(e))` nothing it wrote is kept and `Err(e)` is the answer.
@@ -91,10 +127,7 @@ pub fn atomically_try<T, E, F>(f: F) -> impl Future<Output = Result<T, E>>
 where
     F: FnMut(&mut Tx) -> Stm<Result<T, E>>,
 {
-    Run {
-        f,
-        keep: Result::is_ok,
-    }
+    Run::new(f, Result::is_ok)
 }
 
 struct ThreadWaker(Thread);
