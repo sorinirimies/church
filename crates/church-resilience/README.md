@@ -39,6 +39,9 @@ atomics; see [the benchmark in church-stm](../church-stm/README.md) for what a t
 
 Sagas are in [`church-saga`](../church-saga).
 
+**Rust version:** 1.93 or newer. A policy is generic over the closure it runs and returns `impl Future + Send`, which older compilers cannot check when policies are composed
+(rust-lang/rust#100013); 1.92 and below fail on it, 1.93 to 1.95 were each tested.
+
 ## License
 
 MIT OR Apache-2.0, at your option.
