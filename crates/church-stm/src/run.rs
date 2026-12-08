@@ -59,6 +59,14 @@ where
             // the other transaction that caused the conflict needs the processor to finish: give it up (and tell loom that this loop makes no progress alone)
             #[cfg(loom)]
             loom::thread::yield_now();
+            // a conflict means another transaction is committing over the same variables: backing off a little (growing with each repeat) lets it
+            // finish instead of everyone running again at once
+            #[cfg(not(loom))]
+            if conflicts > 0 {
+                for _ in 0..(1u32 << conflicts.min(8)) {
+                    std::hint::spin_loop();
+                }
+            }
             if conflicts >= CONFLICTS_BEFORE_YIELD {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;

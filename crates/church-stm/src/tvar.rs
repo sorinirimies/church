@@ -28,9 +28,15 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What a transaction needs from a variable without knowing its type.
 pub(crate) trait Erased: Send + Sync {
-    /// The version of the value now in the variable.
-    fn version(&self) -> u64;
-    /// Replace the value (a `Arc<T>` of this variable's own type) and stamp it with `version`; the waiters that were watching it are returned to be woken.
+    /// The version of the value now in the variable, or `None` while a commit holds it locked.
+    fn version(&self) -> Option<u64>;
+    /// The version of the value, read while the caller holds the lock itself.
+    fn locked_version(&self) -> u64;
+    /// Take the commit lock of this variable if it is free. A commit never waits for a lock (it gives up and runs again), so two commits can never deadlock.
+    fn try_lock(&self) -> bool;
+    /// Release a lock taken with [`Erased::try_lock`] without changing the value (the commit was abandoned).
+    fn unlock(&self);
+    /// Replace the value (a `Arc<T>` of this variable's own type), stamp it with `version` and release the lock; the waiters that were watching it are returned to be woken.
     fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker>;
     /// Ask to be woken when the variable changes from `seen`. `false` when it has changed already: do not wait.
     fn watch(&self, seen: u64, waker: &Waker) -> bool;
@@ -38,6 +44,8 @@ pub(crate) trait Erased: Send + Sync {
 
 struct Slot<T> {
     version: u64,
+    /// Held by a commit that is about to replace the value: reads see "busy" until it is installed or released.
+    locked: bool,
     value: Arc<T>,
     waiters: Vec<Waker>,
 }
@@ -48,26 +56,52 @@ pub(crate) struct Inner<T> {
 }
 
 impl<T: Send + Sync + 'static> Inner<T> {
-    /// The value and the version it was committed at, read together.
-    pub(crate) fn snapshot(&self) -> (u64, Arc<T>) {
+    /// The value and the version it was committed at, read together; `None` while a commit holds the variable (the caller runs again).
+    pub(crate) fn snapshot(&self) -> Option<(u64, Arc<T>)> {
+        let s = lock(&self.slot);
+        (!s.locked).then(|| (s.version, Arc::clone(&s.value)))
+    }
+
+    /// The value and version ignoring a commit in progress: for display, where a stale answer is fine.
+    pub(crate) fn peek(&self) -> (u64, Arc<T>) {
         let s = lock(&self.slot);
         (s.version, Arc::clone(&s.value))
     }
 }
 
 impl<T: Send + Sync + 'static> Erased for Inner<T> {
-    fn version(&self) -> u64 {
+    fn version(&self) -> Option<u64> {
+        let s = lock(&self.slot);
+        (!s.locked).then_some(s.version)
+    }
+
+    fn locked_version(&self) -> u64 {
         lock(&self.slot).version
+    }
+
+    fn try_lock(&self) -> bool {
+        let mut s = lock(&self.slot);
+        if s.locked {
+            return false;
+        }
+        s.locked = true;
+        true
+    }
+
+    fn unlock(&self) {
+        lock(&self.slot).locked = false;
     }
 
     fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker> {
         let Ok(value) = value.downcast::<T>() else {
-            // a write log entry always holds the type of its own variable; nothing to do if it somehow does not
+            // a write log entry always holds the type of its own variable; release the lock and do nothing else if it somehow does not
+            lock(&self.slot).locked = false;
             return Vec::new();
         };
         let mut s = lock(&self.slot);
         s.value = value;
         s.version = version;
+        s.locked = false;
         std::mem::take(&mut s.waiters)
     }
 
@@ -100,6 +134,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 slot: Mutex::new(Slot {
                     version: 0,
+                    locked: false,
                     value: Arc::new(value),
                     waiters: Vec::new(),
                 }),
@@ -114,7 +149,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        (*self.inner.snapshot().1).clone()
+        (*self.inner.peek().1).clone()
     }
 
     pub(crate) fn erased(&self) -> Arc<dyn Erased> {
@@ -146,7 +181,7 @@ impl<T> Eq for TVar<T> {}
 
 impl<T: fmt::Debug + Send + Sync + 'static> fmt::Debug for TVar<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (version, value) = self.inner.snapshot();
+        let (version, value) = self.inner.peek();
         f.debug_struct("TVar")
             .field("id", &self.inner.id)
             .field("version", &version)

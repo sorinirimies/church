@@ -4,21 +4,25 @@
 //! anything committed after it, so it never sees half of someone else's commit (a transaction that did would be a zombie, acting on a state that
 //! never existed). Writes are kept in a log and installed by one commit under a lock, after checking that nothing the transaction read has changed.
 
-use crate::sync::{Arc, AtomicU64, Mutex, Ordering};
-use crate::tvar::{Erased, TVar, lock};
+use crate::sync::{Arc, AtomicU64, Ordering};
+use crate::tvar::{Erased, TVar};
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::task::Waker;
 
 #[cfg(not(loom))]
 static CLOCK: AtomicU64 = AtomicU64::new(0);
-#[cfg(not(loom))]
-static COMMIT: Mutex<()> = Mutex::new(());
 #[cfg(loom)]
 loom::lazy_static! {
     static ref CLOCK: AtomicU64 = AtomicU64::new(0);
-    static ref COMMIT: Mutex<()> = Mutex::new(());
 }
+
+/// How many times a commit tries a lock another commit holds before it gives up and runs again.
+#[cfg(not(loom))]
+const SPINS: u32 = 64;
+/// Under loom a spin is a wasted interleaving to explore.
+#[cfg(loom)]
+const SPINS: u32 = 0;
 
 /// Why a transaction attempt stopped without a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +121,10 @@ impl Tx {
                 None => Err(Abort::conflict()),
             };
         }
-        let (version, value) = var.inner.snapshot();
+        // a variable a commit holds right now is "newer than we can read": run again
+        let Some((version, value)) = var.inner.snapshot() else {
+            return Err(Abort::conflict());
+        };
         if version > self.read_version {
             return Err(Abort::conflict());
         }
@@ -211,26 +218,52 @@ impl Tx {
     }
 
     /// Install the writes if nothing this transaction read has changed. `false`: run it again.
+    ///
+    /// Only the variables written are locked (in id order, never waiting: a lock that is taken makes this commit give up and run again), so commits
+    /// to different variables proceed at the same time. With the locks held the reads are checked again, a new version is drawn from the clock, and
+    /// every write is installed with it.
     pub(crate) fn commit(self) -> bool {
         if self.writes.is_empty() {
             // everything it read was committed before it began: it is a consistent snapshot, nothing to install
             return true;
         }
-        let woken = {
-            let _guard = lock(&COMMIT);
-            if self.reads.values().any(|r| r.var.version() != r.version) {
+        let mut held: Vec<&Arc<dyn Erased>> = Vec::with_capacity(self.writes.len());
+        for w in self.writes.values() {
+            // a lock is held only for the few instructions of an install: a short spin usually gets it, and avoids a whole attempt run again
+            let mut got = w.var.try_lock();
+            for _ in 0..SPINS {
+                if got {
+                    break;
+                }
+                std::hint::spin_loop();
+                got = w.var.try_lock();
+            }
+            if got {
+                held.push(&w.var);
+            } else {
+                held.iter().for_each(|v| v.unlock());
                 return false;
             }
-            let version = CLOCK.load(Ordering::SeqCst) + 1;
-            let woken: Vec<Waker> = self
-                .writes
-                .into_values()
-                .flat_map(|w| w.var.install(w.value, version))
-                .collect();
-            // published last: a transaction that began during the installs has the old read version, so it refuses the new values
-            CLOCK.store(version, Ordering::SeqCst);
-            woken
-        };
+        }
+        // a read that is also a write is locked by us: its version cannot change under us, but it must still be the one we read
+        let valid = self.reads.iter().all(|(id, r)| {
+            if self.writes.contains_key(id) {
+                // our own lock hides the version from `version()`: compare through the slot instead
+                r.var.locked_version() == r.version
+            } else {
+                r.var.version() == Some(r.version)
+            }
+        });
+        if !valid {
+            held.iter().for_each(|v| v.unlock());
+            return false;
+        }
+        let version = CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+        let woken: Vec<Waker> = self
+            .writes
+            .into_values()
+            .flat_map(|w| w.var.install(w.value, version))
+            .collect();
         for w in woken {
             w.wake();
         }

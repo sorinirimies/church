@@ -14,6 +14,8 @@ repository = "https://github.com/sorinirimies/church"
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 proptest = "1"
+criterion = { version = "0.5", default-features = false }
+async-stm = "0.5"
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
 church-stm = { path = "crates/church-stm", version = "0.1.0" }
 

@@ -38,8 +38,21 @@ delivery from a queue), a property test against a sequential model, a fuzz targe
 small cases (`RUSTFLAGS="--cfg loom" cargo test -p church-stm --release --test loom`), including that a waiting transaction is never left asleep by a commit. Deliberately
 breaking the wake-up makes loom report the deadlock.
 
-**What it is not:** a lock-free data structure. Commits take a global lock after validating, so writers take turns (readers do not wait for each other). That is
-right for the control state of a program (counters, queues, admission, state machines) and wrong for a hot inner loop.
+**What it costs** (4,000 transfers between accounts, release build, one machine; `cargo bench -p church-stm`, medians):
+
+| | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|
+| 2 accounts (everyone fights): `church-stm` | 0.49 ms | 1.11 ms | 3.62 ms |
+| same: [`async-stm`](https://crates.io/crates/async-stm) | 0.47 ms | 2.18 ms | 3.85 ms |
+| same: one `Mutex` | 0.06 ms | 0.11 ms | 0.17 ms |
+| 256 accounts (rarely collide): `church-stm` | 1.0 ms | 0.72 ms | 0.62 ms |
+| same: `async-stm` | 0.88 ms | 0.71 ms | 0.63 ms |
+| same: one `Mutex` | 0.07 ms | 0.19 ms | 0.20 ms |
+
+An STM transaction costs **8 to 25 times** what a short critical section under a `Mutex` does, because it keeps logs and validates. It earns that back when you need what a lock cannot give:
+several variables changing together without ordering locks, waiting on a condition without polling (`retry`), and composing two operations into one (`or_else`). It is for the control
+state of a program (admission, queues, state machines), **not** for a hot inner loop. Commits lock only the variables they write, so transactions on different variables run in parallel;
+a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock.
 
 ## Development
 
