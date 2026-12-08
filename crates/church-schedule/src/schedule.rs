@@ -33,8 +33,17 @@ impl<I> std::fmt::Debug for Schedule<I> {
 
 /// `base * factor^n`, saturating at the largest duration instead of overflowing or panicking.
 fn scaled(base: Duration, factor: f64, n: u32) -> Duration {
+    // zero stays zero however large the factor grows (0 * infinity is not a number, which would otherwise read as "the largest duration")
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
     let exponent = i32::try_from(n).unwrap_or(i32::MAX);
     Duration::try_from_secs_f64(base.as_secs_f64() * factor.powi(exponent)).unwrap_or(Duration::MAX)
+}
+
+/// `d * by` for a `by` that is not negative, saturating: `Duration::mul_f64` panics when the product does not fit.
+fn stretched(d: Duration, by: f64) -> Duration {
+    Duration::try_from_secs_f64(d.as_secs_f64() * by).unwrap_or(Duration::MAX)
 }
 
 fn sane_factor(factor: f64) -> f64 {
@@ -183,7 +192,7 @@ impl<I: 'static> Schedule<I> {
             Box::new(move |i| {
                 inner(i).map(|d| {
                     let spread = rng.next_f64().mul_add(2.0 * factor, -factor);
-                    d.mul_f64(1.0 + spread)
+                    stretched(d, 1.0 + spread)
                 })
             })
         })

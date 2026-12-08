@@ -22,7 +22,7 @@ futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "rt"] }
 
 [features]
-# Stream adapters (`retry_stream`, `through_policy`).
+# `retry_stream`: subscribe again when a stream yields an error.
 stream = ["dep:futures-core", "dep:futures-util"]
 
 [dev-dependencies]

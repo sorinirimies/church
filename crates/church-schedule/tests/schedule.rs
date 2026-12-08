@@ -208,3 +208,41 @@ fn debug_prints_without_needing_the_input_type_to_be_debug() {
     let s: Schedule<Opaque> = Schedule::recurs(1);
     assert!(format!("{s:?}").contains("Schedule"));
 }
+
+#[test]
+fn jitter_on_a_delay_that_is_already_the_longest_saturates_instead_of_panicking() {
+    // an uncapped exponential schedule reaches the largest duration; spreading that upwards used to overflow in `Duration::mul_f64` and panic
+    let s: Schedule<()> = Schedule::constant(Duration::MAX).jittered_seeded(1.0, 7);
+    let mut step = s.start();
+    for _ in 0..200 {
+        assert!(step(&()).is_some());
+    }
+    let long: Schedule<()> = Schedule::exponential(ms(1), 2.0).jittered_seeded(0.5, 3);
+    let mut step = long.start();
+    assert!((0..300).all(|_| step(&()).is_some()));
+}
+
+#[test]
+fn an_exponential_schedule_from_zero_stays_at_zero_however_long_it_runs() {
+    // factor^n becomes infinite after about a thousand rounds, and zero times infinity is not a number
+    let s: Schedule<()> = Schedule::exponential(Duration::ZERO, 2.0);
+    let mut step = s.start();
+    assert!((0..2_000).all(|_| step(&()) == Some(Duration::ZERO)));
+}
+
+#[test]
+fn a_seeded_generator_repeats_stays_in_range_and_a_zero_seed_still_works() {
+    use church_schedule::Rng;
+    let (mut a, mut b, mut zero) = (Rng::seeded(42), Rng::seeded(42), Rng::seeded(0));
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1_000 {
+        let x = a.next_f64();
+        assert_eq!(x.to_bits(), b.next_f64().to_bits());
+        assert!((0.0..1.0).contains(&x));
+        // an all-zero state would give zero for ever
+        let z = zero.next_f64();
+        assert!((0.0..1.0).contains(&z));
+        seen.insert(z.to_bits());
+    }
+    assert!(seen.len() > 990);
+}

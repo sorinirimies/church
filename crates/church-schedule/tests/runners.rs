@@ -300,3 +300,32 @@ async fn repeat_with_timeout_gives_up_when_the_whole_thing_takes_too_long() {
     .await;
     assert!(late.is_err(), "a second of waiting does not");
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_if_retries_what_it_accepts_until_it_succeeds_or_the_schedule_ends() {
+    let schedule: Schedule<String> = Schedule::constant(ms(5)).take(2);
+    let calls = Arc::new(AtomicU32::new(0));
+    assert_eq!(retry_if(&schedule, |_| true, flaky(2, &calls)).await, Ok(3));
+    // accepted every time, but only two retries are allowed: the third failure is the answer
+    let calls = Arc::new(AtomicU32::new(0));
+    assert_eq!(
+        retry_if(&schedule, |_| true, flaky(10, &calls)).await,
+        Err("attempt 3".to_string())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retrier_without_hooks_is_a_plain_retry() {
+    let retrier = Retrier::new(Schedule::<String>::constant(ms(5)).take(2));
+    let calls = Arc::new(AtomicU32::new(0));
+    assert_eq!(retrier.run(flaky(0, &calls)).await, Ok(1), "no failure");
+    let calls = Arc::new(AtomicU32::new(0));
+    let start = Instant::now();
+    assert_eq!(
+        retrier.run(flaky(10, &calls)).await,
+        Err("attempt 3".to_string()),
+        "the schedule ran out"
+    );
+    assert_eq!(start.elapsed(), ms(10));
+}
