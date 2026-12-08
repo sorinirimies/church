@@ -1,0 +1,185 @@
+//! Retry with exponential backoff, and a shared budget that stops retries from piling on a struggling service. Ported from the Kotlin `RetryBudget` and
+//! `retryWithExponentialBackoff`.
+
+use crate::policy::{Policy, Rejected};
+use church_stm::TVar;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Settings of a [`RetryBudget`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetryBudgetConfig {
+    /// The most tokens the budget holds; each retry costs one.
+    pub max_tokens: f64,
+    /// Tokens earned by each success (0.1 means ten successes pay for one retry).
+    pub token_ratio: f64,
+}
+
+impl Default for RetryBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 10.0,
+            token_ratio: 0.1,
+        }
+    }
+}
+
+/// A shared allowance of retries: successes fill it, retries drain it. When it is empty, calls fail at once instead of retrying, so a service that is already
+/// struggling is not buried under retries.
+#[derive(Debug, Clone)]
+pub struct RetryBudget {
+    config: RetryBudgetConfig,
+    tokens: Arc<TVar<f64>>,
+}
+
+impl RetryBudget {
+    /// A full budget.
+    #[must_use]
+    pub fn new(config: RetryBudgetConfig) -> Self {
+        let config = RetryBudgetConfig {
+            max_tokens: if config.max_tokens.is_finite() && config.max_tokens > 0.0 {
+                config.max_tokens
+            } else {
+                1.0
+            },
+            token_ratio: if config.token_ratio.is_finite() && config.token_ratio > 0.0 {
+                config.token_ratio
+            } else {
+                0.1
+            },
+        };
+        Self {
+            tokens: Arc::new(TVar::new(config.max_tokens)),
+            config,
+        }
+    }
+
+    /// A success earns tokens back (up to the maximum).
+    pub fn record_success(&self) {
+        let cfg = self.config;
+        church_stm::atomically_blocking(|tx| {
+            tx.modify(&self.tokens, |t| (t + cfg.token_ratio).min(cfg.max_tokens))
+                .map(drop)
+        });
+    }
+
+    /// Spend one token on a retry; `false` when there is not one.
+    #[must_use]
+    pub fn try_withdraw(&self) -> bool {
+        church_stm::atomically_blocking(|tx| {
+            let t = tx.read(&self.tokens)?;
+            if t >= 1.0 {
+                tx.write(&self.tokens, t - 1.0);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    /// The tokens now.
+    #[must_use]
+    pub fn available(&self) -> f64 {
+        self.tokens.read_atomic()
+    }
+}
+
+/// Settings of a [`Retry`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetryConfig {
+    /// Retries after the first attempt.
+    pub retries: u32,
+    /// The wait before the first retry.
+    pub base: Duration,
+    /// What the wait is multiplied by after each retry.
+    pub factor: f64,
+    /// The longest wait.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            retries: 3,
+            base: Duration::from_millis(200),
+            factor: 2.0,
+            max_delay: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Retries a failed call with exponential backoff, optionally paying each retry from a [`RetryBudget`]. Only the operation's own failures (and timeouts) are retried:
+/// a refusal from another policy (a full bulkhead, an open circuit) is returned at once, since retrying it cannot help.
+#[derive(Debug, Clone)]
+pub struct Retry {
+    config: RetryConfig,
+    budget: Option<RetryBudget>,
+}
+
+impl Retry {
+    /// A retry policy.
+    #[must_use]
+    pub fn new(config: RetryConfig) -> Self {
+        Self {
+            config,
+            budget: None,
+        }
+    }
+
+    /// Pay each retry from `budget`; when it is empty the call is not retried and fails with its last error.
+    #[must_use]
+    pub fn with_budget(mut self, budget: RetryBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    fn delay(&self, attempt: u32) -> Duration {
+        let c = self.config;
+        let scaled = c.base.as_secs_f64()
+            * c.factor
+                .max(1.0)
+                .powi(i32::try_from(attempt).unwrap_or(i32::MAX));
+        Duration::from_secs_f64(scaled.min(c.max_delay.as_secs_f64()).max(0.0))
+    }
+}
+
+impl Policy for Retry {
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move {
+            let mut attempt = 0;
+            loop {
+                match op().await {
+                    Ok(v) => {
+                        if let Some(b) = &self.budget {
+                            b.record_success();
+                        }
+                        return Ok(v);
+                    }
+                    Err(e @ (Rejected::Failed(_) | Rejected::TimedOut))
+                        if attempt < self.config.retries =>
+                    {
+                        if let Some(b) = &self.budget
+                            && !b.try_withdraw()
+                        {
+                            // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
+                            return Err(e);
+                        }
+                        tokio::time::sleep(self.delay(attempt)).await;
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}

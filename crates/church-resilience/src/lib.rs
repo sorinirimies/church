@@ -4,10 +4,25 @@
 //! The patterns are ported from [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit). Each implements [`Policy`], so they compose:
 //! `retry.then(breaker).then(rate_limiter).then(bulkhead)`.
 
+// `Policy::execute` returns `impl Future + Send` on purpose: an `async fn` in a trait does not promise that its future is `Send`, and a policy must work on a
+// multi-threaded runtime, where tasks are spawned.
+#![allow(
+    clippy::manual_async_fn,
+    reason = "the returned future must be Send, which an async fn in a trait does not promise"
+)]
+
+mod adaptive_limiter;
 mod bulkhead;
+mod circuit_breaker;
 mod clock;
 mod policy;
+mod rate_limiter;
+mod retry;
 
+pub use adaptive_limiter::{AdaptiveLimiter, AdaptiveLimiterConfig, AdaptiveLimiterStatistics};
 pub use bulkhead::{Bulkhead, BulkheadConfig, BulkheadStatistics};
+pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
-pub use policy::{BoxFuture, Identity, Operation, Policy, PolicyExt, Rejected, Then};
+pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
+pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
+pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};

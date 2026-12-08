@@ -6,12 +6,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// A boxed future, so a policy can be used through a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// The operation a policy runs: called once per attempt, each call making a fresh future. It is passed by reference for exactly as long as the policy runs it.
-pub type Operation<'op, T, E> = &'op (dyn Fn() -> BoxFuture<'op, Result<T, E>> + Send + Sync);
 
 /// Why a policy did not return the operation's own result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +22,6 @@ pub enum Rejected<E> {
     RateLimited,
     /// A circuit breaker is open.
     CircuitOpen,
-    /// The retry budget has no tokens left.
-    BudgetExhausted,
     /// The call did not finish in time.
     TimedOut,
 }
@@ -37,7 +33,6 @@ impl<E: std::fmt::Display> std::fmt::Display for Rejected<E> {
             Self::Full => write!(f, "no room: the bulkhead or limiter is full"),
             Self::RateLimited => write!(f, "rate limited"),
             Self::CircuitOpen => write!(f, "the circuit is open"),
-            Self::BudgetExhausted => write!(f, "the retry budget is exhausted"),
             Self::TimedOut => write!(f, "timed out"),
         }
     }
@@ -62,16 +57,19 @@ impl<E> Rejected<E> {
     }
 }
 
-/// Protective behaviour around an operation. The operation's error type belongs to each call, not to the policy, so one policy serves operations of any error type.
+/// Protective behaviour around an operation. The operation is any closure that makes a future (called once per attempt: a retry or a hedge calls it again), and its
+/// error type belongs to each call, not to the policy, so one policy serves operations of any error type.
 pub trait Policy: Send + Sync {
     /// Run `op` under this policy.
-    fn execute<'op, T, E>(
-        &'op self,
-        op: Operation<'op, T, Rejected<E>>,
-    ) -> BoxFuture<'op, Result<T, Rejected<E>>>
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
     where
-        T: Send + 'op,
-        E: Send + Sync + 'op;
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a;
 }
 
 /// `outer` around `inner`: the operation goes through `inner`, which goes through `outer`.
@@ -92,20 +90,22 @@ pub trait PolicyExt: Policy + Sized {
 impl<P: Policy> PolicyExt for P {}
 
 impl<A: Policy, B: Policy> Policy for Then<A, B> {
-    fn execute<'op, T, E>(
-        &'op self,
-        op: Operation<'op, T, Rejected<E>>,
-    ) -> BoxFuture<'op, Result<T, Rejected<E>>>
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
     where
-        T: Send + 'op,
-        E: Send + Sync + 'op,
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
     {
-        let inner = &self.inner;
         // the outer policy runs "the inner policy running the operation"; it may do that more than once (a retry)
-        Box::pin(async move {
-            let through_inner =
-                move || -> BoxFuture<'_, Result<T, Rejected<E>>> { inner.execute(op) };
-            self.outer.execute(&through_inner).await
+        let inner = &self.inner;
+        let op = Arc::new(op);
+        self.outer.execute(move || {
+            let op = Arc::clone(&op);
+            async move { inner.execute(move || op()).await }
         })
     }
 }
@@ -115,13 +115,15 @@ impl<A: Policy, B: Policy> Policy for Then<A, B> {
 pub struct Identity;
 
 impl Policy for Identity {
-    fn execute<'op, T, E>(
-        &'op self,
-        op: Operation<'op, T, Rejected<E>>,
-    ) -> BoxFuture<'op, Result<T, Rejected<E>>>
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
     where
-        T: Send + 'op,
-        E: Send + Sync + 'op,
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
     {
         op()
     }

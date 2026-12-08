@@ -1,0 +1,290 @@
+//! Rate limiter, adaptive limiter, retry and its budget, on a hand-moved clock and paused tokio time.
+
+use church_resilience::{
+    AdaptiveLimiter, AdaptiveLimiterConfig, Clock, ManualClock, Policy, PolicyExt, RateLimiter,
+    RateLimiterConfig, Rejected, Retry, RetryBudget, RetryBudgetConfig, RetryConfig,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+type Out<T> = Result<T, Rejected<String>>;
+
+// ── rate limiter ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_burst_passes_then_calls_are_refused_and_tokens_refill_with_time() {
+    let clock = ManualClock::new();
+    let rl = RateLimiter::refusing(
+        RateLimiterConfig {
+            per_second: 2.0,
+            burst: 3,
+        },
+        Arc::new(clock.clone()),
+    );
+    let go = || async {
+        rl.execute(|| async { Ok::<u32, Rejected<String>>(1) })
+            .await
+    };
+    for _ in 0..3 {
+        assert_eq!(go().await, Ok(1));
+    }
+    assert_eq!(go().await, Err(Rejected::RateLimited));
+    clock.advance_ms(500); // one token at 2 per second
+    assert_eq!(go().await, Ok(1));
+    assert_eq!(go().await, Err(Rejected::RateLimited));
+    clock.advance_ms(60_000);
+    for _ in 0..3 {
+        assert!(rl.try_acquire(), "the bucket refills only up to the burst");
+    }
+    assert!(!rl.try_acquire());
+    let s = rl.statistics();
+    assert_eq!(
+        (s.accepted, s.rejected, s.total),
+        (7, 3, 10),
+        "3 + 1 + 3 passed; 1 + 1 + 1 refused"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_limiter_makes_the_call_wait_for_a_token() {
+    // the clock follows tokio's paused time so the wait and the refill agree
+    struct TokioClock(tokio::time::Instant);
+    impl Clock for TokioClock {
+        fn now_ms(&self) -> u64 {
+            u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+    }
+    let rl = RateLimiter::waiting(
+        RateLimiterConfig {
+            per_second: 10.0,
+            burst: 1,
+        },
+        Arc::new(TokioClock(tokio::time::Instant::now())),
+    );
+    let start = tokio::time::Instant::now();
+    for _ in 0..4 {
+        let r: Out<u32> = rl.execute(|| async { Ok(1) }).await;
+        assert_eq!(r, Ok(1));
+    }
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(290) && took <= Duration::from_millis(400),
+        "3 waits of 100 ms: {took:?}"
+    );
+}
+
+// ── adaptive limiter ──────────────────────────────────────────────────────────
+
+fn adaptive(
+    initial: u32,
+    min: u32,
+    max: u32,
+    latency: Option<Duration>,
+) -> (AdaptiveLimiter, ManualClock) {
+    let clock = ManualClock::new();
+    let l = AdaptiveLimiter::new(
+        AdaptiveLimiterConfig {
+            initial_limit: initial,
+            min_limit: min,
+            max_limit: max,
+            increase_step: 1,
+            decrease_factor: 0.5,
+            latency_threshold: latency,
+        },
+        Arc::new(clock.clone()),
+    );
+    (l, clock)
+}
+
+#[tokio::test]
+async fn the_limit_grows_on_success_and_is_cut_on_failure_within_its_bounds() {
+    let (l, _) = adaptive(10, 2, 12, None);
+    for _ in 0..5 {
+        let r: Out<u32> = l.execute(|| async { Ok(1) }).await;
+        r.unwrap();
+    }
+    assert_eq!(l.statistics().limit, 12, "capped at max");
+    let _: Out<u32> = l
+        .execute(|| async { Err(Rejected::Failed("x".to_string())) })
+        .await;
+    assert_eq!(l.statistics().limit, 6);
+    for _ in 0..5 {
+        let _: Out<u32> = l
+            .execute(|| async { Err(Rejected::Failed("x".to_string())) })
+            .await;
+    }
+    let s = l.statistics();
+    assert_eq!((s.limit, s.overloads), (2, 6), "never below min");
+}
+
+#[tokio::test]
+async fn a_refusal_from_another_policy_is_not_an_overload() {
+    let (l, _) = adaptive(10, 1, 20, None);
+    let _: Out<u32> = l.execute(|| async { Err(Rejected::Full) }).await;
+    assert_eq!(l.statistics().overloads, 0);
+}
+
+#[tokio::test]
+async fn a_slow_success_counts_as_an_overload_when_a_latency_threshold_is_set() {
+    let (l, clock) = adaptive(10, 1, 20, Some(Duration::from_millis(100)));
+    let c = clock.clone();
+    let r: Out<u32> = l
+        .execute(move || {
+            let c = c.clone();
+            async move {
+                c.advance_ms(250);
+                Ok(1)
+            }
+        })
+        .await;
+    r.unwrap();
+    assert_eq!((l.statistics().limit, l.statistics().overloads), (5, 1));
+}
+
+#[tokio::test]
+async fn calls_over_the_limit_wait_for_a_slot_and_a_cancelled_one_gives_it_back() {
+    let (l, _) = adaptive(1, 1, 1, None);
+    let gate = Arc::new(Notify::new());
+    let (l2, g2) = (l.clone(), Arc::clone(&gate));
+    let holder = tokio::spawn(async move {
+        l2.execute(move || {
+            let g = Arc::clone(&g2);
+            async move {
+                g.notified().await;
+                Ok::<u32, Rejected<String>>(1)
+            }
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let l3 = l.clone();
+    let waiter = tokio::spawn(async move {
+        l3.execute(|| async { Ok::<u32, Rejected<String>>(2) })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished(), "the limit is 1 and it is taken");
+    gate.notify_waiters();
+    assert_eq!(holder.await.unwrap(), Ok(1));
+    assert_eq!(
+        waiter.await.unwrap(),
+        Ok(2),
+        "woken by the release, not polling"
+    );
+    // a cancelled running call frees its slot
+    let l4 = l.clone();
+    let task = tokio::spawn(async move {
+        l4.execute(|| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<u32, Rejected<String>>(1)
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(l.statistics().in_flight, 1);
+    task.abort();
+    let _ = task.await;
+    assert_eq!(l.statistics().in_flight, 0);
+}
+
+// ── retry and its budget ──────────────────────────────────────────────────────
+
+fn quick(retries: u32) -> RetryConfig {
+    RetryConfig {
+        retries,
+        base: Duration::from_millis(1),
+        factor: 2.0,
+        max_delay: Duration::from_millis(10),
+    }
+}
+
+/// An operation that fails `fail_times` times and then succeeds with the number of calls made so far.
+fn flaky(
+    fail_times: u32,
+    calls: &Arc<AtomicU32>,
+) -> impl Fn() -> std::future::Ready<Out<u32>> + Send + Sync + use<> {
+    let calls = Arc::clone(calls);
+    move || {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(if n < fail_times {
+            Err(Rejected::Failed(format!("attempt {n}")))
+        } else {
+            Ok(n)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failing_call_is_retried_until_it_succeeds_or_the_retries_run_out() {
+    let retry = Retry::new(quick(3));
+    let calls = Arc::new(AtomicU32::new(0));
+    assert_eq!(retry.execute(flaky(2, &calls)).await, Ok(2));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let calls = Arc::new(AtomicU32::new(0));
+    assert_eq!(
+        retry.execute(flaky(100, &calls)).await,
+        Err(Rejected::Failed("attempt 3".into())),
+        "the last error is returned"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "one attempt and three retries"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_from_another_policy_is_not_retried() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    let r: Out<u32> = Retry::new(quick(5))
+        .execute(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(Rejected::CircuitOpen))
+        })
+        .await;
+    assert_eq!(r, Err(Rejected::CircuitOpen));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_budget_pays_for_retries_earns_from_successes_and_stops_retrying_when_empty() {
+    let budget = RetryBudget::new(RetryBudgetConfig {
+        max_tokens: 2.0,
+        token_ratio: 0.5,
+    });
+    let retry = Retry::new(quick(10)).with_budget(budget.clone());
+    let calls = Arc::new(AtomicU32::new(0));
+    // two retries are paid for; the third is refused and the call fails with its last error
+    assert_eq!(
+        retry.execute(flaky(100, &calls)).await,
+        Err(Rejected::Failed("attempt 2".into()))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "one attempt and two paid retries"
+    );
+    assert!(budget.available() < 1.0);
+    // successes earn tokens back, 0.5 each, up to the maximum
+    for _ in 0..10 {
+        let r: Out<u32> = retry.execute(|| async { Ok(1) }).await;
+        r.unwrap();
+    }
+    assert!((budget.available() - 2.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn retry_wraps_a_limiter_so_each_retry_goes_through_it_again() {
+    let (l, _) = adaptive(5, 1, 5, None);
+    let calls = Arc::new(AtomicU32::new(0));
+    let composed = Retry::new(quick(3)).then(l.clone());
+    assert_eq!(composed.execute(flaky(2, &calls)).await, Ok(2));
+    assert_eq!(
+        l.statistics().total,
+        3,
+        "every attempt was admitted by the limiter"
+    );
+}

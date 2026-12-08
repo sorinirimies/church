@@ -1,8 +1,9 @@
 //! Bulkhead: at most `max_concurrent` calls run at once; up to `max_waiting` more wait for a slot; anything beyond that is refused at once. Waiting is by STM `retry`, so
 //! a waiting call sleeps until a slot is released. Ported from the Kotlin `Bulkhead`.
 
-use crate::policy::{BoxFuture, Operation, Policy, Rejected};
+use crate::policy::{Policy, Rejected};
 use church_stm::{TVar, atomically, check};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -189,15 +190,17 @@ impl Drop for SlotGuard<'_> {
 }
 
 impl Policy for Bulkhead {
-    fn execute<'op, T, E>(
-        &'op self,
-        op: Operation<'op, T, Rejected<E>>,
-    ) -> BoxFuture<'op, Result<T, Rejected<E>>>
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
     where
-        T: Send + 'op,
-        E: Send + Sync + 'op,
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
     {
-        Box::pin(async move {
+        async move {
             if !self.enter_line().await {
                 return Err(Rejected::Full);
             }
@@ -225,6 +228,6 @@ impl Policy for Bulkhead {
             slot.armed = false;
             self.release(result.is_ok()).await;
             result
-        })
+        }
     }
 }
