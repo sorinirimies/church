@@ -1,7 +1,7 @@
 //! church-stm against a plain `Mutex` and `async-stm`: N threads each move money between random accounts, with few accounts (high contention) and many
 //! (low contention). The same workload, the same total of transfers.
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -190,5 +190,15 @@ fn bench(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench);
-criterion_main!(benches);
+use criterion::criterion_main;
+
+#[allow(
+    missing_docs,
+    reason = "criterion_group! generates a public function that cannot carry docs"
+)]
+mod entry {
+    use super::bench;
+    criterion::criterion_group!(group, bench);
+}
+
+criterion_main!(entry::group);
