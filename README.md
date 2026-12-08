@@ -19,10 +19,14 @@ compose. A workspace, one crate per idea, only where Rust does not already have 
 ## Install
 
 ```
-cargo add church-stm           # software transactional memory
-cargo add church-resilience    # needs church-stm (pulled in) and tokio
+cargo add church-stm           # software transactional memory; no dependencies
+cargo add church-resilience    # pulls in church-stm, church-schedule and tokio
+cargo add church-schedule      # schedules, retry and repeat; tokio for the waits
 cargo add church-saga          # no dependencies
 ```
+
+`church-resilience` has two features, both off by default: `config` (named breakers, bulkheads and limiters from a TOML file) and `stream` (`through_policy`); `church-schedule`
+has `stream` (`retry_stream`).
 
 Rust **1.93** or newer (`church-resilience` composes generic async policies, which older compilers reject: rust-lang/rust#100013). `unsafe` is forbidden in every crate.
 Licensed MIT OR Apache-2.0.
@@ -65,7 +69,56 @@ breaking the wake-up makes loom report the deadlock.
 An STM transaction costs **8 to 25 times** what a short critical section under a `Mutex` does, because it keeps logs and validates. It earns that back when you need what a lock cannot give:
 several variables changing together without ordering locks, waiting on a condition without polling (`retry`), and composing two operations into one (`or_else`). It is for the control
 state of a program (admission, queues, state machines), **not** for a hot inner loop. Commits lock only the variables they write, so transactions on different variables run in parallel;
-a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock.
+a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock. A transaction that stops waiting (woken, finished, or dropped by a cancelled
+task) takes its waker back from every variable it read, so a variable that never changes does not collect the wakers of everything that ever waited next to it.
+
+## The other crates in a minute
+
+**`church-resilience`**: every pattern is a `Policy`, and policies nest. Outermost first: retry, circuit breaker, rate limiter, bulkhead.
+
+```rust
+use church_resilience::{
+    Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Policy, PolicyExt, Rejected, Retry, RetryConfig, system_clock,
+};
+
+let policy = Retry::new(RetryConfig::default())
+    .then(CircuitBreaker::new(CircuitBreakerConfig::default(), system_clock()))
+    .then(Bulkhead::new(BulkheadConfig::default()));
+
+// your error goes in `Rejected::Failed`; the policies' own refusals are `Full`, `RateLimited`, `CircuitOpen` and `TimedOut`
+let reply: Result<String, Rejected<std::io::Error>> =
+    policy.execute(|| async { fetch().await.map_err(Rejected::Failed) }).await;
+```
+
+**`church-schedule`**: a schedule is a value, so the variants of retrying are combinations and not a function each.
+
+```rust
+use church_schedule::{Schedule, retry};
+use std::time::Duration;
+
+// exponential from 200 ms, capped at 30 s, each wait spread by 10 %, at most 5 retries
+let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
+    .capped(Duration::from_secs(30))
+    .jittered(0.1)
+    .take(5);
+let reply = retry(&schedule, || async { fetch().await }).await;
+```
+
+**`church-saga`**: each step has a compensation; when a later step fails, the ones that succeeded are undone, newest first.
+
+```rust
+use church_saga::Saga;
+
+let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).await }, |id| async move { release(id).await })
+    .then("charge card", |id| async move { charge(id).await }, |charge| async move { refund(charge).await })
+    .then_irreversible("ship", |charge| async move { ship(charge).await })
+    .run(3)
+    .await;
+// outcome.result, outcome.completed, outcome.compensated, outcome.compensation_failures
+```
+
+Each crate's README has the full list of what it holds: [stm](crates/church-stm), [resilience](crates/church-resilience), [schedule](crates/church-schedule),
+[saga](crates/church-saga).
 
 ## How it is checked
 
@@ -74,10 +127,12 @@ a commit never waits for a lock (it spins briefly, then runs again), so commits 
 - **Coverage:** about **98 % of lines and 99 % of functions** (`cargo llvm-cov`); `just coverage-check` fails below 95 %. The few uncovered lines are branches that cannot be reached
   by construction (a variable of the wrong type under one id).
 - **Concurrency:** stress tests, a model-based property test, a fuzz target, and [loom](https://github.com/tokio-rs/loom) models of the STM core that explore every interleaving of
-  the small cases; deliberately breaking the wake-up or the read validation makes them fail.
+  the small cases; deliberately breaking the wake-up or the read validation makes them fail. Races in the patterns (two callers and the last bulkhead slot, a trial call that
+  outlives its half-open round, a cancelled cache load) each have a test that fails on the code before the fix.
 - **Gate:** formatting, clippy with `-D warnings` and the `unwrap`/`missing_docs` lints, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub
   and Gitea.
-- **Not measured:** the resilience patterns have no benchmark; the STM benchmark is one workload on one machine.
+- **Not measured:** the resilience patterns have no benchmark; the STM benchmark is one workload on one machine. The distributed limiter and breaker are tested against the
+  in-memory store and against strings in the Kotlin format, not against Redis or a running Kotlin service.
 
 Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
 

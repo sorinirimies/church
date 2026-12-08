@@ -1,7 +1,8 @@
 # What Arrow has, what the Kotlin kit adds, and what church should be
 
 Read from the source of [Arrow](https://github.com/arrow-kt/arrow) (`arrow-fx-stm`, `arrow-resilience`, `arrow-core`) and of
-[arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit) (about 7,700 lines of Kotlin). Nothing below was run: it is a reading of the code.
+[arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit) (about 7,700 lines of Kotlin). The Kotlin side was not run: it is a reading of the code. The church
+columns describe the code as it is now.
 
 ## How Arrow's STM works
 
@@ -9,17 +10,18 @@ Read from the source of [Arrow](https://github.com/arrow-kt/arrow) (`arrow-fx-st
 |---|---|---|
 | Variable | an atomic ref holding either the value or the **frame that has it locked** | a mutex-guarded slot: version, value, waiters |
 | Consistency of a read | compares the value by **identity** (`===`) when it commits | a per-variable **version** from a global clock (TL2); a read newer than the transaction's start is a conflict |
-| Commit | **per variable**: locks only the write set (CAS from the value read), checks the read set, releases with the new values. No global lock, no clock | a **global lock** while the read set is checked and the writes installed |
+| Commit | **per variable**: locks only the write set (CAS from the value read), checks the read set, releases with the new values. No global lock, no clock | **per variable** too: try-locks the write set in id order (a taken lock means run again, never wait), checks the read set, stamps the writes with a new clock value |
 | Zombies (acting on a state that never existed) | possible mid-transaction; it re-validates when the closure throws or retries | impossible: a conflicting read aborts the attempt at once |
 | ABA (A to B to A looks unchanged) | possible: identity says "same" | impossible: the version moved |
-| Wait (`retry`) | suspends on a continuation registered on **every variable read** | the same, with a waker |
+| Wait (`retry`) | suspends on a continuation registered on **every variable read** | the same, with a waker; the waker is taken back from every variable when the wait ends (woken, finished or dropped) |
 | `orElse` | a child frame with a parent for lookups; after a retry only its **reads** merge up | a copy of the write set, restored when the first branch retries; reads stay |
 | Errors | exceptions, with `catch { }` that revalidates | `Result` and `?`: an `Abort` is not an error, a panic is a real bug |
 | Retry that read nothing | throws `BlockedIndefinitely` | panics with a message (added after reading this) |
-| Structures | `TVar`, `TMVar`, `TQueue` (two lists), `TSemaphore`, `TArray`, `TMap`, `TSet` (a HAMT **of TVars**: different keys do not conflict) | `Counter`, `Gauge`, `StateMachine`, `Semaphore`, `RateWindow` |
+| Structures | `TVar`, `TMVar`, `TQueue` (two lists), `TSemaphore`, `TArray`, `TMap`, `TSet` (a HAMT **of TVars**: different keys do not conflict) | `TVar`, `TMVar`, `TQueue`, `TBQueue`, `TArray`, `TMap` and `TSet` (a fixed number of buckets, each a `TVar`: keys in different buckets do not conflict), and `Counter`, `Gauge`, `StateMachine`, `Semaphore`, `RateWindow` |
 
-**Where Arrow is ahead:** commits to different variables run in parallel (church serializes every writer), and it has the container types. **Where church is ahead:**
-no ABA, no zombies, no exceptions for control flow, and the interleavings of the core are model-checked with loom.
+**Where Arrow is ahead:** its map is a HAMT of variables, so two keys never conflict (church's share a bucket one time in 64 by default), and its queue does not copy on a
+write (church's `TQueue` is one variable holding a `VecDeque`). **Where church is ahead:** no ABA, no zombies, no exceptions for control flow, and the interleavings of the core
+are model-checked with loom.
 
 ## How the Kotlin kit uses STM
 
@@ -41,7 +43,7 @@ no ABA, no zombies, no exceptions for control flow, and the interleavings of the
 | Circuit breaker | yes | two more (sliding window, distributed) | `failsafe`, `tower-resilience` (no STM, not composable with each other) | **`church-resilience`** (done: consecutive, sliding window, distributed) |
 | Bulkhead, rate limiter, adaptive limiter, time limiter | no | yes | `tower` has some limits; no adaptive limiter | **`church-resilience`** (done) |
 | Hedging, failover, retry budget, cache | no | yes | scattered crates | **`church-resilience`** (done) |
-| `Policy` composition | no | yes | `tower::Layer` is the same idea | build on `tower`, do not invent another |
+| `Policy` composition | no | yes | `tower::Layer` is the same idea | **`church-resilience`**'s own `Policy` trait (`a.then(b)`); a `tower::Layer` adapter is not written |
 | Schedule (retry and repeat as an algebra) | yes | uses it | `backon`, `tokio-retry` (no algebra) | **`church-schedule`** (done) |
 | Saga | yes | yes | nothing mainstream | **`church-saga`** (done) |
 | Either, Option, Raise, NonEmptyList | yes | | `Result`, `Option`, `?`, `itertools` | **skip**: Rust has them |
@@ -50,19 +52,23 @@ no ABA, no zombies, no exceptions for control flow, and the interleavings of the
 | Parallel, race | yes | | `tokio::join!`, `select!`, `JoinSet` | skip |
 | SuspendApp (graceful exit) | yes | | `tokio::signal` | skip |
 
-## The order I would build in
+## What was built, and what is left
 
-1. **`church-stm` 0.2.** Per-variable commit (remove the global lock; the write set is already ordered by id, which is the lock order, and loom can check the change), `TMVar`,
-   `TQueue`, `TBQueue` (bounded, with `retry` when full), `TArray`, and `TMap`/`TSet` over a persistent map with one `TVar` per key. **Benchmark against `async-stm` and a plain
-   `Mutex` first**: if the global lock is not the bottleneck at realistic sizes, leave it.
-2. **`church-resilience`.** A `Policy` over `tower::Layer` so it composes with the ecosystem, then `AdaptiveLimiter`, `Bulkhead`, `RateLimiter`, `CircuitBreaker` (consecutive and sliding
-   window), `RetryBudget`, in that order: the first three are STM-shaped and the others reuse them.
-3. **`church-saga`, `church-schedule`** if there is a user for them.
+Built: `church-stm` (per-variable commit, the containers, the helpers), `church-resilience` (every pattern of the kit, on its own `Policy` trait), `church-schedule` and
+`church-saga`.
+
+Left, in the order I would take them:
+
+1. A `tower::Layer` adapter for `Policy`, so the patterns compose with the ecosystem.
+2. `TMap` over a persistent map with one variable per key, and a two-list `TQueue`, if a user outgrows the buckets and the copy on write.
+3. Retry, hedge, the sliding-window breaker and the adaptive limiter in the TOML configuration (it reads consecutive breakers, bulkheads, rate and time limiters).
+4. A benchmark of the resilience patterns.
 
 ## What this does not settle
 
-- No benchmark exists, so every statement about speed here is a design argument, not a measurement.
-- The Kotlin tests were not read in full; the Rust ports match the function lists and the code shown, and may differ in edge cases.
+- The STM has one benchmark (transfers between accounts, against `async-stm` and a `Mutex`, in the root README); the resilience patterns have none.
+- The Kotlin tests were not read in full; the Rust ports match the function lists and the code shown, and may differ in edge cases. Where the Rust side decides an edge on its
+  own (a stale half-open trial, callers racing for the last bulkhead slot, a waiting rate limiter's statistics) the crate README says so.
 - Arrow's identity comparison is cheaper than a version check per read; whether that shows up in practice is a measurement to take.
 
 ## Feature parity with the Kotlin kit
