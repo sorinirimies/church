@@ -331,7 +331,7 @@ impl<S> Clone for DistributedCircuitBreaker<S> {
         Self {
             store: Arc::clone(&self.store),
             key: self.key.clone(),
-            config: self.config.clone(),
+            config: self.config,
             clock: Arc::clone(&self.clock),
             on_store_error: self.on_store_error,
         }

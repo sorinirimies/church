@@ -183,19 +183,28 @@ fn statistics_count_hits_misses_and_evictions_and_can_be_reset() {
 struct Log(Mutex<Vec<String>>);
 impl CacheListener<&'static str, u32> for Log {
     fn on_put(&self, k: &&'static str, v: &u32) {
-        self.0.lock().unwrap().push(format!("put {k}={v}"));
+        self.0
+            .lock()
+            .expect("the log lock")
+            .push(format!("put {k}={v}"));
     }
     fn on_remove(&self, k: &&'static str, v: &u32) {
-        self.0.lock().unwrap().push(format!("remove {k}={v}"));
+        self.0
+            .lock()
+            .expect("the log lock")
+            .push(format!("remove {k}={v}"));
     }
     fn on_eviction(&self, k: &&'static str, v: &u32, why: EvictionReason) {
         self.0
             .lock()
-            .unwrap()
+            .expect("the log lock")
             .push(format!("evict {k}={v} {why:?}"));
     }
     fn on_clear(&self) {
-        self.0.lock().unwrap().push("clear".to_string());
+        self.0
+            .lock()
+            .expect("the log lock")
+            .push("clear".to_string());
     }
 }
 struct Panics;

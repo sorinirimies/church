@@ -353,3 +353,11 @@ async fn a_broken_store_fails_open_by_default_and_closed_when_asked() {
     assert_eq!(ok(&closed_cb).await, Err(Rejected::CircuitOpen));
     assert_eq!(OnStoreError::default(), OnStoreError::FailOpen);
 }
+
+#[test]
+fn the_epoch_clock_reads_the_wall_clock_in_milliseconds_since_1970() {
+    use church_resilience::{Clock, EpochClock, epoch_clock};
+    let a = EpochClock.now_ms();
+    assert!(a > 1_700_000_000_000, "after Nov 2023: {a}");
+    assert!(epoch_clock().now_ms() >= a, "and it does not go backwards");
+}

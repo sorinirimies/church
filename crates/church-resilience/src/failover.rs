@@ -433,7 +433,7 @@ impl FailoverRegistry {
         // built outside the transaction: building has no effect worth undoing, but a transaction must not run it many times
         let fresh = build(FailoverBuilder::new()).build()?;
         let key = name.to_string();
-        let stored: Arc<dyn Any + Send + Sync> = Arc::new(fresh.clone());
+        let stored: Arc<dyn Any + Send + Sync> = Arc::new(fresh);
         let winner = church_stm::atomically_blocking(|tx| match self.map.get(tx, &key)? {
             Some(present) => Ok(present),
             None => {

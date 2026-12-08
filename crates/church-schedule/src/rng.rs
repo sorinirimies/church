@@ -7,10 +7,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 /// xorshift64*: fast, small, good enough for spreading retries apart (it is not for anything that needs unpredictability).
 #[derive(Debug, Clone)]
-pub(crate) struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    pub(crate) fn seeded(seed: u64) -> Self {
+    /// A generator that always gives the same numbers for the same `seed`.
+    #[must_use]
+    pub fn seeded(seed: u64) -> Self {
         // an all-zero state would stay zero
         Self(if seed == 0 {
             0x2545_F491_4F6C_DD1D
@@ -20,7 +22,8 @@ impl Rng {
     }
 
     /// A different seed on every call: the time, a counter and the address of a local.
-    pub(crate) fn from_entropy() -> Self {
+    #[must_use]
+    pub fn from_entropy() -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
@@ -31,7 +34,7 @@ impl Rng {
     }
 
     /// A number in `[0, 1)`.
-    pub(crate) fn next_f64(&mut self) -> f64 {
+    pub fn next_f64(&mut self) -> f64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;

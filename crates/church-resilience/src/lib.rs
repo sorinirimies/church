@@ -14,8 +14,11 @@
 mod adaptive_limiter;
 mod bulkhead;
 mod cache;
+mod chaos;
 mod circuit_breaker;
 mod clock;
+#[cfg(feature = "config")]
+mod config;
 mod failover;
 mod hedge;
 mod policy;
@@ -23,6 +26,8 @@ mod rate_limiter;
 mod retry;
 mod shared_state;
 mod sliding_window;
+#[cfg(feature = "stream")]
+mod stream;
 mod time_limiter;
 
 pub use adaptive_limiter::{AdaptiveLimiter, AdaptiveLimiterConfig, AdaptiveLimiterStatistics};
@@ -31,9 +36,15 @@ pub use cache::{
     Cache, CacheConfig, CacheListener, CacheStatistics, EvictionReason, EvictionStrategy,
     LoadingCache,
 };
+pub use chaos::{Chaos, ChaosConfig, ChaosError};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
 pub use clock::{
     Clock, EpochClock, ManualClock, SharedClock, SystemClock, epoch_clock, system_clock,
+};
+#[cfg(feature = "config")]
+pub use config::{
+    BulkheadSettings, CircuitBreakerSettings, ConfigError, RateLimiterSettings, ResilienceConfig,
+    ResilienceInstances, TimeLimiterSettings,
 };
 pub use failover::{
     AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
@@ -50,4 +61,6 @@ pub use shared_state::{
 pub use sliding_window::{
     SlidingWindowCircuitBreaker, SlidingWindowConfig, SlidingWindowStatistics,
 };
+#[cfg(feature = "stream")]
+pub use stream::through_policy;
 pub use time_limiter::{TimeLimiter, TimeLimiterStatistics};

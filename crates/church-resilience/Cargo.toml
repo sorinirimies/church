@@ -17,11 +17,22 @@ name = "church_resilience"
 path = "src/lib.rs"
 
 [dependencies]
+serde = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 church-stm = { workspace = true }
 church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
 
+[features]
+# Named breakers, bulkheads, rate and time limiters from a TOML file (`ResilienceConfig`, `ResilienceInstances`).
+config = ["dep:serde", "dep:toml"]
+# Stream adapters (`retry_stream`, `through_policy`).
+stream = ["dep:futures-core", "dep:futures-util", "church-schedule/stream"]
+
 [dev-dependencies]
+futures-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 
 [package.metadata.docs.rs]

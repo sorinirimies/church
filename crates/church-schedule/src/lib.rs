@@ -26,6 +26,8 @@ mod repeat;
 mod retry;
 mod rng;
 mod schedule;
+#[cfg(feature = "stream")]
+mod stream;
 
 pub use repeat::{
     ConditionNotMet, repeat, repeat_and_collect, repeat_or_else, repeat_until, repeat_while,
@@ -34,4 +36,7 @@ pub use repeat::{
 pub use retry::{
     Attempt, Retrier, RetryOutcome, retry, retry_if, retry_or_else, retry_with_history,
 };
+pub use rng::Rng;
 pub use schedule::{Schedule, Stepper};
+#[cfg(feature = "stream")]
+pub use stream::retry_stream;

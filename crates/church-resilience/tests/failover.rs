@@ -58,7 +58,7 @@ fn three(clock: &ManualClock) -> (Fo, Switch, Switch, Switch) {
         .provider_with("mqtt", tight(), mqtt.op("mqtt"))
         .provider_with("http", tight(), http.op("http"))
         .build()
-        .unwrap();
+        .expect("three distinct providers");
     (f, ws, mqtt, http)
 }
 

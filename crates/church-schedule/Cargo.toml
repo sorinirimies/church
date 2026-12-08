@@ -17,9 +17,16 @@ name = "church_schedule"
 path = "src/lib.rs"
 
 [dependencies]
+futures-core = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "rt"] }
 
+[features]
+# Stream adapters (`retry_stream`, `through_policy`).
+stream = ["dep:futures-core", "dep:futures-util"]
+
 [dev-dependencies]
+futures-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 
 [package.metadata.docs.rs]

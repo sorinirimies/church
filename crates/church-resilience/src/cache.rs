@@ -290,12 +290,12 @@ where
                     Some(k) => (Some(k), EvictionReason::Expired),
                     None => (s.index.pop_first().map(|(_, k)| k), EvictionReason::Size),
                 };
-                if let Some(k) = victim {
-                    if let Some(e) = s.entries.remove(&k) {
-                        s.index.remove(&e.rank);
-                        s.evictions += 1;
-                        events.push(Event::Evict(k, e.value, reason));
-                    }
+                if let Some(k) = victim
+                    && let Some(e) = s.entries.remove(&k)
+                {
+                    s.index.remove(&e.rank);
+                    s.evictions += 1;
+                    events.push(Event::Evict(k, e.value, reason));
                 }
             }
             s.tick += 1;

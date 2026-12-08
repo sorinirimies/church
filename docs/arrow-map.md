@@ -38,12 +38,12 @@ no ABA, no zombies, no exceptions for control flow, and the interleavings of the
 | Idea | In Arrow | In the kit | In Rust today | church |
 |---|---|---|---|---|
 | STM | yes | helpers on top | `async-stm` (alive, thin), `stm` (2018) | **`church-stm`** (done) |
-| Circuit breaker | yes | two more (sliding window, distributed) | `failsafe`, `tower-resilience` (no STM, not composable with each other) | `church-resilience` |
-| Bulkhead, rate limiter, adaptive limiter, time limiter | no | yes | `tower` has some limits; no adaptive limiter | `church-resilience` |
-| Hedging, failover, retry budget, cache | no | yes | scattered crates | `church-resilience`, only what is not already one crate |
+| Circuit breaker | yes | two more (sliding window, distributed) | `failsafe`, `tower-resilience` (no STM, not composable with each other) | **`church-resilience`** (done: consecutive, sliding window, distributed) |
+| Bulkhead, rate limiter, adaptive limiter, time limiter | no | yes | `tower` has some limits; no adaptive limiter | **`church-resilience`** (done) |
+| Hedging, failover, retry budget, cache | no | yes | scattered crates | **`church-resilience`** (done) |
 | `Policy` composition | no | yes | `tower::Layer` is the same idea | build on `tower`, do not invent another |
-| Schedule (retry and repeat as an algebra) | yes | uses it | `backon`, `tokio-retry` (no algebra) | maybe `church-schedule` |
-| Saga | yes | yes | nothing mainstream | maybe `church-saga` |
+| Schedule (retry and repeat as an algebra) | yes | uses it | `backon`, `tokio-retry` (no algebra) | **`church-schedule`** (done) |
+| Saga | yes | yes | nothing mainstream | **`church-saga`** (done) |
 | Either, Option, Raise, NonEmptyList | yes | | `Result`, `Option`, `?`, `itertools` | **skip**: Rust has them |
 | Optics | yes | | weak (`lens-rs`) | a derive-macro project: big; later or never |
 | Resource, bracket | yes | | `Drop` (no async drop) | skip |
@@ -64,3 +64,10 @@ no ABA, no zombies, no exceptions for control flow, and the interleavings of the
 - No benchmark exists, so every statement about speed here is a design argument, not a measurement.
 - The Kotlin tests were not read in full; the Rust ports match the function lists and the code shown, and may differ in edge cases.
 - Arrow's identity comparison is cheaper than a version check per read; whether that shows up in practice is a measurement to take.
+
+## Feature parity with the Kotlin kit
+
+Every public piece of arrow-resilience-kit has a Rust counterpart except three, on purpose: `DispatcherBulkhead` (bounds a JVM dispatcher), `ResilienceConfig.fromProperties`
+(Java-style properties; the TOML reader replaces it, and refuses unknown keys where the Kotlin JSON reader ignored them), and the `Flow` operators (any `Stream` works with
+`through_policy` and `retry_stream`). Kotlin's `Chaos` is a wrapper around an operation here (`Chaos::run`), not a `Policy`, because its error type is its own. The
+distributed limiter and breaker write the same string formats as the Kotlin ones; that was checked against the Kotlin source, not against a running Kotlin service.
