@@ -16,6 +16,7 @@ mod bulkhead;
 mod cache;
 mod circuit_breaker;
 mod clock;
+mod failover;
 mod hedge;
 mod policy;
 mod rate_limiter;
@@ -31,6 +32,10 @@ pub use cache::{
 };
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
+pub use failover::{
+    AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
+    FailoverExhausted, FailoverRegistry, HealthProbe, ProviderStatistics,
+};
 pub use hedge::{Hedge, HedgeConfig};
 pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
 pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
