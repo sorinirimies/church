@@ -85,6 +85,34 @@ pub trait PolicyExt: Policy + Sized {
     fn then<B: Policy>(self, inner: B) -> Then<Self, B> {
         Then { outer: self, inner }
     }
+
+    /// Run `op` under this policy; when the *policy* turns the call away (a full bulkhead, a rate limit, an open circuit, a time-out of its own) call `fallback` with
+    /// the refusal and return what it gives. The operation's own failures are not handled here: they are returned as they are.
+    fn execute_or_fallback<'a, T, E, F, Fut, G, GFut>(
+        &'a self,
+        op: F,
+        fallback: G,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        G: FnOnce(Rejected<E>) -> GFut + Send + 'a,
+        GFut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move {
+            match self.execute(op).await {
+                Err(
+                    r @ (Rejected::Full
+                    | Rejected::RateLimited
+                    | Rejected::CircuitOpen
+                    | Rejected::TimedOut),
+                ) => fallback(r).await,
+                other => other,
+            }
+        }
+    }
 }
 
 impl<P: Policy> PolicyExt for P {}

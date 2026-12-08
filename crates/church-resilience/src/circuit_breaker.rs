@@ -8,7 +8,7 @@ use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
 use church_stm::TVar;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The state of a breaker.
@@ -59,6 +59,36 @@ impl CircuitBreakerConfig {
     }
 }
 
+/// A function told when a breaker changes state: `(old, new)`. It runs on the thread that caused the change, after the change is made; a panic in it is
+/// contained (it cannot break the breaker) and a listener must not block.
+pub type StateListener = Arc<dyn Fn(CircuitState, CircuitState) + Send + Sync>;
+
+/// The listeners of one breaker, shared by its clones.
+#[derive(Clone, Default)]
+pub(crate) struct Listeners(Arc<Mutex<Vec<StateListener>>>);
+
+impl Listeners {
+    pub(crate) fn add(&self, listener: StateListener) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(listener);
+    }
+
+    /// Tell every listener about a change, each isolated from the others' panics.
+    pub(crate) fn notify(&self, change: Option<(CircuitState, CircuitState)>) {
+        let Some((old, new)) = change else { return };
+        let all: Vec<StateListener> = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for l in all {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(old, new)));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Inner {
     state: CircuitState,
@@ -74,6 +104,7 @@ pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
     clock: SharedClock,
     inner: Arc<TVar<Inner>>,
+    listeners: Listeners,
 }
 
 impl std::fmt::Debug for CircuitBreaker {
@@ -107,7 +138,16 @@ impl CircuitBreaker {
                 last_failure_ms: None,
                 in_flight: 0,
             })),
+            listeners: Listeners::default(),
         }
+    }
+
+    /// Call `listener(old, new)` every time the state changes (closed to open, open to half open, and so on), including by [`trip`](Self::trip) and [`reset`](Self::reset).
+    pub fn add_listener(
+        &self,
+        listener: impl Fn(CircuitState, CircuitState) + Send + Sync + 'static,
+    ) {
+        self.listeners.add(Arc::new(listener));
     }
 
     /// The state now (an open breaker whose timeout has passed reads as half open only once a call arrives).
@@ -125,19 +165,22 @@ impl CircuitBreaker {
     /// Open the breaker now, whatever it was.
     pub fn trip(&self) {
         let now = self.clock.now_ms();
-        church_stm::atomically_blocking(|tx| {
+        let change = church_stm::atomically_blocking(|tx| {
             let mut s = tx.read(&self.inner)?;
+            let old = s.state;
             s.state = CircuitState::Open;
             s.last_failure_ms = Some(now);
             s.in_flight = 0;
             tx.write(&self.inner, s);
-            Ok(())
+            Ok((old != CircuitState::Open).then_some((old, CircuitState::Open)))
         });
+        self.listeners.notify(change);
     }
 
     /// Close the breaker and forget its counts.
     pub fn reset(&self) {
-        church_stm::atomically_blocking(|tx| {
+        let change = church_stm::atomically_blocking(|tx| {
+            let old = tx.read(&self.inner)?.state;
             tx.write(
                 &self.inner,
                 Inner {
@@ -148,8 +191,9 @@ impl CircuitBreaker {
                     in_flight: 0,
                 },
             );
-            Ok(())
+            Ok((old != CircuitState::Closed).then_some((old, CircuitState::Closed)))
         });
+        self.listeners.notify(change);
     }
 
     /// Decide whether a call may go through, moving open to half open when the timeout has passed, in one transaction.
@@ -157,8 +201,9 @@ impl CircuitBreaker {
         let now = self.clock.now_ms();
         let timeout_ms = u64::try_from(self.config.reset_timeout.as_millis()).unwrap_or(u64::MAX);
         let max_trials = self.config.half_open_max_calls;
-        church_stm::atomically(|tx| {
+        let (admission, change) = church_stm::atomically(|tx| {
             let mut s = tx.read(&self.inner)?;
+            let mut change = None;
             if s.state == CircuitState::Open
                 && s.last_failure_ms
                     .is_some_and(|t| now.saturating_sub(t) >= timeout_ms)
@@ -166,6 +211,7 @@ impl CircuitBreaker {
                 s.state = CircuitState::HalfOpen;
                 s.successes = 0;
                 s.in_flight = 0;
+                change = Some((CircuitState::Open, CircuitState::HalfOpen));
             }
             let admission = match s.state {
                 CircuitState::Closed => Admission::Closed,
@@ -177,17 +223,20 @@ impl CircuitBreaker {
                 CircuitState::HalfOpen => Admission::Refused,
             };
             tx.write(&self.inner, s);
-            Ok(admission)
+            Ok((admission, change))
         })
-        .await
+        .await;
+        self.listeners.notify(change);
+        admission
     }
 
     /// Record how a call ended, and move the state if that decides it.
     async fn record(&self, admission: Admission, ok: bool) {
         let now = self.clock.now_ms();
         let cfg = self.config;
-        church_stm::atomically(|tx| {
+        let change = church_stm::atomically(|tx| {
             let mut s = tx.read(&self.inner)?;
+            let before = s.state;
             if admission == Admission::Trial {
                 s.in_flight = s.in_flight.saturating_sub(1);
             }
@@ -221,10 +270,12 @@ impl CircuitBreaker {
                 // a call admitted while closed that finishes after the state moved on does not decide the new state
                 _ => {}
             }
+            let after = s.state;
             tx.write(&self.inner, s);
-            Ok(())
+            Ok((before != after).then_some((before, after)))
         })
         .await;
+        self.listeners.notify(change);
     }
 }
 

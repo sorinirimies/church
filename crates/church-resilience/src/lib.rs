@@ -19,14 +19,18 @@ mod hedge;
 mod policy;
 mod rate_limiter;
 mod retry;
+mod sliding_window;
 mod time_limiter;
 
 pub use adaptive_limiter::{AdaptiveLimiter, AdaptiveLimiterConfig, AdaptiveLimiterStatistics};
 pub use bulkhead::{Bulkhead, BulkheadConfig, BulkheadStatistics};
-pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
+pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, system_clock};
 pub use hedge::{Hedge, HedgeConfig};
 pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
 pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};
+pub use sliding_window::{
+    SlidingWindowCircuitBreaker, SlidingWindowConfig, SlidingWindowStatistics,
+};
 pub use time_limiter::{TimeLimiter, TimeLimiterStatistics};
