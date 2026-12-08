@@ -37,12 +37,14 @@
 //! correct, and fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free
 //! data structure on a hot path.
 
+mod containers;
 mod helpers;
 mod run;
 mod sync;
 mod tvar;
 mod tx;
 
+pub use containers::{TArray, TBQueue, TMVar, TMap, TQueue, TSet};
 pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
 pub use run::{atomically, atomically_blocking, atomically_try, atomically_try_blocking};
 pub use tvar::TVar;

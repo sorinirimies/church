@@ -19,7 +19,7 @@ atomically_blocking(|tx| {
 A transaction takes effect all at once or not at all, and never sees a state that did not exist. `retry` (and `check`) waits until a variable the transaction read changes;
 `or_else` tries one transaction and, if it retries, another. The same transactions run in async code with `atomically(..).await`, without blocking the thread.
 
-Included: `Counter`, `Gauge`, `StateMachine`, `Semaphore` and `RateWindow`, small structures whose operations take a `Tx` so they combine with each other and with your own variables in one
+Included: `TMVar`, `TQueue`, `TBQueue` (bounded, with back-pressure), `TArray`, `TMap` and `TSet` (bucketed, so different keys rarely conflict), and `Counter`, `Gauge`, `StateMachine`, `Semaphore` and `RateWindow`, small structures whose operations take a `Tx` so they combine with each other and with your own variables in one
 transaction. They are ports of the Kotlin helpers in [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit).
 
 **Rules:** the closure may run several times and must have no effects of its own (no printing, no sending): do those after `atomically` returns.
