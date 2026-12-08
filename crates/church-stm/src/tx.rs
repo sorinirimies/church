@@ -237,6 +237,11 @@ impl Tx {
         true
     }
 
+    /// Whether the attempt has read anything: a retry that has not cannot ever be woken.
+    pub(crate) fn has_reads(&self) -> bool {
+        !self.reads.is_empty()
+    }
+
     /// After a retry: arrange to be woken when something read changes. `false`: something already has, run again now. With nothing read there is
     /// nothing to wait for, and the wait never ends.
     pub(crate) fn watch(&self, waker: &Waker) -> bool {

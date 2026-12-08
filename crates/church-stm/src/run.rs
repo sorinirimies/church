@@ -42,6 +42,11 @@ where
                     loom::thread::yield_now();
                 }
                 Err(abort) if abort.0 == Kind::Retry => {
+                    // nothing was read, so nothing can ever change to wake it: say so now instead of sleeping forever (Arrow's `BlockedIndefinitely`)
+                    assert!(
+                        tx.has_reads(),
+                        "church-stm: a transaction retried without reading any TVar, so nothing could ever wake it"
+                    );
                     if tx.watch(cx.waker()) {
                         return Poll::Pending;
                     }

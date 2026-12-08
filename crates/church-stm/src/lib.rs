@@ -25,6 +25,8 @@
 //!
 //! # Rules
 //!
+//! A transaction that retries without having read any [`TVar`] could never be woken; it panics with a message saying so instead of sleeping forever.
+//!
 //! The closure may run several times and must not do anything the transaction cannot undo: no printing, no sending, no I/O. Put the effect after
 //! the `atomically` call, using what it returned.
 //!

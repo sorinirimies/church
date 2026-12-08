@@ -236,3 +236,26 @@ fn handles_are_the_same_variable_and_debug_shows_the_value() {
     assert_eq!(a.read_atomic(), "xy");
     assert!(format!("{a:?}").contains("\"xy\""));
 }
+
+#[test]
+#[should_panic(expected = "retried without reading any TVar")]
+fn a_retry_that_read_nothing_panics_instead_of_sleeping_forever() {
+    atomically_blocking(|tx| tx.retry::<()>());
+}
+
+#[test]
+fn a_retry_after_or_else_that_read_something_is_fine_and_waits() {
+    // the reads of a branch that retried still count: the wait covers them
+    let flag = TVar::new(false);
+    let f = flag.clone();
+    let t = thread::spawn(move || {
+        atomically_blocking(|tx| tx.or_else(|tx| check(tx.read(&f)?), |tx| tx.retry()))
+    });
+    thread::sleep(Duration::from_millis(60));
+    assert!(!t.is_finished());
+    atomically_blocking(|tx| {
+        tx.write(&flag, true);
+        Ok(())
+    });
+    t.join().unwrap();
+}
