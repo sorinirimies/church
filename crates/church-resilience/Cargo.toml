@@ -1,0 +1,30 @@
+[package]
+name = "church-resilience"
+description = "Composable resilience for async Rust: bulkhead, adaptive limiter, rate limiter, circuit breaker, retry budget, hedging and saga, built on software transactional memory"
+readme = "README.md"
+documentation = "https://docs.rs/church-resilience"
+keywords = ["resilience", "circuit-breaker", "bulkhead", "rate-limiter", "async"]
+categories = ["concurrency", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_resilience"
+path = "src/lib.rs"
+
+[dependencies]
+church-stm = { workspace = true }
+tokio = { workspace = true, features = ["time", "sync", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

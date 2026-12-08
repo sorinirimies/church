@@ -134,6 +134,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-resilience"
+version = "0.1.0"
+dependencies = [
+ "church-stm",
+ "tokio",
+]
+
+[[package]]
 name = "church-stm"
 version = "0.1.0"
 dependencies = [
