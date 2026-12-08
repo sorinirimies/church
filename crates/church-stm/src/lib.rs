@@ -1,0 +1,47 @@
+//! Software transactional memory for Rust: [`TVar`], [`atomically`], [`retry`](Tx::retry) and [`or_else`](Tx::or_else), for plain threads and for async code.
+//!
+//! A [`TVar`] is a shared variable. A transaction is a closure that reads and writes any number of them through a [`Tx`]; it takes effect all at once or not at all, and it
+//! never sees a state that did not exist. No locks to order, no deadlocks, and operations compose: two transactions can be glued into one.
+//!
+//! ```
+//! use church_stm::{atomically_blocking, check, TVar};
+//!
+//! let from = TVar::new(100);
+//! let to = TVar::new(0);
+//! atomically_blocking(|tx| {
+//!     let balance = tx.read(&from)?;
+//!     check(balance >= 30)?; // wait (retry) until there is enough
+//!     tx.write(&from, balance - 30);
+//!     tx.modify(&to, |b| b + 30)?;
+//!     Ok(())
+//! });
+//! assert_eq!((from.read_atomic(), to.read_atomic()), (70, 30));
+//! ```
+//!
+//! # Waiting
+//!
+//! [`Tx::retry`] (or [`check`]) gives up the attempt and waits, without polling, until a variable the attempt read changes. [`Tx::or_else`] tries one transaction and, if it
+//! retries, another: `take_from_a.or_else(take_from_b)` waits on both.
+//!
+//! # Rules
+//!
+//! The closure may run several times and must not do anything the transaction cannot undo: no printing, no sending, no I/O. Put the effect after
+//! the `atomically` call, using what it returned.
+//!
+//! # How it works, and what it costs
+//!
+//! Variables carry the version of the commit that wrote them; a transaction notes the clock when it starts and never reads anything newer (the scheme of
+//! TL2). Commits are installed one at a time under a lock after the reads are checked: reads run in parallel, and writers take turns. That is simple and
+//! correct, and fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free
+//! data structure on a hot path.
+
+mod helpers;
+mod run;
+mod sync;
+mod tvar;
+mod tx;
+
+pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
+pub use run::{atomically, atomically_blocking, atomically_try, atomically_try_blocking};
+pub use tvar::TVar;
+pub use tx::{Abort, Stm, Tx, check};

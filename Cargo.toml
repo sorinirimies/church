@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# One version for every crate; `just bump X.Y.Z` edits it (and EXTRA_MANIFESTS).
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Sorin Albu-Irimies"]
+repository = "https://github.com/sorinirimies/church"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+proptest = "1"
+# Shared dependency versions live here; crates use `dep = { workspace = true }`.
+church-stm = { path = "crates/church-stm", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+# `pub` only for what another crate uses; then dead_code finds the rest.
+unreachable_pub = "warn"
+# Dead weight the compiler can see: -D warnings in the gate makes these errors.
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+unused_macro_rules = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+wildcard_imports = "warn"
+enum_glob_use = "warn"
+unused_self = "warn"
+used_underscore_binding = "warn"
+mod_module_files = "warn"
+allow_attributes_without_reason = "warn"
+manual_let_else = "warn"
+redundant_clone = "warn"
+uninlined_format_args = "warn"
+too_many_arguments = "warn"
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+
+[workspace.lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(loom)"]

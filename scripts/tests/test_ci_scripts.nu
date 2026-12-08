@@ -1,0 +1,251 @@
+#!/usr/bin/env nu
+# ── Church · test_ci_scripts.nu ───────────────────────────────────
+# The decisions the CI scripts make, without network, git or cargo.
+
+use std/assert
+use runner.nu *
+use ../ci/deps_update.nu [present commit_message series lock_versions downgrades pins pins_changed next_patch upgrade_message]
+use ../ci/publish_crate.nu [already_published package_args]
+use ../ci/apt.nu [commands]
+use ../ci/extra_checks.nu [has_features semver_skip]
+use ../ci/size_budget.nu [profile_problems budget_kb verdicts]
+use ../ci/lint_audit.nu [allows_in to_expect]
+use ../ci/gitea_release.nu [release_payload]
+use ../ci/auto_merge.nu [decide checks_green sweep_action]
+use ../ci/actions_update.nu [uses major_of bump PINNED]
+
+def "test deps_update: commit message is a dated chore deps" [] {
+    assert equal (commit_message "2026-01-02") "chore(deps): nightly cargo update 2026-01-02"
+}
+
+def "test deps_update: only existing lockfiles are touched" [] {
+    let root = ($env.CURRENT_FILE | path dirname | path join ".." "..")
+    cd $root
+    assert equal (present ["Cargo.lock" "no/such/Cargo.lock"]) ["Cargo.lock"]
+    # An ignored lockfile (some repos ignore fuzz/Cargo.lock) is not staged.
+    assert equal (present ["Cargo.toml" "scripts/project.nu"] ["scripts/project.nu"]) ["Cargo.toml"]
+}
+
+def "test deps_update: a raised requirement is a release, formatting is not" [] {
+    let before = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\na = \"1.0\"\nb = { version = \"0.3\", optional = true }\n" | from toml
+    let reordered = "[package]\nversion = \"0.1.0\"\nname = \"x\"\n[dependencies]\nb = { optional = true, version = \"0.3\" }\na = \"1.0\"\n" | from toml
+    assert not (pins_changed $before $reordered)
+    assert (pins_changed $before ($before | upsert dependencies.a "1.0.5"))
+    assert (pins_changed $before ($before | upsert dependencies.b.version "0.3.2"))
+}
+
+def "test deps_update: dev and target requirements count" [] {
+    let base = {package: {name: x}, dev-dependencies: {c: "2"}, target: {"cfg(unix)": {dependencies: {d: "0.1"}}}}
+    assert equal (pins $base) {"dev-dependencies c": "2", "cfg(unix) dependencies d": "0.1"}
+    assert (pins_changed $base ($base | upsert target."cfg(unix)".dependencies.d "0.2"))
+    assert not (pins_changed $base $base)
+}
+
+def "test deps_update: the next patch version" [] {
+    assert equal (next_patch "0.4.7") "0.4.8"
+    assert equal (next_patch "1.2.9") "1.2.10"
+    assert equal (next_patch "1.0.0-rc.1") "1.0.0"
+    assert equal (upgrade_message "2026-01-02") "chore(deps): upgrade dependencies 2026-01-02"
+}
+
+def "test deps_update: workspace requirements count" [] {
+    let ws = {workspace: {dependencies: {a: "1", b: {version: "0.2"}}}}
+    assert equal (pins $ws) {"workspace a": "1", "workspace b": "0.2"}
+    assert (pins_changed $ws ($ws | upsert workspace.dependencies.b.version "0.3"))
+}
+
+def "test publish_crate: a re-release counts as success" [] {
+    assert (already_published "error: crate version `0.1.0` is already uploaded")
+    assert (already_published "error: crate kv@0.1.0 already exists on crates.io index")
+    assert not (already_published "error: failed to verify package tarball")
+}
+
+def "test apt: nothing to install runs nothing" [] {
+    assert equal (commands [] false) []
+}
+
+def "test apt: update then install, with sudo unless root" [] {
+    let c = commands [libxkbcommon-dev] false
+    assert equal ($c | length) 2
+    assert equal ($c.0 | first 2) [sudo apt-get]
+    assert ($c.0 | any {|a| $a == update })
+    assert equal ($c.1 | last) libxkbcommon-dev
+    assert equal ((commands [x] true).0.0) apt-get
+}
+
+def "test publish_crate: one -p per crate, in order" [] {
+    assert equal (package_args [core app]) [-p core -p app]
+    assert equal (package_args []) []
+}
+
+
+
+const PR = {number: 7, author: {login: "app/dependabot"}, headRefOid: "abc", state: "OPEN"}
+
+def "test auto_merge: a green dependabot pr is merged, majors included" [] {
+    assert (decide ($PR | insert title "ci(deps): bump softprops/action-gh-release from 2 to 3") "abc").merge
+}
+
+def "test auto_merge: others, closed prs and moved branches are left" [] {
+    assert not (decide ($PR | update author {login: "sorinirimies"}) "abc").merge
+    assert not (decide ($PR | update state "MERGED") "abc").merge
+    assert not (decide $PR "def").merge
+}
+
+def "test auto_merge: the sweep needs every check passed" [] {
+    assert (checks_green [{conclusion: "SUCCESS"} {conclusion: "SKIPPED"} {state: "SUCCESS"}])
+    assert not (checks_green [{conclusion: "SUCCESS"} {conclusion: "FAILURE"}])
+    assert not (checks_green [{conclusion: "SUCCESS"} {status: "IN_PROGRESS", conclusion: ""}])
+    assert not (checks_green [])
+}
+
+def "test auto_merge: the sweep merges green prs, rebases conflicts and waits otherwise" [] {
+    let pr = $PR | insert mergeable "MERGEABLE" | insert statusCheckRollup [{conclusion: "SUCCESS"}]
+    assert equal (sweep_action $pr) "merge"
+    assert equal (sweep_action ($pr | update mergeable "CONFLICTING")) "rebase"
+    assert equal (sweep_action ($pr | update statusCheckRollup [{conclusion: "FAILURE"}])) "wait"
+    assert equal (sweep_action ($pr | update author {login: "someone"})) "wait"
+}
+
+def "test gitea_release: payload carries tag, title and notes" [] {
+    assert equal (release_payload "v1.2.3" "KV" "notes") { tag_name: "v1.2.3", name: "KV v1.2.3", body: "notes" }
+}
+
+def "test actions_update: finds every action and major" [] {
+    let text = "steps:\n  - uses: actions/checkout@v4\n  - uses: Swatinem/rust-cache@v2\n  - uses: hustcer/setup-nu@v3\n"
+    assert equal (uses $text | get repo) ["actions/checkout" "Swatinem/rust-cache" "hustcer/setup-nu"]
+    assert equal (uses $text | get major) [4 2 3]
+}
+
+def "test actions_update: major of a release tag" [] {
+    assert equal (major_of "v5.2.0") 5
+    assert equal (major_of "v12") 12
+    assert equal (major_of "release-1") null
+}
+
+def "test actions_update: bumps older majors only" [] {
+    let text = "- uses: Swatinem/rust-cache@v2\n- uses: hustcer/setup-nu@v3\n- uses: foo/bar@v9\n"
+    let out = bump $text { "Swatinem/rust-cache": 3, "hustcer/setup-nu": 3, "foo/bar": 1 }
+    assert ($out | str contains "Swatinem/rust-cache@v3")
+    assert ($out | str contains "hustcer/setup-nu@v3")
+    assert ($out | str contains "foo/bar@v9")
+}
+
+def "test actions_update: pinned actions never move" [] {
+    let text = "- uses: actions/checkout@v4\n"
+    assert equal (bump $text { "actions/checkout": 6 }) $text
+    assert ("actions/upload-artifact" in $PINNED)
+}
+
+def "test actions_update: v1 does not touch v10" [] {
+    let out = bump "- uses: a/b@v1\n- uses: a/b@v10\n" { "a/b": 2 }
+    assert equal $out "- uses: a/b@v2\n- uses: a/b@v10\n"
+}
+
+const LOCK = '[[package]]
+name = "syn"
+version = "1.0.109"
+
+[[package]]
+name = "syn"
+version = "2.0.100"
+
+[[package]]
+name = "wasi"
+version = "0.11.0+wasi-snapshot-preview1"
+'
+
+def "test deps_update: lock_versions keeps the highest version and drops build metadata" [] {
+    assert equal (lock_versions $LOCK) {"syn@1": "1.0.109", "syn@2": "2.0.100", "wasi@0.11": "0.11.0"}
+}
+
+def "test deps_update: series groups semver-compatible versions" [] {
+    assert equal (["1.4.2" "0.53.5" "0.0.3" "2.0.0-rc.1" "0.11.0+wasi"] | each {|v| series $v }) ["1" "0.53" "0.0.3" "2" "0.11"]
+}
+
+# windows-targets 0.53 left flashkraft's lock and 0.52 stayed: no downgrade.
+def "test deps_update: a series that drops out is no downgrade" [] {
+    let before = lock_versions '[[package]]
+name = "w"
+version = "0.52.6"
+
+[[package]]
+name = "w"
+version = "0.53.5"
+'
+    let after = lock_versions '[[package]]
+name = "w"
+version = "0.52.6"
+'
+    assert equal (downgrades $before $after) []
+    let yanked = lock_versions '[[package]]
+name = "w"
+version = "0.53.4"
+'
+    assert equal (downgrades $before $yanked) ["w@0.53 0.53.5 -> 0.53.4"]
+}
+
+def "test deps_update: downgrades lists lowered packages only" [] {
+    let before = {syn: "2.0.100", serde: "1.0.200", gone: "1.0.0"}
+    let after = {syn: "2.0.101", serde: "1.0.199", new: "0.1.0"}
+    assert equal (downgrades $before $after) ["serde 1.0.200 -> 1.0.199"]
+}
+
+def "test deps_update: a crate kept at two versions is no downgrade" [] {
+    let lock = lock_versions $LOCK
+    assert equal (downgrades $lock $lock) []
+}
+
+def "test extra_checks: features exist only when declared" [] {
+    assert (has_features {features: {serde: []}})
+    assert not (has_features {features: {}})
+    assert not (has_features {package: {name: x}})
+}
+
+def "test extra_checks: semver skips an unpublished crate only" [] {
+    assert ((semver_skip 404) | str contains "not published")
+    assert equal (semver_skip 200) null
+}
+
+def "test size_budget: a slim release profile has no problems" [] {
+    let slim = {profile: {release: {lto: true, codegen-units: 1, strip: true, opt-level: "s"}}}
+    assert equal (profile_problems $slim) []
+    assert equal (profile_problems {profile: {release: {lto: "fat", codegen-units: 1, strip: "symbols", opt-level: "z"}}}) []
+}
+
+def "test size_budget: each missing or weak setting is named" [] {
+    let p = (profile_problems {profile: {release: {lto: false, codegen-units: 16}}})
+    assert equal ($p | length) 4
+    assert ($p | any {|l| $l | str contains "lto" })
+    assert ($p | any {|l| $l | str contains "strip" })
+    assert equal (profile_problems {package: {name: x}} | length) 4
+}
+
+def "test size_budget: a per-binary budget beats the default" [] {
+    assert equal (budget_kb "a" {default: 100, a: 500}) 500
+    assert equal (budget_kb "b" {default: 100, a: 500}) 100
+}
+
+def "test size_budget: over means strictly more KiB than the budget" [] {
+    let r = (verdicts [{bin: "a", bytes: 102400} {bin: "b", bytes: 102401}] {default: 100})
+    assert equal ($r | get over) [false true]
+    assert equal ($r | get kb) [100 101]
+}
+
+def "test lint_audit: finds outer and inner allow attributes, with their line" [] {
+    let src = "fn a() {}\n#[allow(dead_code, reason = \"x\")]\nfn b() {}\n    #![allow(unused)]\n#[expect(dead_code)]\n"
+    assert equal (allows_in $src | get line) [2 4]
+    assert equal (allows_in $src | first | get text) '#[allow(dead_code, reason = "x")]'
+}
+
+def "test lint_audit: keep-allow lines and other attributes are left alone" [] {
+    assert equal (allows_in "#[allow(unused)] // keep-allow\n#[derive(Debug)]\n// #[allow(x)] in prose\nlet allow = 1;\n") []
+}
+
+def "test lint_audit: fix turns allow into expect and keeps the layout" [] {
+    let src = "#[allow(dead_code)]\nfn a() {}\n  #![allow(unused)]\n#[allow(x)] // keep-allow\n"
+    assert equal (to_expect $src) "#[expect(dead_code)]\nfn a() {}\n  #![expect(unused)]\n#[allow(x)] // keep-allow\n"
+    assert equal (to_expect "fn a() {}") "fn a() {}"
+}
+
+def main [] { run-tests }

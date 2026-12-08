@@ -1,0 +1,141 @@
+//! Running a transaction: again after a conflict, asleep after a retry.
+
+use crate::tx::{Kind, Stm, Tx};
+#[cfg(loom)]
+use loom::thread::{self, Thread};
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+#[cfg(not(loom))]
+use std::thread::{self, Thread};
+
+/// After this many conflicts in a row, give the executor a turn instead of spinning.
+const CONFLICTS_BEFORE_YIELD: u32 = 64;
+
+struct Run<F, T> {
+    f: F,
+    /// Whether a result is to be committed. A failed result of [`atomically_try`] is returned as it is and its writes are dropped.
+    keep: fn(&T) -> bool,
+}
+
+impl<F, T> Unpin for Run<F, T> {}
+
+impl<T, F> Future for Run<F, T>
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+{
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = self.get_mut();
+        let mut conflicts = 0;
+        loop {
+            let mut tx = Tx::begin();
+            match (this.f)(&mut tx) {
+                Ok(value) => {
+                    if !(this.keep)(&value) || tx.commit() {
+                        return Poll::Ready(value);
+                    }
+                    conflicts += 1;
+                    #[cfg(loom)]
+                    loom::thread::yield_now();
+                }
+                Err(abort) if abort.0 == Kind::Retry => {
+                    if tx.watch(cx.waker()) {
+                        return Poll::Pending;
+                    }
+                    // something it read has changed already: run again now
+                    #[cfg(loom)]
+                    loom::thread::yield_now();
+                }
+                Err(_) => conflicts += 1,
+            }
+            // the other transaction that caused the conflict needs the processor to finish: give it up (and tell loom that this loop makes no progress alone)
+            #[cfg(loom)]
+            loom::thread::yield_now();
+            if conflicts >= CONFLICTS_BEFORE_YIELD {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+/// Run `f` as one transaction: all its reads and writes of [`TVar`](crate::TVar)s happen at once or not at all, and it never sees a state that did not exist.
+/// It runs again when something it read was committed over, and when it [`retry`](crate::Tx::retry)s it waits until a variable it read changes.
+///
+/// `f` may run many times and must have no effects of its own. The returned future needs no particular runtime.
+pub fn atomically<T, F>(f: F) -> impl Future<Output = T>
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+{
+    Run { f, keep: |_| true }
+}
+
+/// Like [`atomically`], for a transaction that can fail: when `f` returns `Ok(Err(e))` nothing it wrote is kept and `Err(e)` is the answer.
+pub fn atomically_try<T, E, F>(f: F) -> impl Future<Output = Result<T, E>>
+where
+    F: FnMut(&mut Tx) -> Stm<Result<T, E>>,
+{
+    Run {
+        f,
+        keep: Result::is_ok,
+    }
+}
+
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Run a future to its end on this thread, parked while it waits.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
+            return v;
+        }
+        thread::park();
+    }
+}
+
+/// [`atomically`] for plain threads: the calling thread sleeps while the transaction waits in a [`retry`](crate::Tx::retry).
+///
+/// ```
+/// # use church_stm::{atomically_blocking, TVar};
+/// let counter = TVar::new(0);
+/// let n = atomically_blocking(|tx| tx.modify(&counter, |n| n + 1));
+/// assert_eq!(n, 1);
+/// ```
+pub fn atomically_blocking<T, F>(f: F) -> T
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+{
+    block_on(atomically(f))
+}
+
+/// [`atomically_try`] for plain threads.
+///
+/// ```
+/// # use church_stm::{atomically_try_blocking, TVar};
+/// let balance = TVar::new(10);
+/// let result = atomically_try_blocking(|tx| {
+///     let b = tx.read(&balance)?;
+///     tx.write(&balance, b - 20);
+///     Ok(if b - 20 < 0 { Err("overdrawn") } else { Ok(b - 20) })
+/// });
+/// assert_eq!(result, Err("overdrawn"));
+/// assert_eq!(balance.read_atomic(), 10, "the write was undone");
+/// ```
+pub fn atomically_try_blocking<T, E, F>(f: F) -> Result<T, E>
+where
+    F: FnMut(&mut Tx) -> Stm<Result<T, E>>,
+{
+    block_on(atomically_try(f))
+}

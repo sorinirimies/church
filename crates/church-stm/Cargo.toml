@@ -1,0 +1,32 @@
+[package]
+name = "church-stm"
+description = "Software transactional memory for Rust: TVar, atomically, retry and or_else, for sync and async code"
+readme = "README.md"
+documentation = "https://docs.rs/church-stm"
+keywords = ["stm", "transactional-memory", "concurrency", "async", "tvar"]
+categories = ["concurrency", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_stm"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+tokio = { workspace = true }
+proptest = { workspace = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
