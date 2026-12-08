@@ -1,0 +1,28 @@
+[package]
+name = "church-saga"
+description = "Sagas for async Rust: a typed chain of steps, each with a compensation that undoes it, run in reverse when a later step fails"
+readme = "README.md"
+documentation = "https://docs.rs/church-saga"
+keywords = ["saga", "compensation", "transaction", "workflow", "async"]
+categories = ["asynchronous", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_saga"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

@@ -12,7 +12,8 @@ compose. A workspace, one crate per idea, only where Rust does not already have 
 | Crate | What it is | State |
 |---|---|---|
 | [`church-stm`](crates/church-stm) | Software transactional memory: `TVar`, `atomically`, `retry`, `or_else`, for threads and for async code; a counter, gauge, state machine, semaphore and rate window built on it | usable, 0.1 |
-| `church-resilience` | Composable bulkhead, limiter, circuit breaker and retry budget on top of STM (the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit)) | planned |
+| [`church-resilience`](crates/church-resilience) | Bulkhead, adaptive limiter, rate limiter, circuit breaker, time limiter, retry with a budget and hedged requests, composable as policies, on STM (the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit)) | usable, 0.1 |
+| [`church-saga`](crates/church-saga) | Sagas: a typed chain of steps with compensations, undone newest first when a later step fails | usable, 0.1 |
 
 ## `church-stm` in a minute
 

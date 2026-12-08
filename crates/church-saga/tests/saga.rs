@@ -1,0 +1,313 @@
+//! Sagas: forward order, compensation in reverse, typed hand-over, failing compensations, and a cart that really is undone.
+
+use church_saga::{OnCompensationFailure, Saga};
+use std::sync::{Arc, Mutex};
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn note(log: &Log, what: impl Into<String>) {
+    log.lock().expect("test lock").push(what.into());
+}
+
+#[tokio::test]
+async fn every_step_runs_in_order_and_the_output_is_the_last_steps() {
+    let log: Log = Arc::default();
+    let (l1, l2, l3) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+    let outcome = Saga::start(
+        "one",
+        move |n: u32| async move {
+            note(&l1, "one");
+            Ok::<_, String>(n + 1)
+        },
+        |_| async { Ok(()) },
+    )
+    .then(
+        "two",
+        move |n| async move {
+            note(&l2, format!("two got {n}"));
+            Ok(n * 10)
+        },
+        |_| async { Ok(()) },
+    )
+    .then(
+        "three",
+        move |n| async move {
+            note(&l3, format!("three got {n}"));
+            Ok(format!("done {n}"))
+        },
+        |_| async { Ok(()) },
+    )
+    .run(1)
+    .await;
+    assert_eq!(
+        outcome.result,
+        Ok("done 20".to_string()),
+        "a different type at the end: the chain is typed"
+    );
+    assert_eq!(outcome.completed, ["one", "two", "three"]);
+    assert!(outcome.compensated.is_empty() && outcome.is_success());
+    assert_eq!(
+        *log.lock().expect("test lock"),
+        ["one", "two got 2", "three got 20"]
+    );
+}
+
+#[tokio::test]
+async fn a_failing_step_undoes_the_ones_before_it_newest_first_and_never_the_failed_or_later_ones()
+{
+    let log: Log = Arc::default();
+    let step = |name: &'static str, log: &Log| {
+        let (run, undo) = (Arc::clone(log), Arc::clone(log));
+        (
+            move |n: u32| async move {
+                note(&run, format!("do {name}"));
+                Ok::<_, String>(n + 1)
+            },
+            move |_n: u32| async move {
+                note(&undo, format!("undo {name}"));
+                Ok(())
+            },
+        )
+    };
+    let (a_do, a_undo) = step("a", &log);
+    let (b_do, b_undo) = step("b", &log);
+    let (d_do, d_undo) = step("d", &log);
+    let log_c = Arc::clone(&log);
+    let outcome = Saga::start("a", a_do, a_undo)
+        .then("b", b_do, b_undo)
+        .then(
+            "c",
+            move |_n: u32| async move {
+                note(&log_c, "do c (fails)");
+                Err::<u32, _>("c broke".to_string())
+            },
+            |_n: u32| async { Ok(()) },
+        )
+        .then("d", d_do, d_undo)
+        .run(0)
+        .await;
+    assert_eq!(
+        outcome.failure().map(|f| (f.step, f.error.as_str())),
+        Some(("c", "c broke"))
+    );
+    assert_eq!(outcome.completed, ["a", "b"]);
+    assert_eq!(outcome.compensated, ["b", "a"]);
+    assert!(outcome.fully_compensated());
+    assert_eq!(
+        *log.lock().expect("test lock"),
+        ["do a", "do b", "do c (fails)", "undo b", "undo a"],
+        "d never ran, c is not undone"
+    );
+}
+
+#[tokio::test]
+async fn a_compensation_receives_what_its_step_produced() {
+    let seen: Arc<Mutex<Option<u32>>> = Arc::default();
+    let s2 = Arc::clone(&seen);
+    let outcome = Saga::start(
+        "reserve",
+        |()| async { Ok::<_, String>(42u32) },
+        move |reservation| async move {
+            *s2.lock().expect("test lock") = Some(reservation);
+            Ok(())
+        },
+    )
+    .then_irreversible("explode", |_| async { Err::<u32, _>("boom".to_string()) })
+    .run(())
+    .await;
+    assert!(outcome.fully_compensated());
+    assert_eq!(
+        *seen.lock().expect("test lock"),
+        Some(42),
+        "the id to release is the one the step returned"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_compensation_is_reported_and_by_default_the_rest_are_still_undone() {
+    let log: Log = Arc::default();
+    let (l_a, l_c) = (Arc::clone(&log), Arc::clone(&log));
+    let outcome = Saga::start(
+        "a",
+        |()| async { Ok::<_, String>(1u32) },
+        move |_| async move {
+            note(&l_a, "undo a");
+            Ok(())
+        },
+    )
+    .then(
+        "b",
+        |n| async move { Ok::<_, String>(n + 1) },
+        |_| async { Err("cannot undo b".to_string()) },
+    )
+    .then(
+        "c",
+        |n| async move { Ok(n + 1) },
+        move |_| async move {
+            note(&l_c, "undo c");
+            Ok(())
+        },
+    )
+    .then_irreversible("d", |_| async { Err::<u32, _>("d failed".to_string()) })
+    .run(())
+    .await;
+    assert_eq!(
+        outcome.compensated,
+        ["c", "a"],
+        "c and a were undone; b could not be"
+    );
+    assert_eq!(outcome.compensation_failures.len(), 1);
+    assert_eq!(
+        (
+            outcome.compensation_failures[0].step,
+            outcome.compensation_failures[0].error.as_str()
+        ),
+        ("b", "cannot undo b")
+    );
+    assert!(
+        !outcome.fully_compensated(),
+        "something was left undone: a person needs to know"
+    );
+    assert_eq!(*log.lock().expect("test lock"), ["undo c", "undo a"]);
+}
+
+#[tokio::test]
+async fn with_stop_the_first_failed_compensation_ends_the_rollback() {
+    let log: Log = Arc::default();
+    let l_a = Arc::clone(&log);
+    let outcome = Saga::start(
+        "a",
+        |()| async { Ok::<_, String>(1u32) },
+        move |_| async move {
+            note(&l_a, "undo a");
+            Ok(())
+        },
+    )
+    .then(
+        "b",
+        |n| async move { Ok::<_, String>(n + 1) },
+        |_| async { Err("stuck".to_string()) },
+    )
+    .then_irreversible("c", |_| async { Err::<u32, _>("fail".to_string()) })
+    .on_compensation_failure(OnCompensationFailure::Stop)
+    .run(())
+    .await;
+    assert_eq!(outcome.compensation_failures.len(), 1);
+    assert!(outcome.compensated.is_empty());
+    assert!(
+        log.lock().expect("test lock").is_empty(),
+        "a was left alone after b's compensation failed"
+    );
+}
+
+#[tokio::test]
+async fn a_saga_that_fails_at_the_first_step_has_nothing_to_undo() {
+    let outcome = Saga::start(
+        "only",
+        |()| async { Err::<u32, _>("no".to_string()) },
+        |_| async { Ok(()) },
+    )
+    .run(())
+    .await;
+    assert_eq!(outcome.failure().map(|f| f.step), Some("only"));
+    assert!(
+        outcome.completed.is_empty()
+            && outcome.compensated.is_empty()
+            && outcome.fully_compensated()
+    );
+}
+
+#[tokio::test]
+async fn a_cart_checkout_across_three_services_ends_done_or_undone() {
+    #[derive(Default)]
+    struct Shop {
+        stock: Mutex<u32>,
+        money_held: Mutex<u32>,
+        shipments: Mutex<u32>,
+    }
+    async fn checkout(
+        shop: Arc<Shop>,
+        courier_available: bool,
+    ) -> church_saga::Outcome<u32, String> {
+        let (s1, s2, s3, s4, s5) = (
+            Arc::clone(&shop),
+            Arc::clone(&shop),
+            Arc::clone(&shop),
+            Arc::clone(&shop),
+            Arc::clone(&shop),
+        );
+        let _ = (&s4, &s5);
+        Saga::start(
+            "reserve",
+            move |qty: u32| async move {
+                let mut stock = s1.stock.lock().expect("test lock");
+                if *stock < qty {
+                    return Err("out of stock".to_string());
+                }
+                *stock -= qty;
+                Ok(qty)
+            },
+            {
+                let s = Arc::clone(&s2);
+                move |qty| async move {
+                    *s.stock.lock().expect("test lock") += qty;
+                    Ok(())
+                }
+            },
+        )
+        .then(
+            "charge",
+            {
+                let s = Arc::clone(&s3);
+                move |qty| async move {
+                    *s.money_held.lock().expect("test lock") += qty * 10;
+                    Ok(qty)
+                }
+            },
+            {
+                let s = Arc::clone(&shop);
+                move |qty| async move {
+                    *s.money_held.lock().expect("test lock") -= qty * 10;
+                    Ok(())
+                }
+            },
+        )
+        .then_irreversible("ship", {
+            let s = Arc::clone(&shop);
+            move |qty| async move {
+                if !courier_available {
+                    return Err("no courier".to_string());
+                }
+                *s.shipments.lock().expect("test lock") += 1;
+                Ok(qty)
+            }
+        })
+        .run(3)
+        .await
+    }
+    let shop = Arc::new(Shop {
+        stock: Mutex::new(10),
+        ..Shop::default()
+    });
+    assert!(checkout(Arc::clone(&shop), true).await.is_success());
+    assert_eq!(
+        (
+            *shop.stock.lock().expect("test lock"),
+            *shop.money_held.lock().expect("test lock"),
+            *shop.shipments.lock().expect("test lock")
+        ),
+        (7, 30, 1)
+    );
+    let failed = checkout(Arc::clone(&shop), false).await;
+    assert_eq!(failed.failure().map(|f| f.step), Some("ship"));
+    assert!(failed.fully_compensated());
+    assert_eq!(
+        (
+            *shop.stock.lock().expect("test lock"),
+            *shop.money_held.lock().expect("test lock"),
+            *shop.shipments.lock().expect("test lock")
+        ),
+        (7, 30, 1),
+        "the failed checkout changed nothing"
+    );
+}

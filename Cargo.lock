@@ -142,6 +142,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-saga"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "church-stm"
 version = "0.1.0"
 dependencies = [

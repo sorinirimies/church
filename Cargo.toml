@@ -19,6 +19,7 @@ async-stm = "0.5"
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
 church-stm = { path = "crates/church-stm", version = "0.1.0" }
 church-resilience = { path = "crates/church-resilience", version = "0.1.0" }
+church-saga = { path = "crates/church-saga", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

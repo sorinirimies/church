@@ -1,0 +1,267 @@
+//! Sagas: a chain of steps, each with a **compensation** that undoes it. If a step fails, the compensations of the steps that already succeeded run, newest first,
+//! so a multi-step operation across services that cannot share a transaction still ends either done or undone.
+//!
+//! The chain is typed: each step receives the output of the step before it, and the saga returns the output of the last, so a mismatch is a compile error and not a cast
+//! that fails at run time. Ported from the saga in [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit).
+//!
+//! ```
+//! use church_saga::Saga;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! let outcome = Saga::start("reserve stock", |()| async { Ok::<_, String>(7u32) }, |_reserved| async { Ok(()) })
+//!     .then("charge card", |reserved| async move { Ok::<_, String>(reserved * 10) }, |_charged| async { Ok(()) })
+//!     .then("ship", |charged| async move { Err::<u64, _>(format!("no courier for {charged}")) }, |_| async { Ok(()) })
+//!     .run(())
+//!     .await;
+//! // "ship" failed, so "charge card" and then "reserve stock" were undone, in that order
+//! assert_eq!(outcome.failure().map(|f| f.step), Some("ship"));
+//! assert_eq!(outcome.compensated, ["charge card", "reserve stock"]);
+//! # }
+//! ```
+
+use std::future::Future;
+use std::pin::Pin;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A step failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure<E> {
+    /// The name of the step that failed.
+    pub step: &'static str,
+    /// Its error.
+    pub error: E,
+}
+
+/// A compensation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompensationFailure<E> {
+    /// The name of the step whose compensation failed.
+    pub step: &'static str,
+    /// The error of the compensation.
+    pub error: E,
+}
+
+/// How a saga ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome<T, E> {
+    /// The output of the last step, or the step that failed.
+    pub result: Result<T, StepFailure<E>>,
+    /// The steps that ran and succeeded, in order.
+    pub completed: Vec<&'static str>,
+    /// The steps whose compensation ran and succeeded, in the order they ran (newest step first).
+    pub compensated: Vec<&'static str>,
+    /// Compensations that failed. Whatever they did not undo is left as it was: needs a person or a retry.
+    pub compensation_failures: Vec<CompensationFailure<E>>,
+}
+
+impl<T, E> Outcome<T, E> {
+    /// Whether every step succeeded.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    /// The step that failed, if one did.
+    #[must_use]
+    pub fn failure(&self) -> Option<&StepFailure<E>> {
+        self.result.as_ref().err()
+    }
+
+    /// Whether the saga failed and everything that had succeeded was undone.
+    #[must_use]
+    pub fn fully_compensated(&self) -> bool {
+        self.result.is_err() && self.compensation_failures.is_empty()
+    }
+}
+
+/// What to do when a compensation itself fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnCompensationFailure {
+    /// Keep undoing the remaining steps and report what failed (the default: undo as much as possible).
+    #[default]
+    Continue,
+    /// Stop at the first compensation that fails.
+    Stop,
+}
+
+/// A compensation that has been remembered for a step that succeeded, ready to run.
+struct Undo<'a, E> {
+    step: &'static str,
+    run: Box<dyn FnOnce() -> BoxFuture<'a, Result<(), E>> + Send + 'a>,
+}
+
+/// What running the steps so far gave: the compensations to run if a later step fails, the names completed, and the output or the failure.
+struct Stage<'a, Out, E> {
+    undos: Vec<Undo<'a, E>>,
+    completed: Vec<&'static str>,
+    result: Result<Out, StepFailure<E>>,
+}
+
+type StageFn<'a, In, Out, E> = Box<dyn FnOnce(In) -> BoxFuture<'a, Stage<'a, Out, E>> + Send + 'a>;
+
+/// A saga being built. `In` is what it starts from, `Out` what the steps so far produce.
+pub struct Saga<'a, In, Out, E> {
+    stage: StageFn<'a, In, Out, E>,
+    on_compensation_failure: OnCompensationFailure,
+}
+
+impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
+    /// The first step: `action` turns the saga's input into a value; `compensation` undoes it, given that value.
+    pub fn start<A, AFut, C, CFut>(name: &'static str, action: A, compensation: C) -> Self
+    where
+        A: FnOnce(In) -> AFut + Send + 'a,
+        AFut: Future<Output = Result<Out, E>> + Send + 'a,
+        C: FnOnce(Out) -> CFut + Send + 'a,
+        CFut: Future<Output = Result<(), E>> + Send + 'a,
+        Out: Clone,
+    {
+        Self {
+            stage: Box::new(move |input| {
+                Box::pin(async move {
+                    match action(input).await {
+                        Ok(out) => {
+                            let kept = out.clone();
+                            Stage {
+                                undos: vec![Undo {
+                                    step: name,
+                                    run: Box::new(move || Box::pin(compensation(kept))),
+                                }],
+                                completed: vec![name],
+                                result: Ok(out),
+                            }
+                        }
+                        Err(error) => Stage {
+                            undos: Vec::new(),
+                            completed: Vec::new(),
+                            result: Err(StepFailure { step: name, error }),
+                        },
+                    }
+                })
+            }),
+            on_compensation_failure: OnCompensationFailure::default(),
+        }
+    }
+
+    /// The next step: `action` gets the output of the step before and produces a new value; `compensation` undoes it, given that value.
+    pub fn then<Next, A, AFut, C, CFut>(
+        self,
+        name: &'static str,
+        action: A,
+        compensation: C,
+    ) -> Saga<'a, In, Next, E>
+    where
+        Next: Send + Clone + 'a,
+        A: FnOnce(Out) -> AFut + Send + 'a,
+        AFut: Future<Output = Result<Next, E>> + Send + 'a,
+        C: FnOnce(Next) -> CFut + Send + 'a,
+        CFut: Future<Output = Result<(), E>> + Send + 'a,
+    {
+        let previous = self.stage;
+        Saga {
+            stage: Box::new(move |input| {
+                Box::pin(async move {
+                    let Stage {
+                        mut undos,
+                        mut completed,
+                        result,
+                    } = previous(input).await;
+                    let out = match result {
+                        Ok(out) => out,
+                        Err(failure) => {
+                            return Stage {
+                                undos,
+                                completed,
+                                result: Err(failure),
+                            };
+                        }
+                    };
+                    match action(out).await {
+                        Ok(next) => {
+                            let kept = next.clone();
+                            undos.push(Undo {
+                                step: name,
+                                run: Box::new(move || Box::pin(compensation(kept))),
+                            });
+                            completed.push(name);
+                            Stage {
+                                undos,
+                                completed,
+                                result: Ok(next),
+                            }
+                        }
+                        Err(error) => Stage {
+                            undos,
+                            completed,
+                            result: Err(StepFailure { step: name, error }),
+                        },
+                    }
+                })
+            }),
+            on_compensation_failure: self.on_compensation_failure,
+        }
+    }
+
+    /// A step with nothing to undo (a read, or something that cannot be undone and must come last).
+    pub fn then_irreversible<Next, A, AFut>(
+        self,
+        name: &'static str,
+        action: A,
+    ) -> Saga<'a, In, Next, E>
+    where
+        Next: Send + Clone + 'a,
+        A: FnOnce(Out) -> AFut + Send + 'a,
+        AFut: Future<Output = Result<Next, E>> + Send + 'a,
+    {
+        self.then(name, action, |_| async { Ok(()) })
+    }
+
+    /// What to do when a compensation fails.
+    #[must_use]
+    pub fn on_compensation_failure(mut self, policy: OnCompensationFailure) -> Self {
+        self.on_compensation_failure = policy;
+        self
+    }
+
+    /// Run the saga from `input`. On a failed step, the compensations of the steps that succeeded run newest first. A future dropped mid-way leaves its
+    /// compensations unrun, so run a saga to the end (or in a task you do not cancel).
+    pub async fn run(self, input: In) -> Outcome<Out, E> {
+        let policy = self.on_compensation_failure;
+        let Stage {
+            mut undos,
+            completed,
+            result,
+        } = (self.stage)(input).await;
+        let mut compensated = Vec::new();
+        let mut compensation_failures = Vec::new();
+        if result.is_err() {
+            while let Some(undo) = undos.pop() {
+                match (undo.run)().await {
+                    Ok(()) => compensated.push(undo.step),
+                    Err(error) => {
+                        compensation_failures.push(CompensationFailure {
+                            step: undo.step,
+                            error,
+                        });
+                        if policy == OnCompensationFailure::Stop {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Outcome {
+            result,
+            completed,
+            compensated,
+            compensation_failures,
+        }
+    }
+}
+
+impl<In, Out, E> std::fmt::Debug for Saga<'_, In, Out, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Saga").finish_non_exhaustive()
+    }
+}

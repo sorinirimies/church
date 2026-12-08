@@ -1,0 +1,121 @@
+//! Hedged requests: start the call; if it has not finished after `delay`, start a second identical one, and so on up to `max_hedges` extra; the first success wins and the
+//! rest are dropped. If every attempt fails the last error is returned. Cuts the slow tail of a service whose calls are sometimes slow, at the cost of extra load, so the
+//! operation must be safe to run more than once at the same time (an idempotent read). Ported from the Kotlin `hedge`.
+
+use crate::policy::{Policy, Rejected};
+use std::future::Future;
+use std::time::Duration;
+
+/// Settings of a [`Hedge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HedgeConfig {
+    /// How long to wait for an attempt before starting the next one (the second starts after `delay`, the third after `2 * delay`, ...).
+    pub delay: Duration,
+    /// Extra attempts beyond the first.
+    pub max_hedges: u32,
+}
+
+impl Default for HedgeConfig {
+    fn default() -> Self {
+        Self {
+            delay: Duration::from_millis(100),
+            max_hedges: 1,
+        }
+    }
+}
+
+/// A hedging policy.
+#[derive(Debug, Clone, Copy)]
+pub struct Hedge {
+    config: HedgeConfig,
+}
+
+impl Hedge {
+    /// A hedging policy.
+    #[must_use]
+    pub fn new(config: HedgeConfig) -> Self {
+        Self {
+            config: HedgeConfig {
+                delay: config.delay.max(Duration::from_millis(1)),
+                ..config
+            },
+        }
+    }
+}
+
+impl Policy for Hedge {
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move {
+            // the attempts are polled together on this task (no spawning: the operation may borrow), each started at its own time
+            let cfg = self.config;
+            let mut attempts: Attempts<'a, T, E> = vec![Box::pin(op())];
+            let mut started = 1u32; // attempts started so far; at most 1 + max_hedges
+            loop {
+                // while more attempts may still be started, a timer says when to start the next
+                let timer = (started <= cfg.max_hedges).then(|| tokio::time::sleep(cfg.delay));
+                match poll_any(&mut attempts, timer).await {
+                    Step::Finished(Ok(v)) => return Ok(v),
+                    Step::Finished(Err(e)) => {
+                        // another attempt is still running: it may yet succeed
+                        if !attempts.is_empty() {
+                            continue;
+                        }
+                        // none is running: start the next now if one is allowed, otherwise this was the last attempt and its error is the answer
+                        if started <= cfg.max_hedges {
+                            attempts.push(Box::pin(op()));
+                            started += 1;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                    Step::TimeToHedge => {
+                        attempts.push(Box::pin(op()));
+                        started += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The attempts that are running, each a boxed future so they can be of the same type.
+type Attempts<'a, T, E> =
+    Vec<std::pin::Pin<Box<dyn Future<Output = Result<T, Rejected<E>>> + Send + 'a>>>;
+
+enum Step<T, E> {
+    Finished(Result<T, Rejected<E>>),
+    TimeToHedge,
+}
+
+/// Wait for the first of the attempts to finish (removing it), or for the hedge timer when there is one.
+async fn poll_any<'a, T, E>(
+    attempts: &mut Attempts<'a, T, E>,
+    timer: Option<tokio::time::Sleep>,
+) -> Step<T, E> {
+    let mut timer = timer.map(Box::pin);
+    std::future::poll_fn(|cx| {
+        use std::task::Poll;
+        for i in 0..attempts.len() {
+            if let Poll::Ready(r) = attempts[i].as_mut().poll(cx) {
+                drop(attempts.swap_remove(i));
+                return Poll::Ready(Step::Finished(r));
+            }
+        }
+        if let Some(t) = timer.as_mut()
+            && t.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Step::TimeToHedge);
+        }
+        Poll::Pending
+    })
+    .await
+}
