@@ -27,6 +27,7 @@ as `Any` and casts.) A compensation receives what its step produced, so the id t
 
 **Honest outcomes:** `Outcome` says which steps completed, which were compensated, and which compensations *failed*; a saga is `fully_compensated()` only when none did. A failed
 compensation means something is left undone and a person or a retry must deal with it; `OnCompensationFailure::Stop` ends the rollback at the first one, the default continues.
+`StepFailure` and `CompensationFailure` are errors (`Display`, and `Error` with your error as the source), so they go into `anyhow` or a log line as they are.
 
 **Cancellation:** a saga future dropped mid-way leaves its compensations unrun (there is no async drop in Rust). Run it to the end, or in a task you do not cancel.
 Compensations are not retried: wrap them with `church-resilience`'s `Retry` if they can fail transiently.

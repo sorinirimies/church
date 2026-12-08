@@ -321,3 +321,36 @@ fn a_saga_can_be_printed_without_its_steps_types_being_debug() {
     );
     assert!(format!("{saga:?}").contains("Saga"));
 }
+
+#[tokio::test]
+async fn failures_are_errors_that_name_the_step_and_carry_the_cause() {
+    use std::error::Error;
+    let outcome = Saga::start(
+        "reserve",
+        |()| async { Ok::<_, std::fmt::Error>(1u32) },
+        |_| async { Err(std::fmt::Error) },
+    )
+    .then(
+        "charge",
+        |_| async { Err::<u32, _>(std::fmt::Error) },
+        |_| async { Ok(()) },
+    )
+    .run(())
+    .await;
+    let failure = outcome.failure().expect("the second step failed");
+    assert_eq!(
+        failure.to_string(),
+        format!("saga step \"charge\" failed: {}", std::fmt::Error)
+    );
+    assert!(failure.source().is_some());
+    let undo = &outcome.compensation_failures[0];
+    assert_eq!(
+        undo.to_string(),
+        format!(
+            "the compensation of saga step \"reserve\" failed: {}",
+            std::fmt::Error
+        )
+    );
+    assert!(undo.source().is_some());
+    assert!(!outcome.fully_compensated());
+}

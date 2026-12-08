@@ -34,6 +34,18 @@ pub struct StepFailure<E> {
     pub error: E,
 }
 
+impl<E: std::fmt::Display> std::fmt::Display for StepFailure<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "saga step {:?} failed: {}", self.step, self.error)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for StepFailure<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// A compensation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompensationFailure<E> {
@@ -41,6 +53,22 @@ pub struct CompensationFailure<E> {
     pub step: &'static str,
     /// The error of the compensation.
     pub error: E,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CompensationFailure<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the compensation of saga step {:?} failed: {}",
+            self.step, self.error
+        )
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CompensationFailure<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// How a saga ended.
