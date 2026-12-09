@@ -1,84 +1,84 @@
-# Church
+<h1 align="center">Church</h1>
 
-[![CI](https://github.com/sorinirimies/church/actions/workflows/ci.yml/badge.svg)](https://github.com/sorinirimies/church/actions/workflows/ci.yml)
-[![Security](https://github.com/sorinirimies/church/actions/workflows/security.yml/badge.svg)](https://github.com/sorinirimies/church/actions/workflows/security.yml)
-[![Fuzz](https://github.com/sorinirimies/church/actions/workflows/fuzz.yml/badge.svg)](https://github.com/sorinirimies/church/actions/workflows/fuzz.yml)
-[![crates.io](https://img.shields.io/crates/v/church-stm.svg)](https://crates.io/crates/church-stm)
-[![docs.rs](https://img.shields.io/docsrs/church-stm)](https://docs.rs/church-stm)
+<p align="center"><b>Small, composable building blocks for concurrent and distributed Rust.</b><br>
+Shared state without locks, actors that talk across machines, and calls that survive failure.</p>
 
-Building blocks for concurrent and distributed Rust, in the spirit of Alonzo Church's lambda calculus, of Haskell and of [Arrow](https://arrow-kt.io): small crates that
-compose. One crate per idea, only where Rust does not already have a good answer.
+<p align="center">
+<a href="https://github.com/sorinirimies/church/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/sorinirimies/church/actions/workflows/ci.yml/badge.svg"></a>
+<a href="https://github.com/sorinirimies/church/actions/workflows/security.yml"><img alt="Security" src="https://github.com/sorinirimies/church/actions/workflows/security.yml/badge.svg"></a>
+<a href="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml"><img alt="Fuzz" src="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml/badge.svg"></a>
+<a href="https://crates.io/crates/church-stm"><img alt="crates.io" src="https://img.shields.io/crates/v/church-stm.svg"></a>
+<a href="https://docs.rs/church-stm"><img alt="docs.rs" src="https://img.shields.io/docsrs/church-stm"></a>
+<img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success.svg">
+<img alt="license" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
+</p>
 
-| Crate | What it is |
-|---|---|
-| [`church-stm`](crates/church-stm) | Software transactional memory: shared state without locks in your code. `TVar`, `atomically`, `retry`, `or_else`, queues, a broadcast channel, a map and a set |
-| [`church-actor`](crates/church-actor) | Actors, and message passing between nodes: at-least-once and ordered delivery, questions across nodes, a journal for restarts, frames sealed with post-quantum keys |
-| [`church-resilience`](crates/church-resilience) | Bulkhead, circuit breakers, rate and adaptive limiters, time limiter, retry, hedging, failover, cache, composable as policies; TOML configuration, a `tower` layer, Redis |
-| [`church-schedule`](crates/church-schedule) | Schedules as values (exponential, fibonacci, jitter, caps, `and`/`or`) and the retry and repeat runners on them |
-| [`church-saga`](crates/church-saga) | Sagas: a typed chain of steps with compensations, undone newest first when a later step fails |
+Named for Alonzo Church, whose lambda calculus is where composing small functions into large ones began. The crates follow that idea, as Haskell and
+[Arrow](https://arrow-kt.io) do: values that describe what should happen, combined with a few operators, with the effects at the edge.
 
-`church-resilience` is the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit); the two share state through one Redis.
+## The crates
+
+| Crate | Use it when | In one line |
+|---|---|---|
+| [`church-stm`](crates/church-stm) | several pieces of shared state must change together | Software transactional memory: `TVar`, `atomically`, `retry`, `or_else`, queues, a broadcast channel, a map and a set |
+| [`church-actor`](crates/church-actor) | work is done by independent parts that send each other messages, on one machine or many | Actors with supervision; between nodes, delivery that is acknowledged, resent and de-duplicated, ordered on request, sealed with post-quantum keys |
+| [`church-resilience`](crates/church-resilience) | you call something that can be slow, overloaded or down | Bulkhead, circuit breakers, rate and adaptive limiters, time limiter, retry, hedging, failover and cache, composed as policies |
+| [`church-schedule`](crates/church-schedule) | something must be tried again, or repeated | Schedules as values (exponential, fibonacci, jitter, caps, `and`/`or`) and the runners that follow them |
+| [`church-saga`](crates/church-saga) | a sequence of steps must be undone when a later one fails | A typed chain of steps with compensations, undone newest first |
+
+Each crate stands alone: take one, or all five.
 
 ## Install
 
 ```sh
 cargo add church-stm           # no dependencies
-cargo add church-actor         # church-stm, church-schedule, tokio
-cargo add church-resilience    # church-stm, church-schedule, tokio
-cargo add church-schedule      # tokio, for the waits
+cargo add church-actor         # needs tokio
+cargo add church-resilience    # needs tokio
+cargo add church-schedule      # needs tokio, for the waits
 cargo add church-saga          # no dependencies
 ```
 
-Features, all off by default:
+<details>
+<summary><b>Optional features</b> (all off by default)</summary>
 
 | Crate | Feature | Adds |
 |---|---|---|
-| `church-actor` | `secure` | `Sealed`: per-node identities, frames encrypted with keys from X25519 and ML-KEM-768 together |
-| `church-actor` | `mqtt` | `MqttTransport`: nodes talk through an MQTT broker, on [`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client) |
+| `church-actor` | `secure` | `Sealed`: an identity per node; frames encrypted with keys from X25519 and ML-KEM-768 together, with forward secrecy |
+| `church-actor` | `mqtt` | `MqttTransport`: nodes talk through an MQTT broker, over TCP or TLS ([`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client)) |
 | `church-actor` | `auth` | `Authenticated`: one shared key, an HMAC tag on every frame |
 | `church-resilience` | `config` | every pattern that has settings, by name, from a TOML file |
-| `church-resilience` | `tower` | `PolicyLayer`: a policy or a chain of policies as a `tower::Layer` |
+| `church-resilience` | `tower` | `PolicyLayer`: a policy, or a chain of them, as a `tower::Layer` |
 | `church-resilience` | `stream` | `through_policy`: a whole stream under a policy |
-| `church-resilience` | `redis` | `RedisSharedStateStore`: the distributed limiter and breaker on a Redis server |
+| `church-resilience` | `redis` | `RedisSharedStateStore`: one rate limit and one breaker for a whole fleet |
 | `church-schedule` | `stream` | `retry_stream`: subscribe again when a stream yields an error |
 
-Rust **1.90** or newer for `church-stm`, `church-schedule` and `church-saga`; **1.93** for `church-resilience` and `church-actor`. `unsafe` is forbidden in every crate.
+</details>
 
-## State without locks: `church-stm`
+**Rust:** 1.90 or newer for `church-stm`, `church-schedule` and `church-saga`; 1.93 for `church-resilience` and `church-actor`.
+
+## A taste of each
+
+### `church-stm`: state that changes together
 
 ```rust
 use church_stm::{atomically_blocking, check, TVar};
 
 let from = TVar::new(100);
 let to = TVar::new(0);
+
 atomically_blocking(|tx| {
     let balance = tx.read(&from)?;
-    check(balance >= 30)?;            // wait (without polling) until there is enough
+    check(balance >= 30)?;             // sleeps until there is enough, no polling
     tx.write(&from, balance - 30);
-    tx.modify(&to, |b| b + 30)?;       // both change together, or neither does
+    tx.modify(&to, |b| b + 30)?;        // both change, or neither does
     Ok(())
 });
 ```
 
-Async code uses `atomically(...).await`. The closure may run more than once and must not do anything that cannot be undone.
+No lock order to get wrong, no poisoning, nothing held across an `.await`, and two operations compose into one with `or_else`. Async code uses
+`atomically(...).await`. The closure may run more than once, so it must do nothing that cannot be undone.
 
-What it gives over a lock: several variables changing together with no lock order to get wrong, waiting on a condition without polling (`retry`), two operations composed
-into one (`or_else`), no poisoning, and nothing held across an `.await`. What it costs: 8 to 25 times a short `Mutex` section. It is for the control state of a program
-(admission, queues, routing tables, state machines), not for a hot inner loop.
-
-**What it costs** (4,000 transfers between accounts, release build, one machine; `cargo bench -p church-stm`, medians):
-
-| | 1 thread | 4 threads | 8 threads |
-|---|---|---|---|
-| 2 accounts (everyone fights): `church-stm` | 0.55 ms | 1.54 ms | 3.99 ms |
-| same: [`async-stm`](https://crates.io/crates/async-stm) | 0.50 ms | 2.49 ms | 4.40 ms |
-| same: one `Mutex` | 0.07 ms | 0.12 ms | 0.18 ms |
-| 256 accounts (rarely collide): `church-stm` | 1.01 ms | 0.81 ms | 0.65 ms |
-| same: `async-stm` | 0.91 ms | 0.73 ms | 1.11 ms |
-| same: one `Mutex` | 0.07 ms | 0.13 ms | 0.19 ms |
-
-
-## Messages between nodes: `church-actor`
+### `church-actor`: messages, here and across machines
 
 ```rust
 use church_actor::{Actor, Context, Reply, spawn};
@@ -103,32 +103,29 @@ counter.addr().send(Msg::Add(2)).await?;
 let total = counter.addr().ask(Msg::Total).await?;
 ```
 
-The same actor is reachable from another machine: `node.expose("counter", &addr, codec)` there, `node.remote(&peer, "counter", codec)` here. Between nodes a message is
-numbered, acknowledged, sent again until it is, and handed to the actor once; optionally in order, and kept in a journal across a restart. With the `secure` feature every
-node has its own identity and frames are sealed with keys that need both an X25519 and an ML-KEM-768 secret to recover, with forward secrecy. What is and is not promised is spelled out in
-[the crate's README](crates/church-actor).
+The same actor answers from another machine: `node.expose("counter", &addr, codec)` there, `node.remote(&peer, "counter", codec)` here. Between nodes
+every message is numbered, acknowledged, sent again until it is, and handed to the actor once.
 
-## Calls that fail: `church-resilience`, `church-schedule`, `church-saga`
-
-Every pattern is a `Policy`, and policies nest, outermost first:
+### `church-resilience`: calls that fail
 
 ```rust
 use church_resilience::{
     Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Policy, PolicyExt, Rejected, Retry, RetryConfig, system_clock,
 };
 
+// outermost first: a retry goes back through the breaker; the bulkhead bounds what reaches the service
 let policy = Retry::new(RetryConfig::default())
     .then(CircuitBreaker::new(CircuitBreakerConfig::default(), system_clock()))
     .then(Bulkhead::new(BulkheadConfig::default()));
 
-// your error goes in `Rejected::Failed`; the policies' own refusals are `Full`, `RateLimited`, `CircuitOpen` and `TimedOut`
 let reply: Result<String, Rejected<std::io::Error>> =
     policy.execute(|| async { fetch().await.map_err(Rejected::Failed) }).await;
 ```
 
-In a `tower` stack (`axum`, `tonic`, `hyper`) the same chain is one layer: `ServiceBuilder::new().layer(PolicyLayer::new(policy))`.
+Your error arrives as `Rejected::Failed`; a policy turning the call away is `Full`, `RateLimited`, `CircuitOpen` or `TimedOut`. In a `tower` stack
+(`axum`, `tonic`, `hyper`) the same chain is one layer: `PolicyLayer::new(policy)`.
 
-A schedule is a value, so the variants of retrying are combinations and not a function each:
+### `church-schedule`: when to try again
 
 ```rust
 use church_schedule::{Schedule, retry};
@@ -139,10 +136,11 @@ let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
     .capped(Duration::from_secs(30))
     .jittered(0.1)
     .take(5);
+
 let reply = retry(&schedule, || async { fetch().await }).await;
 ```
 
-A saga undoes the steps that succeeded when a later one fails, newest first:
+### `church-saga`: undo what was done
 
 ```rust
 use church_saga::Saga;
@@ -152,61 +150,87 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
     .then_irreversible("ship", |charge| async move { ship(charge).await })
     .run(3)
     .await;
+// if shipping fails: the card is refunded, then the stock released
 ```
 
-Each crate has an example to run: `cargo run -p church-stm --example basic`, `-p church-actor --example two_nodes`, `-p church-resilience --example policies`,
-`-p church-schedule --example backoff`, `-p church-saga --example checkout`.
+Every crate has an example to run:
+
+```sh
+cargo run -p church-stm --example basic
+cargo run -p church-actor --example two_nodes
+cargo run -p church-resilience --example policies
+cargo run -p church-schedule --example backoff
+cargo run -p church-saga --example checkout
+```
+
+## What it costs
+
+Measured on one machine, release builds, medians. Read the ratios, not the last digit.
+
+| | Cost | Next to |
+|---|---|---|
+| An STM transaction | 0.14 µs | 0.017 µs for a short `Mutex` section: **8 to 25 times** |
+| A message into an actor | 0.12 µs | 0.07 µs through a bare tokio `mpsc` |
+| A message between two nodes (numbered, acknowledged, de-duplicated) | 6 µs | an in-memory network; a real one costs more |
+| One call through a policy | 0.1 to 0.5 µs | 1.1 µs for a chain of four |
+| A bulkhead with eight callers at once | about a tokio `Semaphore` | which is what it is built on |
+
+The STM is for the control state of a program (admission, queues, routing tables, state machines), not for a hot inner loop. Details and the
+benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience](crates/church-resilience).
 
 ## How it is checked
 
-- **Tests:** unit, integration and doc tests for every crate; the examples in the crate READMEs are doc tests. Time is a hand-moved clock or paused tokio time, so no test
-  sleeps to make time pass.
-- **Coverage:** about **97 % of lines**; `just coverage-check` fails below 95 %.
-- **Concurrency:** [loom](https://github.com/tokio-rs/loom) models explore every interleaving of the small cases of the STM core; a stress suite, a model-based property
-  test and a fuzz target cover the rest. Every race that was found and fixed has a test that fails on the code before the fix.
-- **Networks that misbehave:** the actor tests lose, repeat and split frames; the MQTT transport runs against a real broker (`stem-mqtt-broker`) in the test process; the
-  Redis store runs against a real Redis in CI.
-- **Safeguards switched off on purpose:** de-duplication, session checks, tag checks, each half of the hybrid key: each makes a test fail.
-- **Kotlin:** `just interop-kotlin` runs a Rust and a Kotlin process against one Redis; each reads the other's rate limiter budget and breaker state. By hand, not in CI.
-- **Gate:** formatting, clippy with `-D warnings`, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub and Gitea.
+| | |
+|---|---|
+| **Tests** | Unit, integration and doc tests in every crate; the examples in the crate READMEs are doc tests. Time is a hand-moved clock or paused tokio time: no test sleeps to make time pass |
+| **Coverage** | About **97 % of lines**; the gate fails below 95 % |
+| **Interleavings** | [loom](https://github.com/tokio-rs/loom) explores every ordering of the small cases of the STM core; a stress suite, a model-based property test and a fuzz target cover the rest |
+| **Bad networks** | The actor tests lose, repeat and split frames. The MQTT transport runs against a real broker, a broker restart included. The Redis store runs against a real Redis in CI |
+| **Safeguards switched off** | De-duplication, session checks, tag checks, each half of the hybrid key, the one-time keys: each, removed on purpose, makes a test fail |
+| **Regressions** | Every race or lost message that was found has a test that fails on the code before the fix |
+| **Kotlin** | A Rust and a Kotlin process on one Redis read each other's rate limit and breaker state (`just interop-kotlin`, by hand) |
+| **Supply chain** | `cargo audit`, `cargo deny`, unused-dependency checks and secret scanning, on GitHub and Gitea |
 
 ## What is not claimed
 
-- **Speed in a hot loop.** A transaction costs 8 to 25 times a short lock. The benchmarks are one machine, one workload each.
-- **Reviewed cryptography.** `Sealed` uses the RustCrypto primitives (`ml-kem` is not audited); its composition (hybrid keys, forward secrecy per life of a node) has not
-  been looked at by a cryptographer.
-- **Exactly-once across restarts.** `church-actor` is at-least-once; handlers should be idempotent.
-- **Scale across machines.** 2,000 nodes are tested in one process over an in-memory network, and 100 over real TCP connections to one broker; not thousands of machines.
-- **Distributed transactions.** The STM is in-process; between nodes it is message passing.
+- **Speed in a hot loop.** A transaction costs many times a lock. The benchmarks are one machine and one workload each.
+- **Reviewed cryptography.** `Sealed` is built from the RustCrypto primitives (`ml-kem` is not audited), and its composition has not been read by a
+  cryptographer. Its forward secrecy is per life of a node, not per message.
+- **Exactly-once across restarts.** Between nodes delivery is at-least-once; handlers should be idempotent.
+- **Scale across machines.** 2,000 nodes are tested in one process, and 100 over real TCP connections to one broker. Thousands of machines are not.
+- **Distributed transactions.** The STM lives in one process. Between nodes it is message passing: nothing here makes two machines agree.
 
-Design notes, and how this relates to Arrow's STM and the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
+## Where it came from
+
+`church-resilience` began as the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), a Kotlin library on
+Arrow; the two share rate limits and breaker state through one Redis. `church-stm` follows the STM of Haskell and Arrow. What was ported, what was
+done differently and why is in [`docs/arrow-map.md`](docs/arrow-map.md).
 
 ## Development
 
 ```sh
 just                  # list tasks
-just check-all        # the quality gate: fmt, clippy, tests, docs, versions, nu tests
-just coverage-check   # line coverage, fails below 95 % (cargo-llvm-cov)
+just check-all        # the quality gate: fmt, clippy, tests, docs, versions, script tests
+just coverage-check   # line coverage, fails below 95 %
 just loom             # the STM core under every interleaving
-just features         # every feature on its own (cargo-hack)
+just features         # every feature on its own
 just test-redis       # the Redis store against a server in Docker
-just interop-kotlin   # Rust and the Kotlin kit on one Redis (Docker, JDK, Gradle)
-just fuzz-all         # every cargo-fuzz target (nightly)
+just fuzz-all         # every fuzz target (nightly)
 just audit deny       # supply chain
-cargo bench -p church-stm          # also -p church-resilience, -p church-actor
-just release-all 0.2.0             # bump, changelog, tag, push to every remote → Release workflow
+just release-all X.Y.Z    # bump, changelog, tag, push everywhere; the Release workflow publishes
 ```
 
 ```
 crates/     one crate per idea
-fuzz/       cargo-fuzz targets (nightly)
+fuzz/       cargo-fuzz targets
 interop/    the Kotlin half of the interop check
-scripts/    all tooling, Nushell only, each script with tests in scripts/tests/
+scripts/    all tooling, Nushell only, each script with tests
 docs/       design notes
 ```
 
-CI runs on GitHub and Gitea (a nu test keeps the two in sync): the gate, tests on macOS and Windows, MSRV, and nightlies for the lockfile, the supply chain and fuzzing.
-Commits follow [Conventional Commits](https://www.conventionalcommits.org); `CHANGELOG.md` is generated by [git-cliff](https://git-cliff.org).
+CI runs on GitHub and Gitea, kept in step by a test: the gate, tests on macOS and Windows, both minimum Rust versions, and nightlies for the
+lockfile, the supply chain and fuzzing. Commits follow [Conventional Commits](https://www.conventionalcommits.org); the changelog is generated by
+[git-cliff](https://git-cliff.org).
 
 ## License
 
