@@ -94,6 +94,9 @@ the read path. Not done. What does help a hot read-mostly value is not putting i
 
 ## Message passing between machines: church-actor
 
-STM is in-process. For "many nodes, message passing" the answer is not a distributed STM (that is consensus, a different problem) but `church-actor`: an actor has a transactional
-mailbox, and a `Remote` is an actor on another node, reached over a `Transport` with acknowledgements, resends on a schedule and de-duplication (at-least-once, effectively once while
-the dedupe window holds). Ordering under loss and survival of a sender restart are not promised; see the crate README.
+STM is in-process. For "many nodes, message passing" the answer is not a distributed STM (that is consensus, a different problem) but `church-actor`: an actor is one task
+with a bounded mailbox, and a `Remote` is an actor on another node, reached over a `Transport` (in memory, or MQTT on `stem-mqtt-client`) with acknowledgements, resends on a
+schedule and de-duplication. On top of that: questions across nodes, ordered delivery, a journal that carries undelivered messages over a restart, limits on what a peer can
+make a node hold, and `Sealed`, which gives every node its own identity and seals frames with keys agreed by X25519 and ML-KEM-768 together. The mailbox was a transactional
+queue at first and is a channel now (5 to 18 times faster); the STM is in the node's books, where several things change together. What it does not promise is in the crate
+README.

@@ -12,7 +12,7 @@ use ../test_redis.nu [run_args url_of test_args CONTAINER]
 use ../interop_kotlin.nu [plan]
 
 def "test remotes: all hosts, github first" [] {
-    assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg"]
+    assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg" "gitea-microlab"]
 }
 
 def "test remotes: unconfigured remotes are skipped" [] {

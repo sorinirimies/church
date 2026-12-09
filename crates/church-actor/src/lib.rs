@@ -53,3 +53,8 @@ pub use node::{
 pub use secure::{Identity, PublicIdentity, Sealed};
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};
+
+/// The README's examples are compiled and run with the doc tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

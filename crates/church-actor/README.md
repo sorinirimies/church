@@ -1,17 +1,22 @@
 # church-actor
 
-Actors, and message passing between nodes: reliable, bounded, and authenticated when you ask for it.
+Actors, and message passing between nodes: reliable, ordered when you ask, bounded, and sealed with post-quantum keys.
 
-```toml
-[dependencies]
-church-actor = "0.1"
+```sh
+cargo add church-actor
 ```
+
+| Feature | Adds |
+|---|---|
+| `mqtt` | `MqttTransport`: nodes talk through an MQTT broker ([`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client)), over TCP or TLS |
+| `secure` | `Sealed`: every node its own identity; frames encrypted and authenticated per pair of nodes, keys from X25519 and ML-KEM-768 together |
+| `auth` | `Authenticated`: one shared key, an HMAC-SHA256 tag on every frame (the light option, when all nodes are yours and the wire is already private) |
+
+Rust 1.93 or newer. `unsafe` is forbidden.
 
 ## Actors on one machine
 
-An actor owns its state and handles **one message at a time** from a bounded mailbox, so its state needs no lock. Sending to a full mailbox waits for room (back-pressure);
-closing the mailbox lets what is queued finish, and a message is either queued before the close (and handled) or handed back, never lost in between. An actor is **one task**
-and its mailbox a channel; the transactional memory ([`church-stm`](../church-stm)) is in the node's books, where several things must change together.
+An actor owns its state and handles **one message at a time** from a bounded mailbox, so its state needs no lock.
 
 ```rust
 use church_actor::{Actor, Context, Reply, spawn};
@@ -40,51 +45,86 @@ assert_eq!(addr.ask(Msg::Total).await, Ok(5));
 # }
 ```
 
-`try_send` refuses instead of waiting and hands the message back. `spawn_supervised` starts a new actor (from a factory) after a crash, up to a limit, after a delay; the message
-that was being handled is lost, the others stay queued. When an actor is given up on, what is still queued is dropped and whoever asked is told (`AskError::NoReply`)
-instead of waiting for ever.
+- **Back-pressure:** `send` to a full mailbox waits for room; `try_send` refuses and hands the message back.
+- **Closing:** what is queued is still handled; a message is either queued before the close or handed back, never lost in between.
+- **Supervision:** `spawn_supervised` starts a new actor from a factory after a crash, up to a limit, after a delay. The message being handled is lost, the others stay
+  queued. When an actor is given up on, whoever asked it something is told (`AskError::NoReply`) instead of waiting for ever.
+- **Cost:** an actor is one task and its mailbox a channel: about 0.12 µs per message, next to 0.07 µs for a bare tokio `mpsc`.
 
 ## Actors on other machines
 
-An actor on another node is a `Remote` you `send` to. Both nodes run over a `Transport` (a trait: `send` a frame to a node, `receive` the next one) and a `Codec` turns your message
-into bytes (protobuf, JSON, anything). `MemoryNetwork` is an in-process transport that can **lose, duplicate and partition** frames, for tests; `cargo run -p church-actor --example two_nodes`.
+A `Node` runs over a `Transport` (a trait: send a frame to a node, receive the next one) and a `Codec` turns your message into bytes (protobuf, JSON, anything).
+`node.expose("name", &addr, codec)` makes an actor reachable; `node.remote(&peer, "name", codec)` is its address elsewhere.
+`cargo run -p church-actor --example two_nodes` shows a greeting that arrives once although the network loses its first frame.
 
-`MqttTransport` (feature `mqtt`) moves frames through an MQTT broker on [`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client), over TCP or TLS (`connect_tls`); each
-node subscribes to `church/<node>/in`, and it reconnects by itself. Its tests run against `stem-mqtt-broker` started in the test process, a broker restart included. Any other
-transport is one `impl Transport`.
+### What is promised
 
-**What is promised: at-least-once delivery with de-duplication.**
+**At-least-once delivery, each message handed to the actor once.**
 
-- The sender numbers each message (1, 2, 3, ... per receiving node) and keeps it until the receiver **acknowledges** it, sending it again on a `church-schedule` schedule meanwhile. When the schedule ends the last resend gets one more delay for its
-  acknowledgement; then the sender gives up, counts it and calls `on_undelivered`.
-- The receiver acknowledges a message once it is **in the actor's mailbox**, and remembers the numbers it has seen, so a message sent twice (a lost ack, a duplicating network) reaches the
-  actor once. A restarted sender starts a new (later) session, so its fresh numbering is not mistaken for old repeats, and a late
-  frame of its earlier life is ignored.
-- What the receiver remembers is **bounded, never at the price of a message**: every frame says which numbers the sender has finished with, and the receiver forgets those. If one
-  message is slow and `dedupe_window` later ones are already held, the receiver takes no more from that sender (unacknowledged, so they are resent) until the slow one arrives or
-  is given up on. It never guesses that a number it has not seen was seen.
-- A full mailbox is **not acknowledged**: the sender backs off and retries, so back-pressure crosses the network. `max_outstanding` bounds what a sender keeps in flight.
+- The sender numbers each message (1, 2, 3, ... per receiving node), keeps it until the receiver acknowledges it, and sends it again on a
+  [`church-schedule`](../church-schedule) schedule meanwhile. When the schedule ends it gives up, counts it and calls `on_undelivered`.
+- The receiver acknowledges a message once it is **in the actor's mailbox** and remembers what it has seen, so a message sent twice reaches the actor once.
+- A full mailbox is not acknowledged, so back-pressure crosses the network. `max_outstanding` bounds what a sender keeps in flight.
+- `send_confirmed` tells you how it ended: `Delivered` or `Undelivered`.
 
-**Questions across nodes.** `node.expose_ask("square", &addr, question_codec, answer_codec, Msg::Square)` on one side, `node.remote_ask(&peer, "square", ..)` and
-`asker.ask(&7, Duration::from_secs(2)).await` on the other. The question and the answer both travel with the guarantees above: resent until acknowledged, asked once. Every way
-it can fail has its own error: `Undelivered`, `NoReply` (the actor dropped the reply or crashed on it; told at once), `TimedOut`, `Undecodable`. An answer is taken only from
-the node that was asked, and only for a question of this life of the asker: a third node cannot answer by guessing the question's number.
+**Questions across nodes.** `node.expose_ask(..)` on one side, `node.remote_ask(..)` and `asker.ask(&question, wait).await` on the other. Question and answer both travel
+with the guarantees above. Each failure has its own error: `Undelivered`, `NoReply`, `TimedOut`, `Undecodable`. An answer is taken only from the node that was asked.
 
-**What a peer can make a node hold is bounded.** A frame larger than `max_frame_bytes` (1 MiB) is dropped unread; at most `max_senders` (4 096) senders are remembered, so made-up
-sender names cannot grow memory; per sender at most `dedupe_window` numbers; `accept_from` drops frames from any node not on a list.
+**In order** (`NodeConfig::ordered`). An actor gets each sender's messages in the order they were sent, also when some had to be sent again.
 
-**Who is speaking.** A name on the wire proves nothing by itself. With the `auth` feature, `Authenticated::new(transport, &me, key)` wraps any transport: every frame carries an
-HMAC-SHA256 tag over sender, receiver and content, and a frame without a valid one is dropped and counted. That stops forged messages, forged acknowledgements, altered frames and
-frames redirected to another node. It is one key for the fleet (any holder can speak in any name), it does not encrypt (use TLS on the transport), and a receiver that has
-restarted cannot tell a replayed old frame from a new one.
+**Across a restart** (`NodeConfig::journal`, `FileJournal`, `Node::recover`). A message is written down before it is sent and crossed out when it is delivered or given up
+on; the next life of the node sends what is left.
 
-**MQTT** (feature `mqtt`): a node's name is one topic level whatever it contains (`/`, `+` and `#` are escaped, so a node called `+` does not read everyone's inbox), and what is
-received and not yet handled is bounded (a flood waits at the broker).
+### What is not promised
 
-**Scale, as far as it is tested:** 10 000 actors in one process, and 2 000 nodes in one process sending to a hub and to each other with nothing lost (about 3 s). That is an
-in-memory network: thousands of nodes on a real one are not tested here.
+- **Exactly-once across a restart.** A message delivered just before a stop, or resent while the receiver restarts, can arrive twice. Make handlers idempotent.
+- **That "undelivered" means "did not arrive".** It means no acknowledgement came.
+- **Order between different senders.**
+- **Agreement.** This is message passing, not a distributed transaction: nothing here makes two nodes agree.
 
-**What it costs** (`cargo bench -p church-actor`, medians, one machine under other load):
+## Limits and trust
+
+**What a peer can make a node hold is bounded.**
+
+| Setting | Default | Bounds |
+|---|---|---|
+| `max_frame_bytes` | 1 MiB | the size of one frame; larger ones are dropped unread |
+| `max_senders` | 4 096 | how many senders are remembered, so made-up names cannot grow memory |
+| `dedupe_window` | 4 096 | numbers held per sender while an earlier one is missing; beyond it the sender is made to wait, never guessed at |
+| `accept_from` | everyone | a list of nodes; frames from any other are dropped |
+
+**Who is speaking, and who can read** (feature `secure`). A name on the wire proves nothing by itself. `Sealed::new(transport, &me, identity)` wraps any transport, and
+`sealed.trust(&peer, &public_identity)` says whom to talk to.
+
+- An `Identity` is an X25519 key and an **ML-KEM-768** key (FIPS 203). The key of a pair of nodes is derived from the X25519 agreement **and** an ML-KEM secret in each
+  direction. Reading the traffic or speaking as a node takes both of that node's secrets: a quantum computer that breaks X25519 (also a future one, fed traffic recorded
+  today) is not enough, and neither is a flaw in ML-KEM.
+- Frames are sealed with XChaCha20-Poly1305: 57 bytes on top of each, and one 1.1 kB hello each way per pair of nodes.
+- A node speaks only in its own name. A forged hello cannot replace the key in use. A restarted node is reached again by itself, and what was recorded before its restart
+  cannot be replayed to it.
+- **Not given:** forward secrecy (someone who later steals an identity and has the recorded traffic can read it), and hiding who talks to whom.
+- **Not reviewed:** the primitives are the RustCrypto crates (`ml-kem` is not audited), and this composition has not been looked at by a cryptographer.
+
+## Transports
+
+- **`MemoryNetwork`**: in process, and it can lose, duplicate and partition frames. For tests, yours included.
+- **`MqttTransport`** (feature `mqtt`): each node subscribes to `church/<node>/in` on a broker, over TCP or TLS (`connect_tls`), and reconnects by itself. A node's name
+  is one topic level whatever it contains, so a node called `+` does not read everyone's inbox. Frames go at QoS 0: the node acknowledges end to end already.
+- **Your own**: one `impl Transport`.
+
+## How it is checked
+
+- A network that drops, repeats and splits: a thousand messages through it arrive once each; with `ordered`, in order.
+- The cases that were bugs each have a test: a frame resent after more later messages than the receiver remembers, a late frame of a sender's earlier life, an answer from
+  a node that was not asked.
+- Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, the tag check, and each half of the hybrid key.
+- `MqttTransport` runs against `stem-mqtt-broker` started in the test process, a broker restart included.
+- A node that dies with messages undelivered sends them in its next life (two runtimes, one journal file).
+
+**Scale, as far as it is tested:** 10 000 actors in one process; 2 000 nodes in one process sending to a hub and to each other with nothing lost, in about 3 s. That is
+an in-memory network. Thousands of nodes on a real one are not tested here.
+
+**Cost** (`cargo bench -p church-actor`, medians, one machine under other load; read the ratios):
 
 | 10 000 messages | time | per message |
 |---|---|---|
@@ -92,31 +132,9 @@ in-memory network: thousands of nodes on a real one are not tested here.
 | the same through a bare tokio `mpsc` | 0.73 ms | 0.07 µs |
 | into one actor, 8 senders | 2.1 ms | 0.21 µs |
 | the same through a bare tokio `mpsc` | 1.5 ms | 0.15 µs |
-| between two nodes, in-memory network (numbered, acknowledged, de-duplicated) | 63 ms | 6.3 µs |
+| between two nodes, in-memory network | 63 ms | 6.3 µs |
 
-A local `ask` round trip is about 9 µs (a task wake-up each way). The mailbox was a transactional queue at first: 5 times slower with one sender and 18 times with eight,
-which is why it is a channel now. Between nodes the cost is the bookkeeping (a task and four small transactions per message); a real network costs more than that.
-
-**Each node its own identity, post-quantum** (feature `secure`). `Sealed::new(transport, &me, identity)` gives a node an `Identity` (an X25519 key and an ML-KEM-768 key, FIPS 203)
-and you tell it whom to `trust` by their `PublicIdentity`. The key of a pair of nodes is derived from the X25519 agreement **and** an ML-KEM secret in each direction, so reading
-the traffic or speaking as a node needs both of that node's secrets: breaking X25519 (a quantum computer, also a future one fed traffic recorded today) is not enough, and
-neither is a flaw in ML-KEM. Frames are sealed with XChaCha20-Poly1305 (57 bytes on top of each; one 1.1 kB hello each way per pair). A node speaks only in its own name; a
-forged hello in a node's name cannot replace the key in use; a restarted node is reached again without anyone doing anything, and what was recorded before its restart cannot be
-replayed to it. Not given: forward secrecy (someone who later steals an identity and has the recorded traffic can read it) and hiding who talks to whom. The primitives are the
-RustCrypto crates; this composition has not been reviewed by a cryptographer.
-
-**In order** (`NodeConfig::ordered`): an actor gets each sender's messages in the order they were sent; one that arrives ahead of an earlier one is held until that one has come
-or its sender has given up on it.
-
-**Across a restart** (`NodeConfig::journal`, `FileJournal`, `Node::recover`): a message is written down before it is sent and crossed out when it is delivered or given up on; the
-next life of the node sends what is left. A message delivered just before the stop, whose acknowledgement was not written down, arrives twice: at-least-once across a restart.
-
-**What is not promised:** exactly-once across a restart of either side (a receiver that restarts has forgotten what it saw, so a message being resent then can arrive twice: make
-handlers idempotent); that a message reported undelivered did not arrive (only that no acknowledgement did); order between different senders; and it is not a distributed
-transaction: nothing here makes two nodes agree.
-
-Checked by tests that drop, duplicate and split the network (a thousand messages through a network that loses and repeats frames arrive once each), and by breaking the de-duplication,
-the session check, the finished-numbers report and the last wait on purpose and seeing tests fail. One sender, a full window and a lost frame (the case that used to lose a message while
-reporting it delivered) is a test of its own.
+A local `ask` round trip is about 9 µs. Between nodes the cost is the bookkeeping (a task and a few small transactions per message); a real network costs more than
+that. The sealed transport and the journal are not in the benchmark: a journal with `sync` costs a disk flush per message.
 
 MIT OR Apache-2.0.

@@ -1,9 +1,9 @@
 [package]
 name = "church-actor"
-description = "Actors and message passing between nodes: a bounded mailbox, ask (local and remote), supervision, at-least-once delivery with acknowledgements and de-duplication over any transport, bounded memory per peer and authenticated frames"
+description = "Actors and message passing between nodes: a bounded mailbox, ask (local and remote), supervision, at-least-once and ordered delivery over any transport, a journal for restarts, and frames sealed with hybrid post-quantum keys (X25519 + ML-KEM-768)"
 readme = "README.md"
 documentation = "https://docs.rs/church-actor"
-keywords = ["actor", "mailbox", "stm", "messaging", "async"]
+keywords = ["actor", "messaging", "post-quantum", "mqtt", "async"]
 categories = ["asynchronous", "concurrency", "network-programming"]
 version.workspace = true
 edition.workspace = true

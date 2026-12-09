@@ -17,6 +17,7 @@ export const REMOTES = {
     origin: "git@github.com:sorinirimies/church.git"
     gitea-starscream: "gitea@192.168.1.44:sorin/church.git"
     codeberg: "ssh://git@codeberg.org/sorinirimies/church.git"
+    gitea-microlab: "ssh://git@192.168.1.204:30009/sorin/church.git"
 }
 
 # The wanted remotes that are configured, in REMOTES order.
