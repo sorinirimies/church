@@ -20,6 +20,11 @@ path = "src/lib.rs"
 church-stm = { workspace = true }
 church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+rumqttc = { workspace = true, optional = true }
+
+[features]
+# `MqttTransport`: nodes talk through an MQTT broker (rumqttc, plain TCP).
+mqtt = ["dep:rumqttc"]
 
 [dev-dependencies]
 proptest = { workspace = true }

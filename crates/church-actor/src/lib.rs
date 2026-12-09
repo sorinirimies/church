@@ -14,6 +14,8 @@
 )]
 
 mod actor;
+#[cfg(feature = "mqtt")]
+mod mqtt;
 pub mod node;
 mod transport;
 mod wire;
@@ -22,6 +24,8 @@ pub use actor::{
     Actor, ActorHandle, Addr, AskError, Context, Exit, Reply, SendError, Supervision, spawn,
     spawn_supervised,
 };
+#[cfg(feature = "mqtt")]
+pub use mqtt::{MqttError, MqttTransport};
 pub use node::{
     Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteError, Undelivered,
     UndeliveredHook,

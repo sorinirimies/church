@@ -48,6 +48,9 @@ that was being handled is lost, the others stay queued.
 An actor on another node is a `Remote` you `send` to. Both nodes run over a `Transport` (a trait: `send` a frame to a node, `receive` the next one) and a `Codec` turns your message
 into bytes (protobuf, JSON, anything). `MemoryNetwork` is an in-process transport that can **lose, duplicate and partition** frames, for tests; `cargo run -p church-actor --example two_nodes`.
 
+`MqttTransport` (feature `mqtt`) moves frames through an MQTT broker (each node subscribes to `church/<node>/in`; QoS 1; tested against Mosquitto with `just test-mqtt`, which a GitHub job runs). Any other
+transport is one `impl Transport`.
+
 **What is promised: at-least-once delivery with de-duplication.**
 
 - The sender numbers each message and keeps it until the receiver **acknowledges** it, sending it again on a `church-schedule` schedule meanwhile. When the schedule ends it gives up,

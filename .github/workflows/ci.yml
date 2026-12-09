@@ -54,6 +54,22 @@ jobs:
       - name: Redis tests
         run: nu scripts/test_redis.nu
 
+  # The MQTT transport of church-actor against a real broker (Mosquitto in Docker): the same script `just test-mqtt` runs.
+  mqtt:
+    name: mqtt transport
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install system packages
+        run: nu scripts/ci/apt.nu
+      - name: MQTT tests
+        run: nu scripts/test_mqtt.nu
+
   # Users build on all three systems: paths and line endings differ there.
   test:
     name: test (${{ matrix.os }})

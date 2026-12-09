@@ -272,3 +272,42 @@ async fn a_send_that_is_given_up_while_waiting_for_room_queues_nothing() {
         "the abandoned 1000 never arrived"
     );
 }
+
+#[tokio::test]
+async fn an_actor_can_send_to_itself_through_its_context() {
+    struct Echo {
+        out: mpsc::UnboundedSender<u32>,
+    }
+    impl Actor for Echo {
+        type Message = u32;
+        async fn handle(&mut self, n: u32, ctx: &Context<u32>) {
+            let _ = self.out.send(n);
+            if n > 0 {
+                ctx.myself().try_send(n - 1).unwrap();
+            } else {
+                ctx.stop();
+            }
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = spawn(Echo { out: tx }, 4);
+    h.addr().send(3).await.unwrap();
+    assert_eq!(h.join().await, Exit::Stopped);
+    let got: Vec<u32> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert_eq!(got, vec![3, 2, 1, 0]);
+}
+
+#[test]
+fn a_send_error_prints_which_refusal_it_is_without_needing_the_message_to_be_debug() {
+    struct Opaque;
+    assert_eq!(
+        format!("{:?}", SendError::Full(Opaque)),
+        "SendError::Full(..)"
+    );
+    assert_eq!(
+        format!("{:?}", SendError::Closed(Opaque)),
+        "SendError::Closed(..)"
+    );
+    let boxed: Box<dyn std::error::Error> = Box::new(SendError::Full(1));
+    assert!(boxed.to_string().contains("full"));
+}

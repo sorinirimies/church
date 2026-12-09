@@ -126,7 +126,7 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 // outcome.result, outcome.completed, outcome.compensated, outcome.compensation_failures
 ```
 
-Each has an example to run: `cargo run -p church-resilience --example policies`, `-p church-schedule --example backoff`, `-p church-saga --example checkout`
+Each has an example to run (`cargo run -p church-actor --example two_nodes` too): `cargo run -p church-resilience --example policies`, `-p church-schedule --example backoff`, `-p church-saga --example checkout`
 (and `-p church-stm --example basic`). In a `tower` stack (`axum`, `tonic`, `hyper`) the same chain is one layer, with the `tower` feature:
 
 ```rust
@@ -142,7 +142,7 @@ Each crate's README has the full list of what it holds: [stm](crates/church-stm)
 
 - **Tests:** unit, integration and doc tests for every crate (the examples in the crate READMEs are doc tests, so they compile and run); the patterns are driven with a hand-moved clock (`ManualClock`) or paused tokio time, so no test sleeps
   to make time pass and the timing assertions are exact.
-- **Coverage:** about **98 % of lines and 99 % of functions** (`cargo llvm-cov`); `just coverage-check` fails below 95 %. The few uncovered lines are branches that cannot be reached
+- **Coverage:** about **96 % of lines** (`cargo llvm-cov`); `just coverage-check` fails below 95 %. The few uncovered lines are branches that cannot be reached
   by construction (a variable of the wrong type under one id).
 - **Concurrency:** stress tests, a model-based property test, a fuzz target, and [loom](https://github.com/tokio-rs/loom) models of the STM core that explore every interleaving of
   the small cases; deliberately breaking the wake-up or the read validation makes them fail. Races in the patterns (two callers and the last bulkhead slot, a trial call that

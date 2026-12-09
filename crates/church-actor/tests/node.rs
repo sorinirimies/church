@@ -1,8 +1,8 @@
 //! Nodes: delivery over a network that loses, repeats and splits, acknowledgements, resends, back-pressure across the network, and giving up.
 
 use church_actor::{
-    Actor, Addr, Codec, Confirmation, Context, FnCodec, MemoryNetwork, MemoryTransport, Node,
-    NodeConfig, NodeId, Remote, Undelivered, spawn,
+    Actor, Codec, Confirmation, Context, FnCodec, MemoryNetwork, MemoryTransport, Node, NodeConfig,
+    NodeId, Remote, Undelivered, spawn,
 };
 use church_schedule::Schedule;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -368,11 +368,170 @@ async fn a_thousand_messages_over_a_network_that_keeps_losing_frames_arrive_exac
     );
 }
 
-#[test]
-fn nothing_here_needs_the_actor_type() {
-    // compile-time: an Addr<u32> is what `expose` takes
-    fn takes(_: &Addr<u32>) {}
-    let _ = takes;
-    let counter = AtomicU32::new(0);
-    counter.fetch_add(1, Ordering::SeqCst);
+/// A transport that fails when told to, around the in-memory one.
+struct Flaky {
+    inner: MemoryTransport,
+    fail_sends: AtomicU32,
+    fail_receives: AtomicU32,
+}
+
+#[derive(Debug)]
+struct Broken;
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the link is down")
+    }
+}
+
+impl std::error::Error for Broken {}
+
+impl church_actor::Transport for Flaky {
+    type Error = Broken;
+
+    async fn send(&self, to: &NodeId, frame: Vec<u8>) -> Result<(), Broken> {
+        let n = self.fail_sends.load(Ordering::SeqCst);
+        if n > 0 {
+            self.fail_sends.store(n - 1, Ordering::SeqCst);
+            return Err(Broken);
+        }
+        church_actor::Transport::send(&self.inner, to, frame)
+            .await
+            .map_err(|e| match e {})
+    }
+
+    async fn receive(&self) -> Result<Option<(NodeId, Vec<u8>)>, Broken> {
+        let n = self.fail_receives.load(Ordering::SeqCst);
+        if n > 0 {
+            self.fail_receives.store(n - 1, Ordering::SeqCst);
+            return Err(Broken);
+        }
+        church_actor::Transport::receive(&self.inner)
+            .await
+            .map_err(|e| match e {})
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_errors_are_counted_and_do_not_stop_the_node_or_lose_the_message() {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let flaky = Flaky {
+        inner: net.endpoint(&ida),
+        fail_sends: AtomicU32::new(2),
+        fail_receives: AtomicU32::new(1),
+    };
+    let a = Node::new(ida, flaky, quick());
+    let b = Node::new(idb.clone(), net.endpoint(&idb), quick());
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(
+        Sink {
+            out: tx,
+            hold: None,
+        },
+        8,
+    );
+    b.expose("sink", &actor.addr(), codec());
+    let (ha, _hb) = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", codec());
+    assert_eq!(
+        to_b.send_confirmed(&6).await,
+        Ok(Confirmation::Delivered),
+        "the first two sends failed, the third got through"
+    );
+    assert_eq!(drain(&mut out).await, vec![6]);
+    assert!(
+        a.stats().transport_errors >= 3,
+        "two sends and one receive failed: {}",
+        a.stats().transport_errors
+    );
+    assert!(ha.is_running());
+    ha.stop();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!ha.is_running(), "stopped");
+    assert_eq!(Broken.to_string(), "the link is down");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_mailbox_is_not_acknowledged_and_the_sender_gives_up_in_the_end() {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let config = NodeConfig {
+        resend: Schedule::constant(Duration::from_millis(10)).take(2),
+        ..NodeConfig::default()
+    };
+    let a = Node::new(ida, net.endpoint(&NodeId::new("a")), config.clone());
+    let b = Node::new(idb.clone(), net.endpoint(&idb), config);
+    let (tx, _out) = mpsc::unbounded_channel();
+    let actor = spawn(
+        Sink {
+            out: tx,
+            hold: None,
+        },
+        8,
+    );
+    actor.addr().close();
+    b.expose("sink", &actor.addr(), codec());
+    let (_ha, _hb) = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", codec());
+    assert_eq!(to_b.send_confirmed(&1).await, Ok(Confirmation::Undelivered));
+    assert!(b.stats().backpressure >= 1);
+    assert_eq!(b.stats().received, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_acknowledgement_from_an_earlier_session_is_ignored() {
+    let mut p = pair(quick(), 8, None);
+    p.net.partition(p.a.id(), p.b.id());
+    p.to_b.send(&1).await.unwrap();
+    // a stray ack with a session that is not this node's current one, for the same number
+    let stray = p.net.endpoint(&NodeId::new("b"));
+    church_actor::Transport::send(
+        &stray,
+        p.a.id(),
+        church_actor::Frame::ack(12345, 1).encode(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(p.a.stats().acked, 0, "not this node's message");
+    assert_eq!(p.a.outstanding(), 1);
+    assert!(drain(&mut p.out).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sending_to_a_node_nobody_runs_is_lost_quietly_and_the_network_counts_it() {
+    let net = MemoryNetwork::new();
+    let a = Node::new(
+        NodeId::new("a"),
+        net.endpoint(&NodeId::new("a")),
+        NodeConfig {
+            resend: Schedule::constant(Duration::from_millis(5)).take(1),
+            ..NodeConfig::default()
+        },
+    );
+    let _ha = a.start();
+    let ghost = a.remote(&NodeId::new("ghost"), "x", codec());
+    assert_eq!(
+        ghost.send_confirmed(&1).await,
+        Ok(Confirmation::Undelivered)
+    );
+    assert!(net.sent() >= 1);
+    assert_eq!(net.delivered(), 0);
+    assert!(
+        format!("{net:?}").contains("MemoryNetwork")
+            && format!("{:?}", MemoryNetwork::default()).contains("sent")
+    );
+    assert!(
+        format!(
+            "{:?}{:?}",
+            NodeConfig::default(),
+            net.endpoint(&NodeId::new("z"))
+        )
+        .contains("max_outstanding")
+    );
+    assert_eq!(
+        church_actor::RemoteError::Closed.to_string(),
+        "the node is shut down"
+    );
 }
