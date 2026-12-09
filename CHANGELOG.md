@@ -4,6 +4,16 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.1.2](https://github.com/sorinirimies/church/compare/v0.1.1...v0.1.2) — 2026-12-09
+
+### ✨ Features
+
+- **church-stm:** TQueue::snapshot (every item, in order, without removing any) ([`aa90df5`](https://github.com/sorinirimies/church/commit/aa90df5b232aae64b497f294c364f60d9f756536))
+
+### 📦 Build
+
+- Church-stm, church-schedule and church-saga promise Rust 1.90 (only church-resilience needs 1.93); the MSRV jobs check it ([`9a1576d`](https://github.com/sorinirimies/church/commit/9a1576d1489618d43cc5610cc5335065282464b4))
+
 ## [0.1.1](https://github.com/sorinirimies/church/compare/v0.1.0...v0.1.1) — 2026-12-09
 
 ### ✨ Features
