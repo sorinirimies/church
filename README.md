@@ -13,8 +13,8 @@ Shared state without locks, actors that talk across machines, and calls that sur
 <img alt="license" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
 </p>
 
-Named for Alonzo Church, whose lambda calculus is where composing small functions into large ones began. The crates follow that idea, as Haskell and
-[Arrow](https://arrow-kt.io) do: values that describe what should happen, combined with a few operators, with the effects at the edge.
+Named for Alonzo Church, whose lambda calculus is where composing small functions into large ones began. The crates follow that idea, as Haskell
+does: values that describe what should happen, combined with a few operators, with the effects at the edge.
 
 ## The crates
 
@@ -202,9 +202,12 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 
 ## Where it came from
 
+Haskell, mostly. `church-stm` is the STM of *Composable Memory Transactions*: `TVar`, `retry`, `orElse`, `TQueue` and `TChan` are the same ideas
+under nearly the same names. Schedules follow Haskell's `retry` package and ZIO's `Schedule`; the actors owe a debt to Cloud Haskell and Erlang.
 `church-resilience` began as the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), a Kotlin library on
-Arrow; the two share rate limits and breaker state through one Redis. `church-stm` follows the STM of Haskell and Arrow. What was ported, what was
-done differently and why is in [`docs/arrow-map.md`](docs/arrow-map.md).
+[Arrow](https://arrow-kt.io), which carried these ideas from Haskell to Kotlin first; the two share rate limits and breaker state through one Redis.
+
+What maps to what, and where Rust does it differently: [`docs/haskell-map.md`](docs/haskell-map.md).
 
 ## Development
 
