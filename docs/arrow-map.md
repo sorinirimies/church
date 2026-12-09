@@ -83,3 +83,11 @@ Every public piece of arrow-resilience-kit has a Rust counterpart except three, 
 (Java-style properties; the TOML reader replaces it, and refuses unknown keys where the Kotlin JSON reader ignored them), and the `Flow` operators (any `Stream` works with
 `through_policy` and `retry_stream`). Kotlin's `Chaos` is a wrapper around an operation here (`Chaos::run`), not a `Policy`, because its error type is its own. The
 distributed limiter and breaker write the same string formats as the Kotlin ones; that was checked against the Kotlin source and, for Redis, by `just interop-kotlin` against the published kit 0.11.7 (a Rust and a Kotlin process sharing one Redis).
+
+## The per-variable lock: measured, left as it is
+
+"Each variable has a short internal lock" is true, and a lock-free read was considered. Measured with 8 threads reading **one** variable (the worst case), per read: a read-only
+transaction 1.9 µs; a bare `Mutex<Arc<u64>>` clone 0.76 µs; `arc_swap::ArcSwap::load_full` 0.29 µs; with one thread all of them are 7 ns and a transaction is 57 ns. A read-only
+commit takes no lock at all, so the transaction's extra cost is cache-line traffic on the shared `Arc`s (the variable, its value), which a lock-free pointer does not remove: the
+ceiling of the idea is about a quarter off one extreme benchmark. It would also add a dependency, and loom cannot model `arc-swap`, so the interleaving tests would no longer cover
+the read path. Not done. What does help a hot read-mostly value is not putting it in a transaction (`TVar::read_atomic`) or giving each reader its own copy.
