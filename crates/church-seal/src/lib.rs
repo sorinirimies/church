@@ -120,7 +120,7 @@ pub struct Settings {
     /// The furthest a message may be ahead of the last one opened. Beyond it the two peers make new keys instead of deriving that many (which would let one
     /// frame cost a lot of work). Default 65 536.
     pub max_jump: u64,
-    /// Whether a data frame under keys this peer does not have is answered with a hello (about 3.4 kB). That is how a peer that restarted is reached again
+    /// Whether a data frame under keys this peer does not have is answered with a hello (2.3 to 3.4 kB). That is how a peer that restarted is reached again
     /// without anyone doing anything. **Turn it off on a network where the sender's address can be forged** (UDP): there a small frame with a forged source
     /// makes this peer send a large reply to whoever was named. Then make new keys another way: [`Channel::rekey`] when the transport says the peer is back.
     /// Default on.

@@ -1,0 +1,23 @@
+[package]
+name = "church-integration"
+description = "Tests of the church crates together, as a program would use them (not published)"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+church-stm = { workspace = true }
+church-schedule = { workspace = true }
+church-saga = { path = "../church-saga" }
+church-seal = { workspace = true }
+church-resilience = { path = "../church-resilience" }
+church-actor = { path = "../church-actor", features = ["mqtt", "secure"] }
+stem-mqtt-broker = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "test-util"] }
+
+[lints]
+workspace = true

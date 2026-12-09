@@ -445,6 +445,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-integration"
+version = "0.5.0"
+dependencies = [
+ "church-actor",
+ "church-resilience",
+ "church-saga",
+ "church-schedule",
+ "church-seal",
+ "church-stm",
+ "stem-mqtt-broker",
+ "tokio",
+]
+
+[[package]]
 name = "church-resilience"
 version = "0.5.0"
 dependencies = [
