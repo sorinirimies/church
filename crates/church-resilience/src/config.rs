@@ -1,5 +1,4 @@
-//! Resilience settings in a TOML file: named circuit breakers, bulkheads, rate limiters and time limiters, built once and looked up by name, so an operator can tune them without a
-//! rebuild. Ported from the Kotlin `ResilienceConfig` (which reads JSON and Java-style properties; here it is TOML, and a misspelt key is an error rather than ignored).
+//! Resilience settings in a TOML file: every pattern that has settings, by name, built once and looked up by name, so an operator can tune them without a rebuild. Ported from the Kotlin `ResilienceConfig` (which reads JSON and Java-style properties; here it is TOML, and a misspelt key is an error rather than ignored).
 //!
 //! ```toml
 //! [circuit_breakers.payments]
@@ -14,15 +13,33 @@
 //! per_second = 50
 //! burst = 100
 //!
+//! wait = true              # sleep for a token instead of refusing
+//!
 //! [time_limiters.search]
 //! timeout = "2s"
+//!
+//! [sliding_window_circuit_breakers.search]
+//! window_size = 50
+//! failure_rate_threshold = 0.4
+//!
+//! [adaptive_limiters.db]
+//! initial_limit = 10
+//! latency_threshold = "250ms"
+//!
+//! [retries.payments]
+//! retries = 4
+//! base = "100ms"
+//!
+//! [hedges.search]
+//! delay = "80ms"
 //! ```
 //!
 //! Every key is optional and falls back to the pattern's default. Durations are a number with a unit: `ms`, `s`, `m` or `h` (`"250ms"`, `"1.5s"`, `"2m"`).
 
 use crate::{
-    Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, RateLimiter, RateLimiterConfig,
-    TimeLimiter, system_clock,
+    AdaptiveLimiter, AdaptiveLimiterConfig, Bulkhead, BulkheadConfig, CircuitBreaker,
+    CircuitBreakerConfig, Hedge, HedgeConfig, RateLimiter, RateLimiterConfig, Retry, RetryConfig,
+    SlidingWindowCircuitBreaker, SlidingWindowConfig, TimeLimiter, system_clock,
 };
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -35,7 +52,7 @@ pub enum ConfigError {
     Parse(String),
     /// A lookup by name found nothing.
     Unknown {
-        /// `circuit breaker`, `bulkhead`, `rate limiter` or `time limiter`.
+        /// What was looked up: `circuit breaker`, `bulkhead`, `rate limiter`, `time limiter`, `sliding-window circuit breaker`, `adaptive limiter`, `retry` or `hedge`.
         kind: &'static str,
         /// The name asked for.
         name: String,
@@ -168,6 +185,8 @@ pub struct RateLimiterSettings {
     pub per_second: f64,
     /// The size of a burst.
     pub burst: u32,
+    /// `true`: a call with no token sleeps until there is one. `false` (the default): it is refused with `RateLimited`.
+    pub wait: bool,
 }
 
 impl Default for RateLimiterSettings {
@@ -176,6 +195,7 @@ impl Default for RateLimiterSettings {
         Self {
             per_second: d.per_second,
             burst: d.burst,
+            wait: false,
         }
     }
 }
@@ -208,6 +228,179 @@ impl Default for TimeLimiterSettings {
     }
 }
 
+/// A sliding-window circuit breaker's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlidingWindowSettings {
+    /// How many of the most recent calls the failure rate is taken over.
+    pub window_size: usize,
+    /// No decision before this many calls are in the window.
+    pub minimum_calls: usize,
+    /// Open when this fraction of the calls in the window failed: in `(0, 1]`.
+    pub failure_rate_threshold: f64,
+    /// How long it stays open.
+    #[serde(deserialize_with = "duration")]
+    pub reset_timeout: Duration,
+    /// Successes while half open that close it.
+    pub half_open_success_threshold: u32,
+    /// Trial calls at the same time while half open.
+    pub half_open_max_calls: u32,
+}
+
+impl Default for SlidingWindowSettings {
+    fn default() -> Self {
+        let d = SlidingWindowConfig::default();
+        Self {
+            window_size: d.window_size,
+            minimum_calls: d.minimum_calls,
+            failure_rate_threshold: d.failure_rate_threshold,
+            reset_timeout: d.reset_timeout,
+            half_open_success_threshold: d.half_open_success_threshold,
+            half_open_max_calls: d.half_open_max_calls,
+        }
+    }
+}
+
+impl SlidingWindowSettings {
+    /// The settings as the pattern's own configuration.
+    #[must_use]
+    pub fn to_config(self) -> SlidingWindowConfig {
+        SlidingWindowConfig {
+            window_size: self.window_size,
+            minimum_calls: self.minimum_calls,
+            failure_rate_threshold: self.failure_rate_threshold,
+            reset_timeout: self.reset_timeout,
+            half_open_success_threshold: self.half_open_success_threshold,
+            half_open_max_calls: self.half_open_max_calls,
+        }
+    }
+}
+
+/// An adaptive limiter's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveLimiterSettings {
+    /// The limit it starts at.
+    pub initial_limit: u32,
+    /// The limit never goes below this.
+    pub min_limit: u32,
+    /// The limit never goes above this.
+    pub max_limit: u32,
+    /// How much the limit grows after an on-time success.
+    pub increase_step: u32,
+    /// What the limit is multiplied by on a failure or an overload.
+    pub decrease_factor: f64,
+    /// A call slower than this counts as an overload; absent turns latency detection off.
+    #[serde(deserialize_with = "opt_duration")]
+    pub latency_threshold: Option<Duration>,
+}
+
+impl Default for AdaptiveLimiterSettings {
+    fn default() -> Self {
+        let d = AdaptiveLimiterConfig::default();
+        Self {
+            initial_limit: d.initial_limit,
+            min_limit: d.min_limit,
+            max_limit: d.max_limit,
+            increase_step: d.increase_step,
+            decrease_factor: d.decrease_factor,
+            latency_threshold: d.latency_threshold,
+        }
+    }
+}
+
+impl AdaptiveLimiterSettings {
+    /// The settings as the pattern's own configuration.
+    #[must_use]
+    pub fn to_config(self) -> AdaptiveLimiterConfig {
+        AdaptiveLimiterConfig {
+            initial_limit: self.initial_limit,
+            min_limit: self.min_limit,
+            max_limit: self.max_limit,
+            increase_step: self.increase_step,
+            decrease_factor: self.decrease_factor,
+            latency_threshold: self.latency_threshold,
+        }
+    }
+}
+
+/// A retry's settings: exponential backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrySettings {
+    /// Retries after the first attempt.
+    pub retries: u32,
+    /// The wait before the first retry.
+    #[serde(deserialize_with = "duration")]
+    pub base: Duration,
+    /// What the wait is multiplied by after each retry.
+    pub factor: f64,
+    /// The longest wait.
+    #[serde(deserialize_with = "duration")]
+    pub max_delay: Duration,
+    /// Each wait is spread by up to this fraction either way; 0 turns it off.
+    pub jitter: f64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        let d = RetryConfig::default();
+        Self {
+            retries: d.retries,
+            base: d.base,
+            factor: d.factor,
+            max_delay: d.max_delay,
+            jitter: d.jitter,
+        }
+    }
+}
+
+impl RetrySettings {
+    /// The settings as the pattern's own configuration.
+    #[must_use]
+    pub fn to_config(self) -> RetryConfig {
+        RetryConfig {
+            retries: self.retries,
+            base: self.base,
+            factor: self.factor,
+            max_delay: self.max_delay,
+            jitter: self.jitter,
+        }
+    }
+}
+
+/// A hedge's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HedgeSettings {
+    /// How long to wait for an attempt before starting the next one.
+    #[serde(deserialize_with = "duration")]
+    pub delay: Duration,
+    /// Extra attempts beyond the first.
+    pub max_hedges: u32,
+}
+
+impl Default for HedgeSettings {
+    fn default() -> Self {
+        let d = HedgeConfig::default();
+        Self {
+            delay: d.delay,
+            max_hedges: d.max_hedges,
+        }
+    }
+}
+
+impl HedgeSettings {
+    /// The settings as the pattern's own configuration.
+    #[must_use]
+    pub fn to_config(self) -> HedgeConfig {
+        HedgeConfig {
+            delay: self.delay,
+            max_hedges: self.max_hedges,
+        }
+    }
+}
+
 /// The whole configuration: settings by name for each pattern.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -220,6 +413,22 @@ pub struct ResilienceConfig {
     pub rate_limiters: BTreeMap<String, RateLimiterSettings>,
     /// Time limiters by name.
     pub time_limiters: BTreeMap<String, TimeLimiterSettings>,
+    /// Sliding-window circuit breakers by name.
+    pub sliding_window_circuit_breakers: BTreeMap<String, SlidingWindowSettings>,
+    /// Adaptive limiters by name.
+    pub adaptive_limiters: BTreeMap<String, AdaptiveLimiterSettings>,
+    /// Retries by name.
+    pub retries: BTreeMap<String, RetrySettings>,
+    /// Hedges by name.
+    pub hedges: BTreeMap<String, HedgeSettings>,
+}
+
+/// Build one pattern per name.
+fn built<S, P>(settings: &BTreeMap<String, S>, make: impl Fn(&S) -> P) -> BTreeMap<String, P> {
+    settings
+        .iter()
+        .map(|(name, s)| (name.clone(), make(s)))
+        .collect()
 }
 
 impl ResilienceConfig {
@@ -232,40 +441,42 @@ impl ResilienceConfig {
         toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))
     }
 
+    /// Read a configuration from a TOML file.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Parse`] when the file cannot be read (with the path and the reason) or is not a valid configuration.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError::Parse(format!("cannot read {}: {e}", path.display())))?;
+        Self::from_toml(&text)
+    }
+
     /// Build the patterns (on the real clock).
     #[must_use]
     pub fn build(&self) -> ResilienceInstances {
         ResilienceInstances {
-            circuit_breakers: self
-                .circuit_breakers
-                .iter()
-                .map(|(n, s)| {
-                    (
-                        n.clone(),
-                        CircuitBreaker::new(s.to_config(), system_clock()),
-                    )
-                })
-                .collect(),
-            bulkheads: self
-                .bulkheads
-                .iter()
-                .map(|(n, s)| (n.clone(), Bulkhead::new(s.to_config())))
-                .collect(),
-            rate_limiters: self
-                .rate_limiters
-                .iter()
-                .map(|(n, s)| {
-                    (
-                        n.clone(),
-                        RateLimiter::refusing(s.to_config(), system_clock()),
-                    )
-                })
-                .collect(),
-            time_limiters: self
-                .time_limiters
-                .iter()
-                .map(|(n, s)| (n.clone(), TimeLimiter::new(s.timeout)))
-                .collect(),
+            circuit_breakers: built(&self.circuit_breakers, |s| {
+                CircuitBreaker::new(s.to_config(), system_clock())
+            }),
+            bulkheads: built(&self.bulkheads, |s| Bulkhead::new(s.to_config())),
+            rate_limiters: built(&self.rate_limiters, |s| {
+                if s.wait {
+                    RateLimiter::waiting(s.to_config(), system_clock())
+                } else {
+                    RateLimiter::refusing(s.to_config(), system_clock())
+                }
+            }),
+            time_limiters: built(&self.time_limiters, |s| TimeLimiter::new(s.timeout)),
+            sliding_window_circuit_breakers: built(&self.sliding_window_circuit_breakers, |s| {
+                SlidingWindowCircuitBreaker::new(s.to_config(), system_clock())
+            }),
+            adaptive_limiters: built(&self.adaptive_limiters, |s| {
+                AdaptiveLimiter::new(s.to_config(), system_clock())
+            }),
+            retries: built(&self.retries, |s| Retry::new(s.to_config())),
+            hedges: built(&self.hedges, |s| Hedge::new(s.to_config())),
         }
     }
 }
@@ -277,6 +488,14 @@ pub struct ResilienceInstances {
     bulkheads: BTreeMap<String, Bulkhead>,
     rate_limiters: BTreeMap<String, RateLimiter>,
     time_limiters: BTreeMap<String, TimeLimiter>,
+    sliding_window_circuit_breakers: BTreeMap<String, SlidingWindowCircuitBreaker>,
+    adaptive_limiters: BTreeMap<String, AdaptiveLimiter>,
+    retries: BTreeMap<String, Retry>,
+    hedges: BTreeMap<String, Hedge>,
+}
+
+fn names<V>(map: &BTreeMap<String, V>) -> Vec<&str> {
+    map.keys().map(String::as_str).collect()
 }
 
 fn find<'a, V>(
@@ -327,27 +546,94 @@ impl ResilienceInstances {
         find(&self.time_limiters, "time limiter", name)
     }
 
+    /// The sliding-window circuit breaker called `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Unknown`] when none is configured with that name.
+    pub fn sliding_window_circuit_breaker(
+        &self,
+        name: &str,
+    ) -> Result<&SlidingWindowCircuitBreaker, ConfigError> {
+        find(
+            &self.sliding_window_circuit_breakers,
+            "sliding-window circuit breaker",
+            name,
+        )
+    }
+
+    /// The adaptive limiter called `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Unknown`] when none is configured with that name.
+    pub fn adaptive_limiter(&self, name: &str) -> Result<&AdaptiveLimiter, ConfigError> {
+        find(&self.adaptive_limiters, "adaptive limiter", name)
+    }
+
+    /// The retry called `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Unknown`] when none is configured with that name.
+    pub fn retry(&self, name: &str) -> Result<&Retry, ConfigError> {
+        find(&self.retries, "retry", name)
+    }
+
+    /// The hedge called `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Unknown`] when none is configured with that name.
+    pub fn hedge(&self, name: &str) -> Result<&Hedge, ConfigError> {
+        find(&self.hedges, "hedge", name)
+    }
+
     /// The names of the circuit breakers.
     #[must_use]
     pub fn circuit_breaker_names(&self) -> Vec<&str> {
-        self.circuit_breakers.keys().map(String::as_str).collect()
+        names(&self.circuit_breakers)
     }
 
     /// The names of the bulkheads.
     #[must_use]
     pub fn bulkhead_names(&self) -> Vec<&str> {
-        self.bulkheads.keys().map(String::as_str).collect()
+        names(&self.bulkheads)
     }
 
     /// The names of the rate limiters.
     #[must_use]
     pub fn rate_limiter_names(&self) -> Vec<&str> {
-        self.rate_limiters.keys().map(String::as_str).collect()
+        names(&self.rate_limiters)
     }
 
     /// The names of the time limiters.
     #[must_use]
     pub fn time_limiter_names(&self) -> Vec<&str> {
-        self.time_limiters.keys().map(String::as_str).collect()
+        names(&self.time_limiters)
+    }
+
+    /// The names of the sliding-window circuit breakers.
+    #[must_use]
+    pub fn sliding_window_circuit_breaker_names(&self) -> Vec<&str> {
+        names(&self.sliding_window_circuit_breakers)
+    }
+
+    /// The names of the adaptive limiters.
+    #[must_use]
+    pub fn adaptive_limiter_names(&self) -> Vec<&str> {
+        names(&self.adaptive_limiters)
+    }
+
+    /// The names of the retries.
+    #[must_use]
+    pub fn retry_names(&self) -> Vec<&str> {
+        names(&self.retries)
+    }
+
+    /// The names of the hedges.
+    #[must_use]
+    pub fn hedge_names(&self) -> Vec<&str> {
+        names(&self.hedges)
     }
 }
