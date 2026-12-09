@@ -1,6 +1,7 @@
 //! Adaptive concurrency limit: the number of calls allowed at once grows by `increase_step` after each success and shrinks by `decrease_factor` on a failure (or a call
 //! slower than `latency_threshold`), within `[min_limit, max_limit]`: additive increase, multiplicative decrease, as in TCP congestion control. A call over the limit waits
-//! (an STM `retry`: no polling) for a slot. Ported from the Kotlin `AdaptiveLimiter`.
+//! (an STM `retry`: no polling) for a slot. A call that another policy in the chain turned away (an open circuit, a full bulkhead, a rate limit) says nothing about
+//! the dependency: it gives its slot back and leaves the limit where it was. Ported from the Kotlin `AdaptiveLimiter`.
 
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
@@ -137,17 +138,21 @@ impl AdaptiveLimiter {
     }
 
     /// Give the slot back and adjust the limit in one step.
-    fn release(&self, overloaded: bool) {
+    fn release(&self, verdict: Verdict) {
         let cfg = self.config;
         church_stm::atomically_blocking(|tx| {
             let mut s = tx.read(&self.state)?;
             s.in_flight = s.in_flight.saturating_sub(1);
-            if overloaded {
-                s.overloads += 1;
-                let cut = (f64::from(s.limit) * cfg.decrease_factor).floor();
-                s.limit = (cut as u32).max(cfg.min_limit);
-            } else {
-                s.limit = s.limit.saturating_add(cfg.increase_step).min(cfg.max_limit);
+            match verdict {
+                Verdict::Overloaded => {
+                    s.overloads += 1;
+                    let cut = (f64::from(s.limit) * cfg.decrease_factor).floor();
+                    s.limit = (cut as u32).max(cfg.min_limit);
+                }
+                Verdict::Healthy => {
+                    s.limit = s.limit.saturating_add(cfg.increase_step).min(cfg.max_limit);
+                }
+                Verdict::Unknown => {}
             }
             tx.write(&self.state, s);
             Ok(())
@@ -155,7 +160,18 @@ impl AdaptiveLimiter {
     }
 }
 
-/// Gives the slot back, as an overload-neutral release, when a running call is dropped.
+/// What a finished call says about the dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// It answered in time: the limit may grow.
+    Healthy,
+    /// It failed or was slow: the limit is cut.
+    Overloaded,
+    /// The call never reached it (refused by another policy, or dropped): the limit stays.
+    Unknown,
+}
+
+/// Gives the slot back, leaving the limit alone, when a running call is dropped.
 struct SlotGuard<'a> {
     limiter: &'a AdaptiveLimiter,
     armed: bool,
@@ -164,12 +180,7 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            church_stm::atomically_blocking(|tx| {
-                let mut s = tx.read(&self.limiter.state)?;
-                s.in_flight = s.in_flight.saturating_sub(1);
-                tx.write(&self.limiter.state, s);
-                Ok(())
-            });
+            self.limiter.release(Verdict::Unknown);
         }
     }
 }
@@ -196,10 +207,16 @@ impl Policy for AdaptiveLimiter {
             guard.armed = false;
             let took = Duration::from_millis(self.clock.now_ms().saturating_sub(started));
             let slow = self.config.latency_threshold.is_some_and(|t| took > t);
-            // the dependency failing or being slow is an overload; a refusal from some other policy is not
-            let overloaded =
-                slow || matches!(result, Err(Rejected::Failed(_) | Rejected::TimedOut));
-            self.release(overloaded);
+            // the dependency failing or being slow is an overload; a refusal from some other policy never reached it, and is evidence of nothing
+            let verdict = match &result {
+                Err(Rejected::Failed(_) | Rejected::TimedOut) => Verdict::Overloaded,
+                Err(Rejected::Full | Rejected::RateLimited | Rejected::CircuitOpen) => {
+                    Verdict::Unknown
+                }
+                Ok(_) if slow => Verdict::Overloaded,
+                Ok(_) => Verdict::Healthy,
+            };
+            self.release(verdict);
             result
         }
     }

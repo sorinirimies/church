@@ -127,6 +127,26 @@ async fn a_refusal_from_another_policy_is_not_an_overload() {
 }
 
 #[tokio::test]
+async fn a_refusal_from_an_inner_policy_neither_cuts_nor_raises_the_limit() {
+    // behind an open breaker every call is refused at once; that is no sign the dependency has room for more
+    let (l, _) = adaptive(10, 1, 20, None);
+    for refusal in [Rejected::Full, Rejected::RateLimited, Rejected::CircuitOpen] {
+        for _ in 0..5 {
+            let r: Out<u32> = l
+                .execute(|| {
+                    let refusal = refusal.clone();
+                    async move { Err(refusal) }
+                })
+                .await;
+            assert!(r.is_err());
+        }
+    }
+    let s = l.statistics();
+    assert_eq!((s.limit, s.overloads, s.in_flight), (10, 0, 0));
+    assert_eq!(s.total, 15, "they were admitted, and gave their slots back");
+}
+
+#[tokio::test]
 async fn a_slow_success_counts_as_an_overload_when_a_latency_threshold_is_set() {
     let (l, clock) = adaptive(10, 1, 20, Some(Duration::from_millis(100)));
     let c = clock.clone();
