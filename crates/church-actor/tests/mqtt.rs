@@ -1,11 +1,12 @@
-//! `MqttTransport` against a real broker. These run when `CHURCH_MQTT_URL` (`host:port`) is set (`just test-mqtt` starts Mosquitto in Docker and sets it) and say so and pass when it
-//! is not, because a machine without a broker is not a failure of the code.
+//! `MqttTransport` against a real broker: `stem-mqtt-broker`, started in this process for each test.
 #![cfg(feature = "mqtt")]
 
+use church_actor::mqtt_client;
 use church_actor::{
     Actor, Codec, CodecError, Confirmation, Context, MqttTransport, Node, NodeConfig, NodeId, spawn,
 };
 use church_schedule::Schedule;
+use mqtt_broker::{MqttBroker, MqttBrokerConfig};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -31,13 +32,12 @@ impl Actor for Sink {
     }
 }
 
-fn broker() -> Option<(String, u16)> {
-    let Ok(url) = std::env::var("CHURCH_MQTT_URL") else {
-        eprintln!("skipped: CHURCH_MQTT_URL is not set (run `just test-mqtt`)");
-        return None;
-    };
-    let (host, port) = url.rsplit_once(':').expect("CHURCH_MQTT_URL is host:port");
-    Some((host.to_string(), port.parse().expect("a port number")))
+/// A broker in this process, on a free port.
+async fn broker() -> (MqttBroker, String, u16) {
+    let broker = MqttBroker::new(MqttBrokerConfig::new("127.0.0.1", 0));
+    broker.start().await.expect("the broker starts");
+    let port = broker.bound_port().expect("a port");
+    (broker, "127.0.0.1".to_string(), port)
 }
 
 fn config() -> NodeConfig {
@@ -57,7 +57,7 @@ fn unique(prefix: &str) -> NodeId {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_crosses_the_broker_and_is_acknowledged() {
-    let Some((host, port)) = broker() else { return };
+    let (_broker, host, port) = broker().await;
     let (ida, idb) = (unique("a"), unique("b"));
     let a = Node::new(
         ida.clone(),
@@ -86,7 +86,7 @@ async fn a_message_crosses_the_broker_and_is_acknowledged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_sent_before_the_receiver_is_connected_arrives_through_the_resends() {
-    let Some((host, port)) = broker() else { return };
+    let (_broker, host, port) = broker().await;
     let (ida, idb) = (unique("early-a"), unique("early-b"));
     let a = Node::new(
         ida.clone(),
@@ -95,7 +95,7 @@ async fn a_message_sent_before_the_receiver_is_connected_arrives_through_the_res
     );
     let _ha = a.start();
     let to_b = a.remote(&idb, "sink", Text);
-    to_b.send(&"first".to_string()).await.unwrap(); // nobody is subscribed to b's topic yet: the broker drops it
+    to_b.send(&"first".to_string()).await.expect("accepted"); // nobody is subscribed to b's topic yet: the broker drops it (or a is not connected yet: the resends cover both)
     tokio::time::sleep(Duration::from_millis(800)).await;
     let b = Node::new(
         idb.clone(),
@@ -116,4 +116,78 @@ async fn a_message_sent_before_the_receiver_is_connected_arrives_through_the_res
         "once, although it was sent more than once"
     );
     assert_eq!(a.outstanding(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_the_broker_goes_away_and_comes_back_the_nodes_find_it_again_and_nothing_is_lost() {
+    let (broker, host, port) = broker().await;
+    let (ida, idb) = (unique("re-a"), unique("re-b"));
+    let transport_a = std::sync::Arc::new(MqttTransport::connect(&ida, &host, port));
+    let a = Node::new(ida.clone(), std::sync::Arc::clone(&transport_a), config());
+    let b = Node::new(
+        idb.clone(),
+        MqttTransport::connect(&idb, &host, port),
+        config(),
+    );
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 16);
+    b.expose("sink", &actor.addr(), Text);
+    let (_ha, _hb) = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", Text);
+    let sent = tokio::time::timeout(
+        Duration::from_secs(20),
+        to_b.send_confirmed(&"before".to_string()),
+    )
+    .await;
+    assert_eq!(sent.expect("in time"), Ok(Confirmation::Delivered));
+    assert!(transport_a.is_connected());
+
+    // the broker is gone: what is sent now waits in the node's books
+    broker.stop().await.expect("the broker stops");
+    drop(broker);
+    to_b.send(&"while it was away".to_string())
+        .await
+        .expect("accepted");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        a.stats().transport_errors > 0,
+        "sending without a broker is an error the node counts"
+    );
+
+    // a broker on the same port again
+    let again = MqttBroker::new(MqttBrokerConfig::new("127.0.0.1", port));
+    again.start().await.expect("the broker starts again");
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(20), out.recv())
+                .await
+                .expect("in time")
+                .expect("open"),
+        );
+    }
+    assert_eq!(got, ["before", "while it was away"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn options_can_be_changed_and_a_broker_that_is_not_there_is_not_fatal() {
+    let id = unique("opts");
+    let mut options = MqttTransport::options(&id, "127.0.0.1", 1);
+    assert_eq!(options.client_id, format!("church-{id}"));
+    options.username = Some("someone".into());
+    options.auto_reconnect = true; // turned off again: the transport reconnects itself
+    let nowhere = MqttTransport::with_options(&id, options);
+    assert!(!nowhere.is_connected());
+    let refused = church_actor::Transport::send(&nowhere, &unique("x"), vec![1]).await;
+    assert!(
+        refused
+            .expect_err("not connected")
+            .to_string()
+            .starts_with("mqtt: ")
+    );
+    // TLS to a port where nobody speaks TLS: no connection, no panic
+    let tls = MqttTransport::connect_tls(&id, "127.0.0.1", 1, mqtt_client::TlsOptions::new());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!tls.is_connected());
+    assert!(format!("{tls:?}").contains("MqttTransport"));
 }

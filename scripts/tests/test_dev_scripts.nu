@@ -10,7 +10,6 @@ use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
 use ../test_redis.nu [run_args url_of test_args CONTAINER]
 use ../interop_kotlin.nu [plan]
-use ../test_mqtt.nu [mqtt_run_args mqtt_addr_of mqtt_test_args]
 
 def "test remotes: all hosts, github first" [] {
     assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg"]
@@ -52,15 +51,6 @@ def "test interop: every key is unique to the run and each side both writes and 
     # what one side writes the other side reads back
     assert equal ($steps | get 1.expect) "true,false"
     assert equal ($steps | get 5.expect) "Open"
-}
-
-def "test mqtt: the broker listens for anyone on a free local port only" [] {
-    let args = (mqtt_run_args)
-    assert ("127.0.0.1::1883" in $args)
-    assert ("--rm" in $args)
-    assert (($args | last) =~ "allow_anonymous true")
-    assert equal (mqtt_addr_of "127.0.0.1:49153\n") "127.0.0.1:49153"
-    assert equal (mqtt_test_args) [test -p church-actor --features mqtt --test mqtt]
 }
 
 def "test tools: only the missing ones are installed" [] {

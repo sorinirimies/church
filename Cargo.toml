@@ -22,7 +22,9 @@ redis = { version = "1", default-features = false, features = ["tokio-comp", "co
 tower-layer = "0.3"
 tower-service = "0.3"
 tower = { version = "0.5", default-features = false, features = ["util"] }
-rumqttc = { version = "0.25", default-features = false }
+# The author's own MQTT client and broker: the MQTT transport of church-actor, and an in-process broker for its tests.
+stem-mqtt-client = "0.10"
+stem-mqtt-broker = "0.10"
 hmac = "0.12"
 # The sealed transport: hybrid key agreement (X25519 and ML-KEM-768, FIPS 203) and an AEAD.
 ml-kem = { version = "0.2", features = ["deterministic"] }

@@ -49,7 +49,8 @@ instead of waiting for ever.
 An actor on another node is a `Remote` you `send` to. Both nodes run over a `Transport` (a trait: `send` a frame to a node, `receive` the next one) and a `Codec` turns your message
 into bytes (protobuf, JSON, anything). `MemoryNetwork` is an in-process transport that can **lose, duplicate and partition** frames, for tests; `cargo run -p church-actor --example two_nodes`.
 
-`MqttTransport` (feature `mqtt`) moves frames through an MQTT broker (each node subscribes to `church/<node>/in`; QoS 1; tested against Mosquitto with `just test-mqtt`, which a GitHub job runs). Any other
+`MqttTransport` (feature `mqtt`) moves frames through an MQTT broker on [`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client), over TCP or TLS (`connect_tls`); each
+node subscribes to `church/<node>/in`, and it reconnects by itself. Its tests run against `stem-mqtt-broker` started in the test process, a broker restart included. Any other
 transport is one `impl Transport`.
 
 **What is promised: at-least-once delivery with de-duplication.**

@@ -218,10 +218,6 @@ release-preview: _check-git-cliff
 test-redis:
     nu scripts/test_redis.nu
 
-# The MQTT transport of church-actor against a real broker: starts Mosquitto in Docker, runs tests/mqtt.rs, stops it
-test-mqtt:
-    nu scripts/test_mqtt.nu
-
 # Rust and the Kotlin kit read each other's distributed limiter and breaker state through one Redis (needs Docker, a JDK and Gradle; not in CI)
 interop-kotlin:
     nu scripts/interop_kotlin.nu

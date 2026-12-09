@@ -1,14 +1,19 @@
-//! [`MqttTransport`]: nodes that talk through an MQTT broker. Each node subscribes to its own topic `church/<node>/in` and publishes to the topic of the node it sends to (QoS 1).
-//! The payload is the sender's name and the frame, so the receiver knows who to acknowledge. The broker can drop or repeat messages and a connection can break: the node's
-//! acknowledgements, resends and de-duplication take care of that, the transport only moves bytes.
+//! [`MqttTransport`]: nodes that talk through an MQTT broker, on [`stem-mqtt-client`](mqtt_client). Each node subscribes to its own topic `church/<node>/in` and publishes to
+//! the topic of the node it sends to. The payload is the sender's name and the frame, so the receiver knows who to acknowledge.
+//!
+//! Frames go at QoS 0: the node already acknowledges, resends and de-duplicates every message end to end, so a second acknowledgement per frame at the broker would cost a round
+//! trip and add nothing. The broker can drop or repeat messages and a connection can break; the transport only moves bytes.
+//!
+//! The name in the payload is what the sender says it is. On a broker others can reach, wrap the transport in `Sealed` (feature `secure`), and use [`MqttTransport::connect_tls`].
 
 use crate::transport::Transport;
 use crate::wire::NodeId;
-use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
+use mqtt_client::{ConnectOptions, MqttClient, MqttVersion, QoS, TlsOptions};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
-/// The MQTT client failed to queue a message.
+/// The MQTT client could not send a frame (not connected just now, or the broker refused it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MqttError(pub String);
 
@@ -58,27 +63,47 @@ fn unwrap_payload(payload: &[u8]) -> Option<(NodeId, Vec<u8>)> {
 #[derive(Debug)]
 pub struct MqttTransport {
     me: NodeId,
-    client: AsyncClient,
+    client: Arc<MqttClient>,
     rx: Mutex<mpsc::Receiver<(NodeId, Vec<u8>)>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
 impl MqttTransport {
-    /// Connect node `id` to the broker at `host:port` (plain TCP). Returns at once; the connection is made (and remade after a break) in the background, and the node's own topic is
-    /// subscribed every time it is.
+    /// The options [`connect`](Self::connect) uses for node `id`: MQTT 5, a client id of the node's name, a keep-alive of 10 s. Change what you need (credentials,
+    /// TLS) and pass them to [`with_options`](Self::with_options).
+    #[must_use]
+    pub fn options(id: &NodeId, host: &str, port: u16) -> ConnectOptions {
+        let mut options = ConnectOptions::new(host, port, format!("church-{id}"), MqttVersion::V5);
+        options.keep_alive_secs = 10;
+        options.connect_timeout_secs = 5;
+        options
+    }
+
+    /// Connect node `id` to the broker at `host:port` over plain TCP. Returns at once; the connection is made (and remade after a break) in the background, and the
+    /// node's own topic is subscribed every time it is.
     #[must_use]
     pub fn connect(id: &NodeId, host: &str, port: u16) -> Self {
-        let mut options = MqttOptions::new(format!("church-{id}"), host, port);
-        options.set_keep_alive(Duration::from_secs(10));
+        Self::with_options(id, Self::options(id, host, port))
+    }
+
+    /// [`connect`](Self::connect) over TLS. `TlsOptions::new()` checks the broker's certificate against the system's roots; set a CA of your own, or a client
+    /// certificate, on it.
+    #[must_use]
+    pub fn connect_tls(id: &NodeId, host: &str, port: u16, tls: TlsOptions) -> Self {
+        let mut options = Self::options(id, host, port);
+        options.tls = Some(tls);
         Self::with_options(id, options)
     }
 
-    /// [`connect`](Self::connect) with options of your own (credentials, keep-alive, ...). The client id should be unique per node.
+    /// [`connect`](Self::connect) with options of your own. The client id must be unique per node. Reconnecting is done here: `auto_reconnect` is turned off.
     #[must_use]
-    pub fn with_options(id: &NodeId, options: MqttOptions) -> Self {
-        let (client, eventloop) = AsyncClient::new(options, 256);
+    pub fn with_options(id: &NodeId, mut options: ConnectOptions) -> Self {
+        options.auto_reconnect = false;
+        let client = Arc::new(MqttClient::new(options));
+        // what arrives while the node is busy waits here; beyond that the oldest is dropped, and sent again by its sender
+        client.enable_message_queue(u32::try_from(INBOX).unwrap_or(u32::MAX));
         let (tx, rx) = mpsc::channel(INBOX);
-        let pump = tokio::spawn(pump(client.clone(), eventloop, topic(id.as_str()), tx));
+        let pump = tokio::spawn(pump(Arc::clone(&client), topic(id.as_str()), tx));
         Self {
             me: id.clone(),
             client,
@@ -86,30 +111,37 @@ impl MqttTransport {
             pump,
         }
     }
+
+    /// Whether the connection to the broker is up just now.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
 }
 
-/// Drive the connection: subscribe after every (re)connect and hand incoming publishes to the receiver. A broken connection is retried after a pause.
-async fn pump(
-    client: AsyncClient,
-    mut eventloop: EventLoop,
-    own_topic: String,
-    tx: mpsc::Sender<(NodeId, Vec<u8>)>,
-) {
+/// Drive the connection: connect, subscribe to the node's topic, and hand incoming frames to the receiver; when the connection breaks, again after a pause.
+async fn pump(client: Arc<MqttClient>, own_topic: String, tx: mpsc::Sender<(NodeId, Vec<u8>)>) {
     loop {
-        match eventloop.poll().await {
-            Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                let _ = client.subscribe(own_topic.clone(), QoS::AtLeastOnce).await;
+        let subscribed = match client.connect().await {
+            Ok(_) => client
+                .subscribe(own_topic.clone(), QoS::AtMostOnce)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        while subscribed && client.is_connected() {
+            if let Some(message) = client.next_message(250).await
+                && let Some(item) = unwrap_payload(&message.payload)
+                && tx.send(item).await.is_err()
+            {
+                return; // nobody receives any more
             }
-            Ok(Event::Incoming(Packet::Publish(p))) => {
-                if let Some(item) = unwrap_payload(&p.payload)
-                    && tx.send(item).await.is_err()
-                {
-                    return; // nobody receives any more
-                }
+            if tx.is_closed() {
+                return;
             }
-            Ok(_) => {}
-            Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
         }
+        let _ = client.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -126,9 +158,9 @@ impl Transport for MqttTransport {
         self.client
             .publish(
                 topic(to.as_str()),
-                QoS::AtLeastOnce,
-                false,
                 wrap(&self.me, &frame),
+                QoS::AtMostOnce,
+                false,
             )
             .await
             .map_err(|e| MqttError(e.to_string()))

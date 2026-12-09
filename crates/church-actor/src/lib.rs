@@ -41,6 +41,10 @@ pub use auth::Authenticated;
 pub use journal::{Entry, FileJournal, Journal};
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};
+/// The MQTT client under [`MqttTransport`]: its `ConnectOptions` and `TlsOptions` are what [`MqttTransport::with_options`] and
+/// [`MqttTransport::connect_tls`] take.
+#[cfg(feature = "mqtt")]
+pub use mqtt_client;
 pub use node::{
     Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteAskError,
     RemoteError, Undelivered, UndeliveredHook,
