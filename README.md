@@ -105,7 +105,7 @@ let total = counter.addr().ask(Msg::Total).await?;
 
 The same actor is reachable from another machine: `node.expose("counter", &addr, codec)` there, `node.remote(&peer, "counter", codec)` here. Between nodes a message is
 numbered, acknowledged, sent again until it is, and handed to the actor once; optionally in order, and kept in a journal across a restart. With the `secure` feature every
-node has its own identity and frames are sealed with keys that need both an X25519 and an ML-KEM-768 secret to recover. What is and is not promised is spelled out in
+node has its own identity and frames are sealed with keys that need both an X25519 and an ML-KEM-768 secret to recover, with forward secrecy. What is and is not promised is spelled out in
 [the crate's README](crates/church-actor).
 
 ## Calls that fail: `church-resilience`, `church-schedule`, `church-saga`
@@ -173,10 +173,10 @@ Each crate has an example to run: `cargo run -p church-stm --example basic`, `-p
 ## What is not claimed
 
 - **Speed in a hot loop.** A transaction costs 8 to 25 times a short lock. The benchmarks are one machine, one workload each.
-- **Reviewed cryptography.** `Sealed` uses the RustCrypto primitives (`ml-kem` is not audited); its composition has not been looked at by a cryptographer. It has no
-  forward secrecy.
+- **Reviewed cryptography.** `Sealed` uses the RustCrypto primitives (`ml-kem` is not audited); its composition (hybrid keys, forward secrecy per life of a node) has not
+  been looked at by a cryptographer.
 - **Exactly-once across restarts.** `church-actor` is at-least-once; handlers should be idempotent.
-- **Scale on real networks.** 2,000 nodes are tested in one process over an in-memory network, not across machines.
+- **Scale across machines.** 2,000 nodes are tested in one process over an in-memory network, and 100 over real TCP connections to one broker; not thousands of machines.
 - **Distributed transactions.** The STM is in-process; between nodes it is message passing.
 
 Design notes, and how this relates to Arrow's STM and the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).

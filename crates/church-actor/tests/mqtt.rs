@@ -191,3 +191,51 @@ async fn options_can_be_changed_and_a_broker_that_is_not_there_is_not_fatal() {
     assert!(!tls.is_connected());
     assert!(format!("{tls:?}").contains("MqttTransport"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hundred_nodes_each_on_its_own_tcp_connection_reach_a_hub_through_the_broker() {
+    const NODES: usize = 100;
+    const EACH: usize = 5;
+    let (_broker, host, port) = broker().await;
+    let hub_id = unique("hub");
+    let hub = Node::new(
+        hub_id.clone(),
+        MqttTransport::connect(&hub_id, &host, port),
+        config(),
+    );
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 1024);
+    hub.expose("sink", &actor.addr(), Text);
+    let _hub_running = hub.start();
+    let senders: Vec<_> = (0..NODES)
+        .map(|i| {
+            let (host, hub_id) = (host.clone(), hub_id.clone());
+            tokio::spawn(async move {
+                let id = unique(&format!("n{i}"));
+                let node = Node::new(
+                    id.clone(),
+                    MqttTransport::connect(&id, &host, port),
+                    config(),
+                );
+                let _running = node.start();
+                let to_hub = node.remote(&hub_id, "sink", Text);
+                for n in 0..EACH {
+                    let sent = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        to_hub.send_confirmed(&format!("{i}:{n}")),
+                    )
+                    .await;
+                    assert_eq!(sent.expect("in time"), Ok(Confirmation::Delivered));
+                }
+            })
+        })
+        .collect();
+    for s in senders {
+        s.await.expect("a node");
+    }
+    let mut got = std::collections::HashSet::new();
+    while let Ok(m) = out.try_recv() {
+        assert!(got.insert(m), "a message arrived twice");
+    }
+    assert_eq!(got.len(), NODES * EACH);
+}

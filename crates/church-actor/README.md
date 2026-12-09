@@ -77,7 +77,8 @@ on; the next life of the node sends what is left.
 
 ### What is not promised
 
-- **Exactly-once across a restart.** A message delivered just before a stop, or resent while the receiver restarts, can arrive twice. Make handlers idempotent.
+- **Exactly-once across a restart.** A message delivered just before a stop, or resent while the receiver restarts, can arrive twice. No transport can promise otherwise
+  (handing a message to an actor and writing down that it was handed over are two steps, and a crash can fall between them): make handlers idempotent.
 - **That "undelivered" means "did not arrive".** It means no acknowledgement came.
 - **Order between different senders.**
 - **Agreement.** This is message passing, not a distributed transaction: nothing here makes two nodes agree.
@@ -99,10 +100,14 @@ on; the next life of the node sends what is left.
 - An `Identity` is an X25519 key and an **ML-KEM-768** key (FIPS 203). The key of a pair of nodes is derived from the X25519 agreement **and** an ML-KEM secret in each
   direction. Reading the traffic or speaking as a node takes both of that node's secrets: a quantum computer that breaks X25519 (also a future one, fed traffic recorded
   today) is not enough, and neither is a flaw in ML-KEM.
-- Frames are sealed with XChaCha20-Poly1305: 57 bytes on top of each, and one 1.1 kB hello each way per pair of nodes.
+- **Forward secrecy:** each node also makes one-time X25519 and ML-KEM keys per peer, kept only in memory, and the key of the pair needs those too. Once a node has
+  stopped, or has called `trust` for the peer again, someone who recorded the traffic and later steals both identities still cannot read it. There is no ratchet within
+  a life.
+- Frames are sealed with XChaCha20-Poly1305: 57 bytes on top of each, and three hellos (about 9 kB in all) per pair of nodes. A hello carries a tag only the two
+  identities can make, so a stranger's hello is dropped unread.
 - A node speaks only in its own name. A forged hello cannot replace the key in use. A restarted node is reached again by itself, and what was recorded before its restart
   cannot be replayed to it.
-- **Not given:** forward secrecy (someone who later steals an identity and has the recorded traffic can read it), and hiding who talks to whom.
+- **Not given:** hiding who talks to whom, or how much.
 - **Not reviewed:** the primitives are the RustCrypto crates (`ml-kem` is not audited), and this composition has not been looked at by a cryptographer.
 
 ## Transports
@@ -117,12 +122,13 @@ on; the next life of the node sends what is left.
 - A network that drops, repeats and splits: a thousand messages through it arrive once each; with `ordered`, in order.
 - The cases that were bugs each have a test: a frame resent after more later messages than the receiver remembers, a late frame of a sender's earlier life, an answer from
   a node that was not asked.
-- Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, the tag check, and each half of the hybrid key.
+- Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, the tag check, each half of the hybrid key, and the one-time keys behind forward secrecy.
 - `MqttTransport` runs against `stem-mqtt-broker` started in the test process, a broker restart included.
 - A node that dies with messages undelivered sends them in its next life (two runtimes, one journal file).
 
 **Scale, as far as it is tested:** 10 000 actors in one process; 2 000 nodes in one process sending to a hub and to each other with nothing lost, in about 3 s. That is
-an in-memory network. Thousands of nodes on a real one are not tested here.
+an in-memory network. Over real TCP: 100 nodes, each with its own connection to an MQTT broker, reach a hub with nothing lost or doubled. Thousands of nodes on
+separate machines are not tested here.
 
 **Cost** (`cargo bench -p church-actor`, medians, one machine under other load; read the ratios):
 

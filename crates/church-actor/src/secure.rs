@@ -1,4 +1,5 @@
-//! [`Sealed`]: per-node identities and encrypted, authenticated frames, with keys agreed by X25519 and ML-KEM-768 together. The whole account is on [`Sealed`].
+//! [`Sealed`]: per-node identities and encrypted, authenticated frames, with keys agreed by X25519 and ML-KEM-768 together and forward secrecy. The whole account
+//! is on [`Sealed`].
 
 use crate::transport::Transport;
 use crate::wire::NodeId;
@@ -11,7 +12,8 @@ use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 type Dk = <MlKem768 as KemCore>::DecapsulationKey;
@@ -20,12 +22,15 @@ type Ek = <MlKem768 as KemCore>::EncapsulationKey;
 /// The length of an ML-KEM-768 public key and of its ciphertext.
 const EK_LEN: usize = 1184;
 const CT_LEN: usize = 1088;
+/// What a node offers a peer: a ciphertext to the peer's identity, and a one-time X25519 key and ML-KEM key.
+const OFFER: usize = CT_LEN + 32 + EK_LEN;
 const HELLO: u8 = 1;
 const DATA: u8 = 2;
 const KID: usize = 16;
 const NONCE: usize = 24;
-/// Keys offered and not yet proven by a frame, per peer. More than one so that a forged hello cannot push out a real one that is about to be proven.
-const CANDIDATES: usize = 2;
+const TAG: usize = 16;
+/// Offers of a peer kept at a time (the one in use, and newer ones not yet proven by a frame).
+const OFFERS: usize = 4;
 /// A frame that cannot be opened is answered with a hello at most this often per peer: a restarted peer gets its answer, a flood of junk gets one.
 const HELLO_AGAIN: Duration = Duration::from_millis(250);
 
@@ -139,21 +144,36 @@ impl PublicIdentity {
     }
 }
 
-/// The keys of one pair of nodes, for one life of each.
+/// The keys of one pair of nodes, for one offer of each.
 struct Link {
     /// Names the key on the wire.
     kid: [u8; KID],
-    /// The peer's hello this key came from.
-    their_hello: [u8; KID],
     send: [u8; 32],
     recv: [u8; 32],
 }
 
-/// What this node sends a peer to agree on a key, and the secret inside it.
+/// What this node offers one peer, and the secrets behind it. The one-time keys exist only in memory: when the node stops (or trusts the peer anew) they are
+/// gone, and with them the way back to every key made from them.
 struct Mine {
-    ciphertext: Vec<u8>,
-    secret: [u8; 32],
+    /// The offer as sent: the ciphertext, the one-time X25519 public key, the one-time ML-KEM public key.
+    offer: Vec<u8>,
     hash: [u8; KID],
+    /// The secret inside the ciphertext to the peer's identity.
+    secret: [u8; 32],
+    once_x: StaticSecret,
+    once_dk: Dk,
+}
+
+/// An offer received in a peer's name, and this node's answer to it.
+#[derive(Clone)]
+struct Theirs {
+    offer: Arc<[u8]>,
+    hash: [u8; KID],
+    /// This node's ciphertext to the offer's one-time ML-KEM key, and the secret in it.
+    answer: Arc<[u8]>,
+    answer_secret: [u8; 32],
+    /// The keys, once the peer's answer to this node's offer has come.
+    link: Option<Arc<Link>>,
 }
 
 /// What is known of one trusted peer.
@@ -165,14 +185,19 @@ struct Peer {
     mine: Arc<Mine>,
     /// The key a frame from the peer has proven.
     confirmed: Option<Arc<Link>>,
-    /// Keys from hellos in the peer's name, newest last: any of them may be the real one until a frame says which.
-    candidates: Vec<Arc<Link>>,
+    /// The peer's offers, newest last.
+    theirs: Vec<Theirs>,
     said_hello_again: Option<Instant>,
 }
 
 impl Peer {
     fn links(&self) -> impl Iterator<Item = &Arc<Link>> {
-        self.confirmed.iter().chain(&self.candidates)
+        self.confirmed.iter().chain(
+            self.theirs
+                .iter()
+                .filter_map(|t| t.link.as_ref())
+                .filter(|l| self.confirmed.as_ref().is_none_or(|c| c.kid != l.kid)),
+        )
     }
 }
 
@@ -182,25 +207,46 @@ fn short(hash: &[u8]) -> [u8; KID] {
     out
 }
 
+fn random32() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    OsRng.fill_bytes(&mut out);
+    out
+}
+
+/// Two names, each with its length, so that no two pairs of names give the same bytes.
+fn names(a: &str, b: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in [a, b] {
+        out.extend((n.len() as u64).to_le_bytes());
+        out.extend(n.as_bytes());
+    }
+    out
+}
+
 /// A [`Transport`] on which every node has its own identity, and frames between two nodes are encrypted and authenticated with a key only those two can know:
 /// it seals every frame for the node it goes to and opens only frames sealed by a node it trusts.
 ///
-/// **Post-quantum, hybrid.** An [`Identity`] is two key pairs: X25519 and ML-KEM-768 (FIPS 203). The key of a pair of nodes is derived (HKDF-SHA256) from three
-/// secrets together: the X25519 agreement of their two identities, a secret the first encapsulated to the second's ML-KEM key, and one the second encapsulated to the
-/// first's. So reading the traffic, or speaking as a node, needs that node's X25519 secret **and** its ML-KEM secret: an attacker who can break X25519 (a quantum
-/// computer, also one that comes later and is fed traffic recorded today) still has ML-KEM in the way, and a flaw found in ML-KEM still leaves X25519. Frames are
-/// sealed with XChaCha20-Poly1305.
+/// **Post-quantum, hybrid.** An [`Identity`] is two key pairs: X25519 and ML-KEM-768 (FIPS 203). The key of a pair of nodes is derived (HKDF-SHA256) from the
+/// X25519 agreement of their identities, a secret each encapsulated to the other's ML-KEM identity, and the same again with keys made for the occasion. So reading
+/// the traffic, or speaking as a node, needs that node's X25519 secret **and** its ML-KEM secret: an attacker who can break X25519 (a quantum computer, also one
+/// that comes later and is fed traffic recorded today) still has ML-KEM in the way, and a flaw found in ML-KEM still leaves X25519. Frames are sealed with
+/// XChaCha20-Poly1305.
 ///
-/// **What it gives.** Secrecy and integrity of every frame; each node is told apart (a node can speak only in its own name, and only to nodes that trust its public
-/// identity); and a frame recorded earlier is useless against a node that has restarted, because each life of a node puts a fresh secret into the key.
+/// **Forward secrecy.** Besides its identity each node makes a one-time X25519 key and a one-time ML-KEM key per peer, kept only in memory, and the key of the pair
+/// needs those too. Once a node has stopped, or has called [`trust`](Self::trust) for the peer again (which makes new ones), the keys it used cannot be made again:
+/// someone who records the traffic and later steals both identities still cannot read it. There is no ratchet within a life: what one set of one-time keys
+/// protected stands or falls together.
 ///
-/// **What it does not.** Forward secrecy: someone who later steals a node's identity *and* has the recorded traffic can read it (the secrets are fresh per life, but
-/// encapsulated to long-lived keys). Hiding who talks to whom, or how much. And the cryptography is the RustCrypto implementations, which have not all been
-/// audited; this composition has not been reviewed by a cryptographer.
+/// **What it gives.** Secrecy and integrity of every frame; each node is told apart (a node can speak only in its own name, and only to nodes that trust its
+/// public identity); and a frame recorded earlier is useless against a node that has restarted.
 ///
-/// **How two nodes get a key.** Each sends the other one `hello` (1.1 kB: its ML-KEM ciphertext) the first time it has something to say; after that every frame
-/// costs 57 bytes more than its content. Nothing is trusted because of a hello: a key counts once a frame arrives that it opens, so a forged hello in a node's name
-/// cannot replace the key in use. When a node restarts, the first frame it cannot open makes it say hello again, and the pair has a new key one resend later.
+/// **What it does not.** Hiding who talks to whom, or how much. And the cryptography is the RustCrypto implementations, which have not all been audited; this
+/// composition has not been reviewed by a cryptographer.
+///
+/// **How two nodes get a key.** Three hellos (about 2.4 kB, 3.5 kB and 3.5 kB) the first time one has something to say; after that every frame costs 57 bytes
+/// more than its content. A hello carries a tag only the two identities can make (from their X25519 agreement), so a stranger's hello is dropped unread; and a key
+/// counts only once a frame arrives that it opens. When a node restarts, the first frame it cannot open makes it say hello again, and the pair has new keys one
+/// resend later.
 pub struct Sealed<T> {
     inner: T,
     me: NodeId,
@@ -234,8 +280,9 @@ impl<T> Sealed<T> {
         }
     }
 
-    /// Talk to `node`, which must hold the secret half of `public`. Calling it again for a node replaces what was trusted (and forgets the keys agreed with it).
-    /// Returns whether `public` is usable: a malformed one, or this node's own name, is refused.
+    /// Talk to `node`, which must hold the secret half of `public`. Calling it again for a node replaces what was trusted, forgets the keys agreed with it and
+    /// makes new one-time keys (so it is also how to change keys with a peer while running). Returns whether `public` is usable: a malformed one, or this node's
+    /// own name, is refused.
     pub fn trust(&self, node: &NodeId, public: &PublicIdentity) -> bool {
         let Ok(encoded) = Encoded::<Ek>::try_from(public.kem.as_slice()) else {
             return false;
@@ -251,16 +298,26 @@ impl<T> Sealed<T> {
         let Ok((ciphertext, secret)) = Ek::from_bytes(&encoded).encapsulate(&mut OsRng) else {
             return false;
         };
+        let once_x = StaticSecret::from(random32());
+        let (once_dk, once_ek) = MlKem768::generate(&mut OsRng);
+        let offer = [
+            ciphertext.as_slice(),
+            PublicKey::from(&once_x).as_bytes(),
+            once_ek.as_bytes().as_slice(),
+        ]
+        .concat();
         let peer = Peer {
             public: public.clone(),
             agreed: shared.to_bytes(),
             mine: Arc::new(Mine {
-                hash: short(&Sha256::digest(ciphertext.as_slice())),
-                ciphertext: ciphertext.to_vec(),
+                hash: short(&Sha256::digest(&offer)),
+                offer,
                 secret: secret.into(),
+                once_x,
+                once_dk,
             }),
             confirmed: None,
-            candidates: Vec::new(),
+            theirs: Vec::new(),
             said_hello_again: None,
         };
         atomically_blocking(|tx| self.peers.insert(tx, node.clone(), peer.clone()));
@@ -284,46 +341,113 @@ impl<T> Sealed<T> {
         self.not_sent.load(Ordering::Relaxed)
     }
 
-    /// The keys this node and `peer` share, given the peer's hello. Both sides compute the same from their own halves.
-    fn link(&self, node: &NodeId, peer: &Peer, their_ciphertext: &[u8]) -> Option<Link> {
-        let ct = Ciphertext::<MlKem768>::try_from(their_ciphertext).ok()?;
-        // never fails for a ciphertext of the right length: a wrong one gives a secret nobody else has
-        let theirs: [u8; 32] = self.identity.dk.decapsulate(&ct).ok()?.into();
+    /// The key that authenticates hellos from `sender` to `receiver`: from the X25519 agreement of the two identities, so only they can make one.
+    fn hello_key(peer: &Peer, sender: &str, receiver: &str) -> Option<XChaCha20Poly1305> {
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"church-actor sealed v2 hello"), &peer.agreed)
+            .expand(&names(sender, receiver), &mut key)
+            .ok()?;
+        Some(XChaCha20Poly1305::new(&key.into()))
+    }
+
+    /// This node's hello for a peer: its offer, its answer to the peer's newest offer (if it has one), and whether it has the peer's answer to its own.
+    fn hello(&self, node: &NodeId, peer: &Peer) -> Option<Vec<u8>> {
+        let mut body = [&[HELLO][..], &peer.mine.offer].concat();
+        match peer.theirs.last() {
+            Some(theirs) => {
+                body.extend(theirs.hash);
+                body.push(u8::from(theirs.link.is_some()));
+                body.extend(theirs.answer.iter());
+            }
+            None => body.extend([0u8; KID + 1]),
+        }
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let tag = Self::hello_key(peer, self.me.as_str(), node.as_str())?
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &[],
+                    aad: &body,
+                },
+            )
+            .ok()?;
+        Some([body.as_slice(), &nonce, &tag].concat())
+    }
+
+    /// An answer to `offer`: a secret encapsulated to its one-time ML-KEM key.
+    fn answer(offer: &[u8]) -> Option<Theirs> {
+        let ek = Encoded::<Ek>::try_from(&offer[CT_LEN + 32..]).ok()?;
+        let (ciphertext, secret) = Ek::from_bytes(&ek).encapsulate(&mut OsRng).ok()?;
+        Some(Theirs {
+            offer: Arc::from(offer),
+            hash: short(&Sha256::digest(offer)),
+            answer: Arc::from(ciphertext.as_slice()),
+            answer_secret: secret.into(),
+            link: None,
+        })
+    }
+
+    /// The keys this node and `peer` share for one offer of each, given the peer's answer to this node's offer. Both sides compute the same from their halves.
+    fn link(
+        &self,
+        node: &NodeId,
+        peer: &Peer,
+        theirs: &Theirs,
+        their_answer: &[u8],
+    ) -> Option<Link> {
+        let (their_ct, rest) = theirs.offer.split_at(CT_LEN);
+        let their_once_x: [u8; 32] = rest[..32].try_into().ok()?;
+        let decapsulate = |dk: &Dk, ct: &[u8]| -> Option<[u8; 32]> {
+            // never fails for a ciphertext of the right length: a wrong one gives a secret nobody else has
+            let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
+            Some(dk.decapsulate(&ct).ok()?.into())
+        };
+        let to_my_identity = decapsulate(&self.identity.dk, their_ct)?;
+        let to_my_once = decapsulate(&peer.mine.once_dk, their_answer)?;
+        let once = peer
+            .mine
+            .once_x
+            .diffie_hellman(&PublicKey::from(their_once_x));
+        if !once.was_contributory() {
+            return None;
+        }
         // one order for both sides: by name
         let i_am_first = self.me.as_str() < node.as_str();
-        let pick = |mine: &'_ [u8], theirs: &'_ [u8]| -> Vec<u8> {
+        let pick = |mine: &[u8], theirs: &[u8]| -> Vec<u8> {
             if i_am_first {
                 [mine, theirs].concat()
             } else {
                 [theirs, mine].concat()
             }
         };
-        let secrets = [peer.agreed.as_slice(), &pick(&peer.mine.secret, &theirs)].concat();
-        let ciphertexts = pick(&peer.mine.ciphertext, their_ciphertext);
-        let names = |a: &str, b: &str| {
-            let mut out = Vec::new();
-            for n in [a, b] {
-                out.extend((n.len() as u64).to_le_bytes());
-                out.extend(n.as_bytes());
-            }
-            out
-        };
-        // the key is bound to who the two are (names and identities) and to this exchange
+        let secrets = [
+            peer.agreed.as_slice(),
+            &pick(&peer.mine.secret, &to_my_identity),
+            once.as_bytes(),
+            &pick(&theirs.answer_secret, &to_my_once),
+        ]
+        .concat();
+        // the key is bound to who the two are (names and identities) and to everything they exchanged
         let (first, second) = if i_am_first {
             (self.me.as_str(), node.as_str())
         } else {
             (node.as_str(), self.me.as_str())
         };
+        let exchanged = [
+            pick(&peer.mine.offer, &theirs.offer),
+            pick(&theirs.answer, their_answer),
+        ]
+        .concat();
         let context = [
             names(first, second),
             pick(
                 &self.identity.public.fingerprint(),
                 &peer.public.fingerprint(),
             ),
-            Sha256::digest(&ciphertexts).to_vec(),
+            Sha256::digest(&exchanged).to_vec(),
         ]
         .concat();
-        let kdf = Hkdf::<Sha256>::new(Some(b"church-actor sealed v1"), &secrets);
+        let kdf = Hkdf::<Sha256>::new(Some(b"church-actor sealed v2"), &secrets);
         let key = |label: &[u8]| -> Option<[u8; 32]> {
             let mut out = [0u8; 32];
             kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
@@ -338,19 +462,56 @@ impl<T> Sealed<T> {
         };
         Some(Link {
             kid: short(&key(b"key id")?),
-            their_hello: short(&Sha256::digest(their_ciphertext)),
             send,
             recv,
         })
     }
 
-    /// This node's hello for a peer: its ciphertext, and which hello of the peer it has (so the peer knows whether to say its own again).
-    fn hello(peer: &Peer) -> Vec<u8> {
-        let has = peer
-            .links()
-            .last()
-            .map_or([0u8; KID], |link| link.their_hello);
-        [&[HELLO][..], &peer.mine.ciphertext, &has].concat()
+    /// Take a hello that came in `from`'s name. `Err` when it is not one the two identities could have made; otherwise the hello to answer with, if the peer
+    /// still lacks something from this node.
+    fn take_hello(&self, from: &NodeId, peer: &Peer, hello: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        let (body, tag) = hello.split_last_chunk::<{ NONCE + TAG }>().ok_or(())?;
+        let (nonce, tag) = tag.split_at(NONCE);
+        Self::hello_key(peer, from.as_str(), self.me.as_str())
+            .ok_or(())?
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: tag,
+                    aad: body,
+                },
+            )
+            .map_err(drop)?;
+        let rest = body.get(1..).ok_or(())?;
+        let (offer, rest) = rest.split_at_checked(OFFER).ok_or(())?;
+        let (answers, rest) = rest.split_first_chunk::<KID>().ok_or(())?;
+        let (has_my_answer, their_answer) = rest.split_first().ok_or(())?;
+        let hash = short(&Sha256::digest(offer));
+        let mut theirs = match peer.theirs.iter().find(|t| t.hash == hash) {
+            Some(known) => known.clone(),
+            None => Self::answer(offer).ok_or(())?,
+        };
+        let answers_mine = *answers == peer.mine.hash;
+        if theirs.link.is_none() && answers_mine && their_answer.len() == CT_LEN {
+            theirs.link = self.link(from, peer, &theirs, their_answer).map(Arc::new);
+        }
+        let now = atomically_blocking(|tx| {
+            self.peers.update(tx, from, |mut p| {
+                p.theirs.retain(|t| t.hash != theirs.hash);
+                if p.theirs.len() >= OFFERS {
+                    p.theirs.remove(0);
+                }
+                p.theirs.push(theirs.clone());
+                p
+            })
+        })
+        .ok_or(())?;
+        // the peer lacks this node's offer, or its answer to the offer just taken: say it
+        Ok(if answers_mine && *has_my_answer == 1 {
+            None
+        } else {
+            self.hello(from, &now)
+        })
     }
 
     fn seal(link: &Link, frame: &[u8]) -> Option<Vec<u8>> {
@@ -383,38 +544,6 @@ impl<T> Sealed<T> {
 }
 
 impl<T: Transport> Sealed<T> {
-    /// A hello came in `from`'s name. It proves nothing yet: the key it leads to is kept beside the others until a frame arrives that it opens.
-    async fn on_hello(&self, from: &NodeId, peer: &Peer, body: &[u8]) {
-        let Some((ciphertext, has_mine)) = body.split_last_chunk::<KID>() else {
-            return;
-        };
-        if ciphertext.len() != CT_LEN {
-            self.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let hash = short(&Sha256::digest(ciphertext));
-        let mut answer_with = None;
-        if peer.links().all(|link| link.their_hello != hash)
-            && let Some(link) = self.link(from, peer, ciphertext)
-        {
-            let link = Arc::new(link);
-            answer_with = atomically_blocking(|tx| {
-                self.peers.update(tx, from, |mut p| {
-                    if p.candidates.len() >= CANDIDATES {
-                        p.candidates.remove(0);
-                    }
-                    p.candidates.push(Arc::clone(&link));
-                    p
-                })
-            });
-        }
-        // the peer does not have this node's hello (it is new, or has restarted): say it
-        if *has_mine != peer.mine.hash {
-            let hello = Self::hello(answer_with.as_ref().unwrap_or(peer));
-            let _ = self.inner.send(from, hello).await;
-        }
-    }
-
     /// A sealed frame came in `from`'s name: the frame, if a key shared with that node opens it.
     async fn on_data(&self, from: &NodeId, peer: &Peer, body: &[u8]) -> Option<Vec<u8>> {
         let (kid, rest) = body.split_first_chunk::<KID>()?;
@@ -432,18 +561,21 @@ impl<T: Transport> Sealed<T> {
                         p
                     })
                 });
-                let _ = self.inner.send(from, Self::hello(peer)).await;
+                if let Some(hello) = self.hello(from, peer) {
+                    let _ = self.inner.send(from, hello).await;
+                }
             }
             return None;
         };
         let frame = Self::open(link, &header, rest)?;
-        // only the peer could have sealed it: this is the key, the others in its name were not
+        // only the peer could have sealed it: this is the key in use, and older offers are done with
         if peer.confirmed.as_ref().is_none_or(|c| c.kid != link.kid) {
             let proven = Arc::clone(link);
             atomically_blocking(|tx| {
                 self.peers.update(tx, from, |mut p| {
+                    p.theirs
+                        .retain(|t| t.link.as_ref().is_some_and(|l| l.kid == proven.kid));
                     p.confirmed = Some(Arc::clone(&proven));
-                    p.candidates.clear();
                     p
                 })
             });
@@ -463,9 +595,12 @@ impl<T: Transport> Transport for Sealed<T> {
         if peer.links().next().is_none() {
             // no key yet: say hello; the node sends the frame again, and by then there is one
             self.not_sent.fetch_add(1, Ordering::Relaxed);
-            return self.inner.send(to, Self::hello(&peer)).await;
+            return match self.hello(to, &peer) {
+                Some(hello) => self.inner.send(to, hello).await,
+                None => Ok(()),
+            };
         }
-        // normally one key. After a hello in the peer's name there may be more, and which is real shows only when the peer answers: until then, under each
+        // normally one key. After a peer's restart there are two for a moment, and which one the peer has shows only when it answers: until then, under each
         for link in peer.links() {
             if let Some(sealed) = Self::seal(link, &frame) {
                 self.inner.send(to, sealed).await?;
@@ -480,12 +615,17 @@ impl<T: Transport> Transport for Sealed<T> {
                 return Ok(None);
             };
             let peer = atomically_blocking(|tx| self.peers.get(tx, &from));
-            let opened = match (peer, bytes.split_first()) {
-                (Some(peer), Some((&HELLO, body))) => {
-                    self.on_hello(&from, &peer, body).await;
-                    continue;
-                }
-                (Some(peer), Some((&DATA, body))) => self.on_data(&from, &peer, body).await,
+            let opened = match (peer, bytes.first()) {
+                (Some(peer), Some(&HELLO)) => match self.take_hello(&from, &peer, &bytes) {
+                    Ok(reply) => {
+                        if let Some(hello) = reply {
+                            let _ = self.inner.send(&from, hello).await;
+                        }
+                        continue;
+                    }
+                    Err(()) => None,
+                },
+                (Some(peer), Some(&DATA)) => self.on_data(&from, &peer, &bytes[1..]).await,
                 _ => None,
             };
             match opened {
@@ -503,29 +643,46 @@ mod tests {
     use super::*;
     use crate::transport::{MemoryNetwork, MemoryTransport};
 
-    fn sealed(net: &MemoryNetwork, name: &str, identity: Identity) -> Sealed<MemoryTransport> {
+    type Node = Sealed<MemoryTransport>;
+
+    fn sealed(net: &MemoryNetwork, name: &str, identity: Identity) -> Node {
         let id = NodeId::new(name);
         Sealed::new(net.endpoint(&id), &id, identity)
     }
 
-    /// Whether node "a" (as `a`) and node "b" end up with the same key: what "a" sends, "b" can open.
-    fn agree(a: &Sealed<MemoryTransport>, b: &Sealed<MemoryTransport>) -> bool {
-        let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
-        let peer = |s: &Sealed<MemoryTransport>, who: &NodeId| {
-            atomically_blocking(|tx| s.peers.get(tx, who)).expect("trusted")
-        };
-        let (b_in_a, a_in_b) = (peer(a, &idb), peer(b, &ida));
-        let at_a = a
-            .link(&idb, &b_in_a, &a_in_b.mine.ciphertext)
-            .expect("a link");
-        let at_b = b
-            .link(&ida, &a_in_b, &b_in_a.mine.ciphertext)
-            .expect("a link");
-        at_a.send == at_b.recv && at_a.recv == at_b.send && at_a.kid == at_b.kid
+    fn peer(s: &Node, who: &str) -> Peer {
+        atomically_blocking(|tx| s.peers.get(tx, &NodeId::new(who))).expect("trusted")
+    }
+
+    /// Run the three hellos between `a` (called `a_name` by `b`) and "b"; the keys each ends up with for the other.
+    fn handshake(a: &Node, a_name: &str, b: &Node) -> (Option<Arc<Link>>, Option<Arc<Link>>) {
+        let (ida, idb) = (NodeId::new(a_name), NodeId::new("b"));
+        let first = a.hello(&idb, &peer(a, "b")).expect("a hello");
+        if let Ok(Some(second)) = b.take_hello(&ida, &peer(b, a_name), &first)
+            && let Ok(Some(third)) = a.take_hello(&idb, &peer(a, "b"), &second)
+        {
+            assert_eq!(
+                b.take_hello(&ida, &peer(b, a_name), &third),
+                Ok(None),
+                "three hellos are enough"
+            );
+        }
+        // the newest: after a change of keys the older ones are still there until a frame proves the new
+        let link = |s: &Node, who: &str| peer(s, who).links().last().cloned();
+        (link(a, "b"), link(b, a_name))
+    }
+
+    fn agree(a: &Node, b: &Node) -> bool {
+        match handshake(a, "a", b) {
+            (Some(at_a), Some(at_b)) => {
+                at_a.send == at_b.recv && at_a.recv == at_b.send && at_a.kid == at_b.kid
+            }
+            _ => false,
+        }
     }
 
     /// The real node "a", and an attacker who presents a's public identity with secrets of its own choosing: the hardest case for the key derivation,
-    /// since everything public (names, fingerprints, ciphertexts) is as it should be.
+    /// since everything public (names, fingerprints) is as it should be.
     #[test]
     fn the_key_of_a_pair_needs_the_x25519_secret_and_the_ml_kem_secret() {
         let net = MemoryNetwork::new();
@@ -534,13 +691,8 @@ mod tests {
             Identity::generate(),
             Identity::generate(),
         );
+        let pb = ib.public();
         let b = sealed(&net, "b", ib);
-        assert!(b.trust(&NodeId::new("a"), &real.public()));
-        let as_a = |identity: Identity| {
-            let a = sealed(&net, "a", identity);
-            assert!(a.trust(&NodeId::new("b"), &b.identity.public()));
-            a
-        };
         let with = |x: &Identity, kem: &Identity| {
             let (x, kem) = (
                 Identity::from_secret_bytes(&x.seed),
@@ -553,43 +705,115 @@ mod tests {
                 public: real.public(),
             }
         };
-        assert!(agree(&as_a(with(&real, &real)), &b), "the real node");
+        let try_as = |identity: Identity| {
+            assert!(b.trust(&NodeId::new("a"), &real.public()));
+            let a = sealed(&net, "a", identity);
+            assert!(a.trust(&NodeId::new("b"), &pb));
+            agree(&a, &b)
+        };
+        assert!(try_as(with(&real, &real)), "the real node");
         assert!(
-            !agree(&as_a(with(&real, &other)), &b),
+            !try_as(with(&real, &other)),
             "the X25519 secret alone (a quantum computer broke it) is not enough"
         );
         assert!(
-            !agree(&as_a(with(&other, &real)), &b),
+            !try_as(with(&other, &real)),
             "the ML-KEM secret alone (ML-KEM was flawed) is not enough"
         );
-        assert!(!agree(&as_a(with(&other, &other)), &b));
+        assert!(!try_as(with(&other, &other)));
     }
 
     #[test]
     fn the_key_is_bound_to_the_two_names() {
-        // the same two identities under other names: another key (a frame for one pair is no use to another)
+        // the same two identities, but one calls itself by another name than the other knows it by: no common key
+        let net = MemoryNetwork::new();
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let (pa, pb) = (ia.public(), ib.public());
+        let b = sealed(&net, "b", ib);
+        assert!(b.trust(&NodeId::new("a"), &pa));
+        let a2 = sealed(&net, "a2", ia);
+        assert!(a2.trust(&NodeId::new("b"), &pb));
+        let (at_a, at_b) = handshake(&a2, "a", &b);
+        assert!(
+            at_a.is_none() && at_b.is_none(),
+            "not even the hello is taken"
+        );
+    }
+
+    #[test]
+    fn stealing_both_identities_later_does_not_give_the_keys_of_an_earlier_life() {
         let net = MemoryNetwork::new();
         let (seed_a, seed_b) = (
             Identity::generate().secret_bytes(),
             Identity::generate().secret_bytes(),
         );
-        let b = sealed(&net, "b", Identity::from_secret_bytes(&seed_b));
-        let pa = Identity::from_secret_bytes(&seed_a).public();
-        assert!(b.trust(&NodeId::new("a"), &pa));
-        // b knows the identity as "a"; it calls itself "a2" at its own end
-        let id = NodeId::new("a2");
-        let a2 = Sealed::new(net.endpoint(&id), &id, Identity::from_secret_bytes(&seed_a));
-        assert!(a2.trust(&NodeId::new("b"), &b.identity.public()));
-        let peer = |s: &Sealed<MemoryTransport>, who: &str| {
-            atomically_blocking(|tx| s.peers.get(tx, &NodeId::new(who))).expect("trusted")
+        let make = || {
+            let a = sealed(&net, "a", Identity::from_secret_bytes(&seed_a));
+            let b = sealed(&net, "b", Identity::from_secret_bytes(&seed_b));
+            assert!(a.trust(&NodeId::new("b"), &b.identity.public()));
+            assert!(b.trust(&NodeId::new("a"), &a.identity.public()));
+            (a, b)
         };
-        let (b_in_a, a_in_b) = (peer(&a2, "b"), peer(&b, "a"));
-        let at_a = a2
-            .link(&NodeId::new("b"), &b_in_a, &a_in_b.mine.ciphertext)
-            .expect("a link");
-        let at_b = b
-            .link(&NodeId::new("a"), &a_in_b, &b_in_a.mine.ciphertext)
-            .expect("a link");
-        assert_ne!(at_a.send, at_b.recv);
+        // the life that was recorded
+        let (a, b) = make();
+        let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+        let first = a.hello(&idb, &peer(&a, "b")).expect("a hello");
+        let second = b
+            .take_hello(&ida, &peer(&b, "a"), &first)
+            .expect("taken")
+            .expect("an answer");
+        let third = a
+            .take_hello(&idb, &peer(&a, "b"), &second)
+            .expect("taken")
+            .expect("an answer");
+        assert_eq!(b.take_hello(&ida, &peer(&b, "a"), &third), Ok(None));
+        let used = peer(&a, "b").links().next().cloned().expect("a key");
+        drop((a, b));
+
+        // later: both identities are stolen, and the thief has the three hellos. Everything in them that an identity opens, it opens: the secrets the
+        // two encapsulated to each other's identities. What it cannot have is what was only ever in the memory of the two nodes
+        let part = |hello: &[u8], at: usize, len: usize| hello[at..at + len].to_vec();
+        let (a_offer, b_offer) = (part(&first, 1, OFFER), part(&second, 1, OFFER));
+        let b_answer = part(&second, 1 + OFFER + KID + 1, CT_LEN);
+        let a_answer = part(&third, 1 + OFFER + KID + 1, CT_LEN);
+        let open = |seed: &[u8; 96], ct: &[u8]| -> [u8; 32] {
+            let ct = Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext");
+            Identity::from_secret_bytes(seed)
+                .dk
+                .decapsulate(&ct)
+                .expect("decapsulated")
+                .into()
+        };
+        let (thief, _) = make();
+        let mut as_a = peer(&thief, "b");
+        let (unknown_dk, _) = MlKem768::generate(&mut OsRng);
+        as_a.mine = Arc::new(Mine {
+            hash: short(&Sha256::digest(&a_offer)),
+            secret: open(&seed_b, &a_offer[..CT_LEN]),
+            offer: a_offer,
+            once_x: StaticSecret::from([7; 32]),
+            once_dk: unknown_dk,
+        });
+        let theirs = Theirs {
+            hash: short(&Sha256::digest(&b_offer)),
+            offer: Arc::from(b_offer),
+            answer: Arc::from(a_answer),
+            answer_secret: [0; 32],
+            link: None,
+        };
+        let guess = thief
+            .link(&idb, &as_a, &theirs, &b_answer)
+            .expect("some key");
+        assert!(
+            guess.send != used.send && guess.recv != used.recv,
+            "both identities and the recording gave the old key back"
+        );
+        // and trusting a peer anew changes the keys of a running pair
+        let (a, b) = make();
+        assert!(agree(&a, &b));
+        let before = peer(&a, "b").links().next().cloned().expect("a key");
+        assert!(a.trust(&idb, &b.identity.public()));
+        assert!(agree(&a, &b));
+        assert_ne!(peer(&a, "b").links().last().expect("a key").kid, before.kid);
     }
 }

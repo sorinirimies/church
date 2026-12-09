@@ -124,14 +124,9 @@ async fn two_nodes_that_trust_each_other_talk_and_the_wire_shows_nothing() {
         let shown = String::from_utf8_lossy(frame);
         assert!(!shown.contains("launch") && !shown.contains("sink"));
     }
-    // one hello each way (1 105 bytes), then 57 bytes on top of each frame
+    // three hellos (the offer, the answer with an offer, the answer), then 57 bytes on top of each frame
     let hellos = sent.iter().filter(|(_, f)| f[0] == 1).count();
-    assert_eq!(hellos, 2);
-    assert!(
-        sent.iter()
-            .filter(|(_, f)| f[0] == 1)
-            .all(|(_, f)| f.len() == 1 + 1088 + 16)
-    );
+    assert_eq!(hellos, 3);
     // the first frame went before there was a key, and was sent again
     assert_eq!((sealed_a.not_sent(), sealed_a.rejected()), (1, 0));
     assert!(format!("{sealed_a:?}").contains("PublicIdentity("));
@@ -245,7 +240,7 @@ async fn a_forged_hello_in_a_nodes_name_does_not_cut_the_real_node_off() {
 
     // five hellos "from a" with made-up contents, and some junk, straight onto the network
     for i in 0..5u8 {
-        let forged = [vec![1u8], vec![i; 1088], vec![0; 16]].concat();
+        let forged = [vec![1u8], vec![i; 1088 + 32 + 1184 + 17 + 40]].concat();
         net.inject(&NodeId::new("a"), &idb(), forged);
         net.inject(&NodeId::new("a"), &idb(), vec![2, i, i, i]);
         net.inject(&NodeId::new("a"), &idb(), Vec::new());
