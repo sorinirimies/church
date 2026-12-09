@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.5.2](https://github.com/sorinirimies/church/compare/v0.5.1...v0.5.2) — 2026-12-09
+
+### 🐛 Bug fixes
+
+- **church-seal:** A recorded hello played again drew a 3 kB reply every time ([`ead63e0`](https://github.com/sorinirimies/church/commit/ead63e0d179a5e5d209efb6fff3ca54edd254bd7))
+
 ## [0.5.1](https://github.com/sorinirimies/church/compare/v0.5.0...v0.5.1) — 2026-12-09
 
 ### 🧪 Tests
