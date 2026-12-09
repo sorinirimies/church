@@ -17,10 +17,10 @@ columns describe the code as it is now.
 | `orElse` | a child frame with a parent for lookups; after a retry only its **reads** merge up | a copy of the write set, restored when the first branch retries; reads stay |
 | Errors | exceptions, with `catch { }` that revalidates | `Result` and `?`: an `Abort` is not an error, a panic is a real bug |
 | Retry that read nothing | throws `BlockedIndefinitely` | panics with a message (added after reading this) |
-| Structures | `TVar`, `TMVar`, `TQueue` (two lists), `TSemaphore`, `TArray`, `TMap`, `TSet` (a HAMT **of TVars**: different keys do not conflict) | `TVar`, `TMVar`, `TQueue`, `TBQueue`, `TArray`, `TMap` and `TSet` (a fixed number of buckets, each a `TVar`: keys in different buckets do not conflict), and `Counter`, `Gauge`, `StateMachine`, `Semaphore`, `RateWindow` |
+| Structures | `TVar`, `TMVar`, `TQueue` (two lists), `TSemaphore`, `TArray`, `TMap`, `TSet` (a HAMT **of TVars**: different keys do not conflict) | `TVar`, `TMVar`, `TQueue` (two persistent lists), `TBQueue`, `TArray`, `TMap` and `TSet` (a `TVar` per key; which keys exist is kept in a fixed number of buckets), and `Counter`, `Gauge`, `StateMachine`, `Semaphore`, `RateWindow` |
 
-**Where Arrow is ahead:** its map is a HAMT of variables, so two keys never conflict (church's share a bucket one time in 64 by default), and its queue does not copy on a
-write (church's `TQueue` is one variable holding a `VecDeque`). **Where church is ahead:** no ABA, no zombies, no exceptions for control flow, and the interleavings of the core
+**Where Arrow is ahead:** its map is a HAMT, so adding a key copies a path of the tree; church copies the key list of one bucket (a 64th of the keys by default), and two
+additions to the same bucket conflict. Values are a variable per key in both. **Where church is ahead:** no ABA, no zombies, no exceptions for control flow, and the interleavings of the core
 are model-checked with loom.
 
 ## How the Kotlin kit uses STM
@@ -59,15 +59,19 @@ Built: `church-stm` (per-variable commit, the containers, the helpers), `church-
 
 Since then: a `tower::Layer` adapter (`PolicyLayer`), every pattern with settings in the TOML configuration, and a benchmark of the fixed cost of a call through each pattern.
 
-Left, in the order I would take them:
+And then: a two-list `TQueue` and a `TMap` with a variable per key, a benchmark of the patterns with many callers, one core shared by both circuit breakers, and a Redis
+`SharedStateStore` (the Kotlin store's prefix, values and script) tested against a server.
 
-1. `TMap` over a persistent map with one variable per key, and a two-list `TQueue`, if a user outgrows the buckets and the copy on write.
-2. A benchmark of the patterns under contention (many callers on one bulkhead or breaker), which is where the STM's retries would show.
-3. A `SharedStateStore` for Redis, tested against a server and against the Kotlin kit's values.
+Left:
+
+1. The bulkhead under contention costs about ten times a semaphore, because every call writes one variable. A bulkhead on atomics with the STM only for the waiting
+   line would close that, at the price of not composing with other variables in one transaction.
+2. A growing `TMap` (the bucket count is fixed when the map is made).
+3. The Redis tests in CI (a service container), and a run against a Kotlin service on the same Redis.
 
 ## What this does not settle
 
-- The STM has one benchmark (transfers between accounts, against `async-stm` and a `Mutex`, in the root README); the resilience patterns have one, of an uncontended call.
+- The STM has one benchmark (transfers between accounts, against `async-stm` and a `Mutex`, in the root README); the resilience patterns have two, of one call alone and of eight callers on one instance.
 - The Kotlin tests were not read in full; the Rust ports match the function lists and the code shown, and may differ in edge cases. Where the Rust side decides an edge on its
   own (a stale half-open trial, callers racing for the last bulkhead slot, a waiting rate limiter's statistics) the crate README says so.
 - Arrow's identity comparison is cheaper than a version check per read; whether that shows up in practice is a measurement to take.

@@ -32,6 +32,7 @@ Features, all off by default:
 | `church-resilience` | `config` | every pattern that has settings, by name, from a TOML file (`ResilienceConfig`) |
 | `church-resilience` | `tower` | `PolicyLayer`: a policy or a chain of policies as a `tower::Layer` |
 | `church-resilience` | `stream` | `through_policy`: a whole stream under a policy |
+| `church-resilience` | `redis` | `RedisSharedStateStore`: the distributed limiter and breaker on a Redis server |
 | `church-schedule` | `stream` | `retry_stream`: subscribe again when a stream yields an error |
 
 Rust **1.93** or newer (`church-resilience` composes generic async policies, which older compilers reject: rust-lang/rust#100013). `unsafe` is forbidden in every crate.
@@ -146,10 +147,11 @@ Each crate's README has the full list of what it holds: [stm](crates/church-stm)
   outlives its half-open round, a cancelled cache load) each have a test that fails on the code before the fix.
 - **Gate:** formatting, clippy with `-D warnings` and the `unwrap`/`missing_docs` lints, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub
   and Gitea.
-- **Measured, a little:** the STM benchmark is one workload on one machine; the resilience benchmark is the fixed cost of one uncontended call through each pattern (0.1 to
-  0.5 µs, about 1 µs for a chain of four; [numbers](crates/church-resilience/README.md)), not behaviour under load.
-- **Not tested against the real thing:** the distributed limiter and breaker are tested against the
-  in-memory store and against strings in the Kotlin format, not against Redis or a running Kotlin service.
+- **Measured, a little:** the STM benchmark is one workload on one machine. The resilience benchmarks give the fixed cost of one uncontended call through each pattern (0.1 to
+  0.5 µs, about 1 µs for a chain of four) and the cost with eight tasks on one instance, where the STM shows: a bulkhead that every caller writes to costs about ten times
+  `tokio::sync::Semaphore` ([numbers](crates/church-resilience/README.md)). Right for calls that take milliseconds, wrong for a hot loop.
+- **Redis:** the Redis store is tested against a real server (`just test-redis` starts one in Docker), on a developer's machine and not in CI, where those tests skip
+  themselves. It uses the Kotlin kit's key prefix, values and compare-and-set script, and reads values written in the Kotlin format; it was not run against a Kotlin service.
 
 Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
 
@@ -162,7 +164,8 @@ just coverage-check   # line coverage, fails below 95 % (cargo-llvm-cov)
 just loom         # the STM core under every interleaving
 just features     # every feature on its own (cargo-hack)
 cargo bench -p church-stm            # transfers against a Mutex and async-stm
-cargo bench -p church-resilience     # the cost of one call through each pattern
+cargo bench -p church-resilience     # the cost of a call through each pattern, alone and with eight callers
+just test-redis   # the Redis store against a server in Docker
 just fuzz-all     # every cargo-fuzz target (nightly)
 just audit deny   # supply chain
 just update-deps  # cargo update (+ fuzz/) → gate → commit → push

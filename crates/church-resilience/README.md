@@ -39,7 +39,7 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 | `Failover` / `FailoverRegistry` | ordered providers, each behind its own breaker; open ones are skipped, a background probe heals back to the preferred one |
 | `Cache` / `LoadingCache` | TTL, LRU/LFU/FIFO eviction, listeners, statistics, and single-flight loading (concurrent misses of one key run the loader once) |
 | `Chaos` | injects latency and failures (seedable), to test everything above |
-| `DistributedRateLimiter`, `DistributedCircuitBreaker` over a `SharedStateStore` | one budget and one breaker for every instance of a service; plug in Redis by implementing four methods |
+| `DistributedRateLimiter`, `DistributedCircuitBreaker` over a `SharedStateStore` | one budget and one breaker for every instance of a service; `RedisSharedStateStore` (feature `redis`) or your own store in four methods |
 
 Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` runs a fallback when the *policy* (not the operation) refuses.
 
@@ -97,6 +97,15 @@ let service = ServiceBuilder::new()
     .service(client);
 ```
 
+**`redis`**: `RedisSharedStateStore`, a `SharedStateStore` on a Redis server, so `DistributedRateLimiter` and `DistributedCircuitBreaker` share one budget and one
+breaker across every instance. The same key prefix (`arrow-resilience:`), values and compare-and-set script as the Kotlin kit, so a Rust and a Kotlin service can share
+one Redis. `with_ttl` lets unused keys expire. Tested against a real server with `just test-redis`.
+
+```rust,ignore
+let store = Arc::new(RedisSharedStateStore::connect("redis://127.0.0.1/").await?);
+let limiter = DistributedRateLimiter::new(store, "search", 100, Duration::from_secs(1));   // 100 a second for the whole fleet
+```
+
 **`stream`**: `through_policy` runs a whole stream under a policy (a breaker admits the subscription and counts an error as a failure; a bulkhead holds its slot until the
 stream ends).
 
@@ -126,7 +135,24 @@ Edges that are decided, and tested:
 | adaptive limiter, sliding-window breaker, bulkhead | 0.4 to 0.5 µs |
 | retry + breaker + rate limiter + bulkhead | 1.1 µs |
 
-That is the fixed cost with no contention, next to calls that take milliseconds. It is not a measurement of many callers at once.
+That is the fixed cost with no contention, next to calls that take milliseconds.
+
+**With many callers on one instance** (8 tasks on 8 threads, 1 000 calls each, the operation only yields; `--bench contention`):
+
+| | per call |
+|---|---|
+| no policy | 0.12 µs |
+| circuit breaker, every call succeeds (calls only read its state) | 0.5 µs |
+| `tokio::sync::Semaphore` with 4 slots, for comparison | 0.55 µs |
+| circuit breaker, 1 call in 10 fails | 1 µs |
+| rate limiter | 2.4 µs |
+| sliding-window breaker, 1 call in 10 fails | 3.9 µs |
+| bulkhead | 6 to 7 µs |
+| breaker + rate limiter + bulkhead | 7.5 µs |
+
+Here the STM shows. A pattern that every call writes to (a bulkhead counts each one in and out) makes the callers' transactions conflict and run again, and costs about ten
+times a semaphore built for the job. A healthy breaker is as cheap as that semaphore because its calls only read. For calls to a network service this is noise; do not put
+a bulkhead around something that takes a microsecond.
 
 **Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots; a bulkhead's active, waiting and counts) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain
