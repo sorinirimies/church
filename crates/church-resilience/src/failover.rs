@@ -424,15 +424,14 @@ impl FailoverRegistry {
         T: Send + 'static,
         E: Send + Sync + 'static,
     {
-        if let Some(existing) = self.get::<T, E>(name) {
-            return Ok(Some(existing));
-        }
-        if self.contains(name) {
-            return Ok(None);
+        let key = name.to_string();
+        // one look decides "there with these types", "there with others" or "absent": two looks could see it absent and then present, when another
+        // thread registers it in between, and report its types as wrong
+        if let Some(present) = church_stm::atomically_blocking(|tx| self.map.get(tx, &key)) {
+            return Ok(present.downcast_ref::<Failover<T, E>>().cloned());
         }
         // built outside the transaction: building has no effect worth undoing, but a transaction must not run it many times
         let fresh = build(FailoverBuilder::new()).build()?;
-        let key = name.to_string();
         let stored: Arc<dyn Any + Send + Sync> = Arc::new(fresh);
         let winner = church_stm::atomically_blocking(|tx| match self.map.get(tx, &key)? {
             Some(present) => Ok(present),
