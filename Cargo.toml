@@ -18,6 +18,9 @@ criterion = { version = "0.5", default-features = false }
 async-stm = "0.5"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+tower-layer = "0.3"
+tower-service = "0.3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.

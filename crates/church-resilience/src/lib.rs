@@ -29,6 +29,8 @@ mod sliding_window;
 #[cfg(feature = "stream")]
 mod stream;
 mod time_limiter;
+#[cfg(feature = "tower")]
+mod tower;
 
 pub use adaptive_limiter::{AdaptiveLimiter, AdaptiveLimiterConfig, AdaptiveLimiterStatistics};
 pub use bulkhead::{Bulkhead, BulkheadConfig, BulkheadStatistics};
@@ -43,8 +45,9 @@ pub use clock::{
 };
 #[cfg(feature = "config")]
 pub use config::{
-    BulkheadSettings, CircuitBreakerSettings, ConfigError, RateLimiterSettings, ResilienceConfig,
-    ResilienceInstances, TimeLimiterSettings,
+    AdaptiveLimiterSettings, BulkheadSettings, CircuitBreakerSettings, ConfigError, HedgeSettings,
+    RateLimiterSettings, ResilienceConfig, ResilienceInstances, RetrySettings,
+    SlidingWindowSettings, TimeLimiterSettings,
 };
 pub use failover::{
     AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
@@ -64,3 +67,10 @@ pub use sliding_window::{
 #[cfg(feature = "stream")]
 pub use stream::through_policy;
 pub use time_limiter::{TimeLimiter, TimeLimiterStatistics};
+#[cfg(feature = "tower")]
+pub use tower::{PolicyLayer, PolicyService};
+
+/// The README's examples are compiled and run with the doc tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
