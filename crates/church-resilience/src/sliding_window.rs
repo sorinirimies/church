@@ -4,10 +4,10 @@
 //! asks "what fraction of the last N calls failed?". Otherwise it behaves like [`CircuitBreaker`](crate::CircuitBreaker): closed, open (fail fast), half open (a few trial
 //! calls), with the same timeout and success-threshold rules. Ported from the Kotlin `SlidingWindowCircuitBreaker`.
 
-use crate::circuit_breaker::{CircuitState, Listeners};
+use crate::breaker_core::{Machine, Recorded, Recovery, Rule};
+use crate::circuit_breaker::CircuitState;
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
-use church_stm::TVar;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
@@ -76,65 +76,49 @@ pub struct SlidingWindowStatistics {
     pub failure_rate: f64,
 }
 
-#[derive(Debug, Clone)]
-struct Inner {
-    state: CircuitState,
-    /// `true` is a success. Only calls made while closed are recorded.
-    outcomes: VecDeque<bool>,
-    half_open_successes: u32,
-    opened_at_ms: Option<u64>,
-    in_flight: u32,
-    /// Counts the times it went half open, so a trial call that outlives its round is recognised (see the consecutive breaker).
-    trial_round: u64,
+/// Opens when enough of the last `window_size` calls failed.
+#[derive(Debug, Clone, Copy)]
+struct FailureRate {
+    window_size: usize,
+    minimum_calls: usize,
+    threshold: f64,
 }
 
-impl Inner {
-    /// Closed with an empty window; the round is kept so a trial still running stays recognisable as stale.
-    fn fresh(trial_round: u64) -> Self {
-        Self {
-            state: CircuitState::Closed,
-            outcomes: VecDeque::new(),
-            half_open_successes: 0,
-            opened_at_ms: None,
-            in_flight: 0,
-            trial_round,
+/// The calls in a window, how many failed, and that as a fraction (0 for an empty window).
+fn failure_rate(outcomes: &VecDeque<bool>) -> (usize, usize, f64) {
+    let failed = outcomes.iter().filter(|ok| !**ok).count();
+    let n = outcomes.len();
+    let rate = if n == 0 {
+        0.0
+    } else {
+        failed as f64 / n as f64
+    };
+    (n, failed, rate)
+}
+
+impl Rule for FailureRate {
+    /// The outcomes of the most recent calls made while closed; `true` is a success.
+    type Counts = VecDeque<bool>;
+
+    fn record(&self, outcomes: &mut VecDeque<bool>, ok: bool) -> Recorded {
+        outcomes.push_back(ok);
+        while outcomes.len() > self.window_size {
+            outcomes.pop_front();
+        }
+        let (calls, _, rate) = failure_rate(outcomes);
+        if calls >= self.minimum_calls && rate >= self.threshold {
+            Recorded::Open
+        } else {
+            Recorded::Counted
         }
     }
-
-    fn is_current_trial(&self, round: u64) -> bool {
-        self.state == CircuitState::HalfOpen && self.trial_round == round
-    }
-
-    fn failure_rate(&self) -> (usize, usize, f64) {
-        let failed = self.outcomes.iter().filter(|ok| !**ok).count();
-        let n = self.outcomes.len();
-        (
-            n,
-            failed,
-            if n == 0 {
-                0.0
-            } else {
-                failed as f64 / n as f64
-            },
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Admission {
-    Closed,
-    /// A trial call of the half-open round with this number.
-    Trial(u64),
-    Refused,
 }
 
 /// A circuit breaker that opens on a failure rate. Cheap to clone: clones share the same window and state.
 #[derive(Clone)]
 pub struct SlidingWindowCircuitBreaker {
     config: SlidingWindowConfig,
-    clock: SharedClock,
-    inner: Arc<TVar<Inner>>,
-    listeners: Listeners,
+    machine: Machine<FailureRate>,
 }
 
 impl std::fmt::Debug for SlidingWindowCircuitBreaker {
@@ -150,11 +134,22 @@ impl SlidingWindowCircuitBreaker {
     /// A closed breaker with an empty window.
     #[must_use]
     pub fn new(config: SlidingWindowConfig, clock: SharedClock) -> Self {
+        let config = config.sanitized();
         Self {
-            config: config.sanitized(),
-            clock,
-            inner: Arc::new(TVar::new(Inner::fresh(0))),
-            listeners: Listeners::default(),
+            config,
+            machine: Machine::new(
+                FailureRate {
+                    window_size: config.window_size,
+                    minimum_calls: config.minimum_calls,
+                    threshold: config.failure_rate_threshold,
+                },
+                Recovery {
+                    reset_timeout: config.reset_timeout,
+                    success_threshold: config.half_open_success_threshold,
+                    max_calls: config.half_open_max_calls,
+                },
+                clock,
+            ),
         }
     }
 
@@ -163,22 +158,22 @@ impl SlidingWindowCircuitBreaker {
         &self,
         listener: impl Fn(CircuitState, CircuitState) + Send + Sync + 'static,
     ) {
-        self.listeners.add(Arc::new(listener));
+        self.machine.add_listener(Arc::new(listener));
     }
 
     /// The state now.
     #[must_use]
     pub fn state(&self) -> CircuitState {
-        self.inner.read_atomic().state
+        self.machine.state()
     }
 
     /// The window and its failure rate.
     #[must_use]
     pub fn statistics(&self) -> SlidingWindowStatistics {
-        let s = self.inner.read_atomic();
-        let (calls, failed, rate) = s.failure_rate();
+        let (state, outcomes) = self.machine.snapshot();
+        let (calls, failed, rate) = failure_rate(&outcomes);
         SlidingWindowStatistics {
-            state: s.state,
+            state,
             calls_in_window: calls,
             failures_in_window: failed,
             failure_rate: rate,
@@ -187,133 +182,12 @@ impl SlidingWindowCircuitBreaker {
 
     /// Open the breaker now, whatever it was.
     pub fn trip(&self) {
-        let now = self.clock.now_ms();
-        let change = church_stm::atomically_blocking(|tx| {
-            let mut s = tx.read(&self.inner)?;
-            let old = s.state;
-            s.state = CircuitState::Open;
-            s.opened_at_ms = Some(now);
-            s.in_flight = 0;
-            tx.write(&self.inner, s);
-            Ok((old != CircuitState::Open).then_some((old, CircuitState::Open)))
-        });
-        self.listeners.notify(change);
+        self.machine.trip();
     }
 
     /// Close the breaker and empty the window.
     pub fn reset(&self) {
-        let change = church_stm::atomically_blocking(|tx| {
-            let before = tx.read(&self.inner)?;
-            let old = before.state;
-            tx.write(&self.inner, Inner::fresh(before.trial_round));
-            Ok((old != CircuitState::Closed).then_some((old, CircuitState::Closed)))
-        });
-        self.listeners.notify(change);
-    }
-
-    /// Decide whether a call may go through. A call through a closed breaker changes nothing here, so it only reads.
-    fn admit(&self) -> Admission {
-        let now = self.clock.now_ms();
-        let timeout_ms = u64::try_from(self.config.reset_timeout.as_millis()).unwrap_or(u64::MAX);
-        let max_trials = self.config.half_open_max_calls;
-        let (admission, change) = church_stm::atomically_blocking(|tx| {
-            let mut s = tx.read(&self.inner)?;
-            let mut change = None;
-            if s.state == CircuitState::Open
-                && s.opened_at_ms
-                    .is_some_and(|t| now.saturating_sub(t) >= timeout_ms)
-            {
-                s.state = CircuitState::HalfOpen;
-                s.half_open_successes = 0;
-                s.in_flight = 0;
-                s.trial_round += 1;
-                change = Some((CircuitState::Open, CircuitState::HalfOpen));
-            }
-            let admission = match s.state {
-                CircuitState::Closed => Admission::Closed,
-                CircuitState::Open => Admission::Refused,
-                CircuitState::HalfOpen if s.in_flight < max_trials => {
-                    s.in_flight += 1;
-                    Admission::Trial(s.trial_round)
-                }
-                CircuitState::HalfOpen => Admission::Refused,
-            };
-            if change.is_some() || matches!(admission, Admission::Trial(_)) {
-                tx.write(&self.inner, s);
-            }
-            Ok((admission, change))
-        });
-        self.listeners.notify(change);
-        admission
-    }
-
-    /// Record how a call ended. Not a future: once the call has ended, a caller that is dropped cannot leave its result uncounted.
-    fn record(&self, admission: Admission, ok: bool) {
-        let now = self.clock.now_ms();
-        let cfg = self.config;
-        let change = church_stm::atomically_blocking(|tx| {
-            let mut s = tx.read(&self.inner)?;
-            let before = s.state;
-            match admission {
-                Admission::Closed if s.state == CircuitState::Closed => {
-                    s.outcomes.push_back(ok);
-                    while s.outcomes.len() > cfg.window_size {
-                        s.outcomes.pop_front();
-                    }
-                    let (calls, _, rate) = s.failure_rate();
-                    if calls >= cfg.minimum_calls && rate >= cfg.failure_rate_threshold {
-                        s.state = CircuitState::Open;
-                        s.opened_at_ms = Some(now);
-                    }
-                }
-                Admission::Trial(round) if s.is_current_trial(round) => {
-                    s.in_flight = s.in_flight.saturating_sub(1);
-                    if ok {
-                        s.half_open_successes += 1;
-                        if s.half_open_successes >= cfg.half_open_success_threshold {
-                            s = Inner::fresh(s.trial_round);
-                        }
-                    } else {
-                        s.half_open_successes = 0;
-                        s.opened_at_ms = Some(now);
-                        s.state = CircuitState::Open;
-                        s.in_flight = 0;
-                    }
-                }
-                // a call admitted in an earlier state (or an earlier half-open round) that finishes after the state moved on does not decide the new one
-                _ => return Ok(None),
-            }
-            let after = s.state;
-            tx.write(&self.inner, s);
-            Ok((before != after).then_some((before, after)))
-        });
-        self.listeners.notify(change);
-    }
-
-    /// Free the slot of a trial that ended without a verdict, if its round is still the one going on.
-    fn release_trial(&self, round: u64) {
-        church_stm::atomically_blocking(|tx| {
-            let mut s = tx.read(&self.inner)?;
-            if s.is_current_trial(round) {
-                s.in_flight = s.in_flight.saturating_sub(1);
-                tx.write(&self.inner, s);
-            }
-            Ok(())
-        });
-    }
-}
-
-struct TrialGuard<'a> {
-    breaker: &'a SlidingWindowCircuitBreaker,
-    /// The round of the trial slot it holds, if it holds one.
-    round: Option<u64>,
-}
-
-impl Drop for TrialGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(round) = self.round {
-            self.breaker.release_trial(round);
-        }
+        self.machine.reset();
     }
 }
 
@@ -328,31 +202,6 @@ impl Policy for SlidingWindowCircuitBreaker {
         T: Send + 'a,
         E: Send + Sync + 'a,
     {
-        async move {
-            let admission = self.admit();
-            if admission == Admission::Refused {
-                return Err(Rejected::CircuitOpen);
-            }
-            let mut guard = TrialGuard {
-                breaker: self,
-                round: match admission {
-                    Admission::Trial(round) => Some(round),
-                    _ => None,
-                },
-            };
-            let result = op().await;
-            let trial = guard.round.take();
-            // only the operation's own failures count; another policy's refusal is not the dependency's fault
-            let counts = matches!(
-                result,
-                Ok(_) | Err(Rejected::Failed(_) | Rejected::TimedOut)
-            );
-            if counts {
-                self.record(admission, result.is_ok());
-            } else if let Some(round) = trial {
-                self.release_trial(round);
-            }
-            result
-        }
+        self.machine.run(op)
     }
 }

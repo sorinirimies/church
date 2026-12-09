@@ -12,6 +12,7 @@
 )]
 
 mod adaptive_limiter;
+mod breaker_core;
 mod bulkhead;
 mod cache;
 mod chaos;
@@ -23,6 +24,8 @@ mod failover;
 mod hedge;
 mod policy;
 mod rate_limiter;
+#[cfg(feature = "redis")]
+mod redis_store;
 mod retry;
 mod shared_state;
 mod sliding_window;
@@ -56,6 +59,8 @@ pub use failover::{
 pub use hedge::{Hedge, HedgeConfig};
 pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
 pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
+#[cfg(feature = "redis")]
+pub use redis_store::RedisSharedStateStore;
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};
 pub use shared_state::{
     DistributedCircuitBreaker, DistributedRateLimiter, InMemorySharedStateStore, OnStoreError,
