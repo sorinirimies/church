@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to this project are documented here. It is generated from
+[Conventional Commits](https://www.conventionalcommits.org) by
+[git-cliff](https://git-cliff.org) — do not edit it by hand.
+
+## [0.1.0](https://github.com/sorinirimies/church/releases/tag/v0.1.0) — 2026-12-09
+
+### ✨ Features
+
+- **church-resilience:** RedisSharedStateStore (feature redis), tested against a server with just test-redis ([`cc46d9b`](https://github.com/sorinirimies/church/commit/cc46d9b400f9cde5f380c22b3dbffe3c6bb2a994))
+- **church-stm:** TQueue as two persistent lists, TMap with a variable per key ([`1ab5ae9`](https://github.com/sorinirimies/church/commit/1ab5ae9a5411402812e40d5244c45aefee52f529))
+- **church-resilience:** PolicyLayer, a policy as a tower layer (feature tower); a benchmark of one call through each pattern ([`34f5262`](https://github.com/sorinirimies/church/commit/34f52622a9eddf570c0dfc9f9460dc3652f45e6c))
+- **church-resilience:** Sliding-window breakers, adaptive limiters, retries and hedges in the TOML configuration; waiting rate limiters; from_file ([`40bffbd`](https://github.com/sorinirimies/church/commit/40bffbdcad9a216b957ab163c06d87bb74fac104))
+- **church-saga:** StepFailure and CompensationFailure are errors (Display, Error with the cause as source) ([`5d54a87`](https://github.com/sorinirimies/church/commit/5d54a87d2458a9b98c5ed9d862469dcc1d517512))
+- Chaos, stream adapters (through_policy, retry_stream), TOML ResilienceConfig; docs: parity with the Kotlin kit ([`d23fbda`](https://github.com/sorinirimies/church/commit/d23fbdac914920684002c1cd2a2553bc8e9e5966))
+- **church-resilience:** SharedStateStore, DistributedRateLimiter and DistributedCircuitBreaker (Kotlin-compatible string formats) ([`cbe23c3`](https://github.com/sorinirimies/church/commit/cbe23c35bf43474327695a9cf01b2407d09d578f))
+- **church-resilience:** Failover with per-provider breakers, background health probing and a type-checked FailoverRegistry ([`982b019`](https://github.com/sorinirimies/church/commit/982b01901c43a2470f15d145c339178038a68029))
+- **church-resilience:** Cache (TTL, LRU/LFU/FIFO, listeners, statistics, single-flight loading) and LoadingCache ([`a93b78d`](https://github.com/sorinirimies/church/commit/a93b78d0d93060278b5bcc1de56b5177719fb449))
+- **church-resilience:** SlidingWindowCircuitBreaker, breaker state listeners, execute_or_fallback ([`fe8ad57`](https://github.com/sorinirimies/church/commit/fe8ad57307d456d2e4be199249420be5feff616a))
+- Church-schedule (composable Schedule: recurs, constant, linear, exponential, fibonacci, and/or, take, within, jitter, caps, input predicates; retry, retry_if, retry_or_else, retry_with_history, Retrier, repeat family); Retry in church-resilience is built on it, with jitter ([`1968f12`](https://github.com/sorinirimies/church/commit/1968f12f9ac67661c4fc141f127879866c63589d))
+- Church-saga (typed saga with compensations), church-resilience gains TimeLimiter and Hedge; READMEs for both ([`0d53149`](https://github.com/sorinirimies/church/commit/0d531497e1fbbf8a70220a15de51243001f48b87))
+- **church-resilience:** CircuitBreaker, RateLimiter, AdaptiveLimiter, Retry with RetryBudget; Policy is generic over the closure (no lifetimes or boxing for the caller) ([`6c69d0d`](https://github.com/sorinirimies/church/commit/6c69d0d35cd6cd4e7d7fee61c714551b78d06094))
+- Church-resilience foundation - Policy (composable, error type per call), Clock, Bulkhead on STM ([`e6b3eaf`](https://github.com/sorinirimies/church/commit/e6b3eaf5cf89da2c1eff5e158d41fdd6d0046530))
+- **church-stm:** TMVar, TQueue, TBQueue, TArray, TMap and TSet (bucketed per-key conflicts), with waiting, back-pressure and concurrent tests ([`43cc5e0`](https://github.com/sorinirimies/church/commit/43cc5e06f916e49c922a4054603206951a0f4311))
+- Church-stm - software transactional memory (TVar, atomically, retry, or_else; sync and async), counter, gauge, state machine, semaphore and rate window; stress, model, fuzz and loom checks ([`005b206`](https://github.com/sorinirimies/church/commit/005b2065fc4f8ecfe1bd393172319a6df778e4a0))
+
+### 🐛 Bug fixes
+
+- **church-resilience:** FailoverRegistry::get_or_create reported wrong types when another thread registered the name between its two looks ([`ab14046`](https://github.com/sorinirimies/church/commit/ab140469232147ce063f7c87cf8183d292645660))
+- **church-resilience:** A call refused by an inner policy no longer raises the adaptive limit ([`b6f101e`](https://github.com/sorinirimies/church/commit/b6f101ee1f5c1c6197212f5463c7a2f420fb28d2))
+- **church-resilience:** Races and edges in bulkhead, breakers, rate limiter, hedge, cache and shared state ([`ac207fb`](https://github.com/sorinirimies/church/commit/ac207fb3d3f1253e57b3cf6d4d458d6c84d59660))
+- **church-schedule:** Jitter on the longest delay saturates instead of panicking; exponential from zero stays zero ([`b7e4103`](https://github.com/sorinirimies/church/commit/b7e41030ddac137f2c31ced35c7a65527dd1c93b))
+- **church-stm:** A waiting transaction takes its waker back from every variable it read ([`add4b49`](https://github.com/sorinirimies/church/commit/add4b498f3ca485d15e2e92e15b38b3a23e493b3))
+- Pin serde 1.0.228 (1.0.229 was yanked) ([`d254a8c`](https://github.com/sorinirimies/church/commit/d254a8c6ab46936ca59c6520033bae3240a8c6d3))
+- MSRV 1.93 for the workspace (policy composition needs it; 1.92 and below fail on rust-lang#100013), tested on 1.93, 1.94, 1.95 ([`fb88c2b`](https://github.com/sorinirimies/church/commit/fb88c2bedc1d285477c375935f94b1ecdc7c765f))
+- A retry that read nothing panics instead of sleeping forever; docs: what Arrow has, what the Kotlin kit adds, the plan ([`a1b7b1f`](https://github.com/sorinirimies/church/commit/a1b7b1fd341456a41cee709f5f989fa93b44bc1b))
+
+### ⚡ Performance
+
+- Per-variable commit (locks only the write set, never waits, spins then backs off); benchmark against Mutex and async-stm; loom still passes and still catches a removed validation ([`5156b89`](https://github.com/sorinirimies/church/commit/5156b89b1db60eea964ca784ade5ee8fb97e014c))
+
+### ♻️ Refactor
+
+- **church-resilience:** One core for both circuit breakers ([`2044a29`](https://github.com/sorinirimies/church/commit/2044a29554b31361e6951676b88d2e8f372847c3))
+
+### 📚 Documentation
+
+- Features, configuration, tower, examples and the cost of a policy in the READMEs; STM benchmark re-run; arrow-map brought up to date ([`12c0d02`](https://github.com/sorinirimies/church/commit/12c0d0235932e14fc49a29f74b188252748f4e60))
+- README sections for every crate, what the STM commit really locks, the edges each pattern decides, arrow-map brought up to date ([`39ec95f`](https://github.com/sorinirimies/church/commit/39ec95f99b49ad1b9f7dabff83f6e864a0919033))
+
+### 🧪 Tests
+
+- Crate READMEs run as doc tests; an example for each crate; a lost compare-and-set and a listener with default methods ([`c924696`](https://github.com/sorinirimies/church/commit/c92469648dc8b53a286b1f63abeae62dc0985d4a))
+- Coverage from 88% to 98% lines (defaults, sanitizing, cancellation, late completion, hedge, clones); just coverage-check (95%); publish list has all three crates in dependency order; README: install, how it is checked ([`4dead93`](https://github.com/sorinirimies/church/commit/4dead9322335343cfb9c2a4d4c79fb88c06daf53))
+
+### 📦 Dependencies
+
+- Serde 1.0.230 (what the Gitea nightlies had already picked up) ([`fc7a792`](https://github.com/sorinirimies/church/commit/fc7a792b1779d7551db13e79cb1efdd3c95830e3))
+
+### 🔧 Chores
+
+- Drop two unused workspace dependency entries; an expect message for the loom lock helper ([`1cef1f7`](https://github.com/sorinirimies/church/commit/1cef1f7e3a695be3d0c2b45f9e46846e23235a9a))
+- The benchmark passes the lints (documented allow for the criterion macro) ([`991445e`](https://github.com/sorinirimies/church/commit/991445e0925d2a461a156ab0af89728bf4726acb))
+- The benchmark passes the unwrap lint ([`9b296b7`](https://github.com/sorinirimies/church/commit/9b296b77f6605df8aeb5525d04f0406a77a09ecc))
+- License MIT OR Apache-2.0 (both license files, in each crate too) ([`f4f0e71`](https://github.com/sorinirimies/church/commit/f4f0e7151ce9431646b549adce9bb89978ef40e4))
+
+
