@@ -213,3 +213,49 @@ async fn with_no_waiting_allowed_callers_racing_for_the_last_slot_are_refused_no
         assert_eq!(ran, 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_heavy_contention_the_counts_add_up_and_the_limit_is_never_exceeded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let bh = Bulkhead::new(BulkheadConfig {
+        max_concurrent: 4,
+        max_waiting: 1000,
+        max_wait: None,
+    });
+    let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let (bh, now, peak) = (bh.clone(), Arc::clone(&now), Arc::clone(&peak));
+            tokio::spawn(async move {
+                for n in 0..200u32 {
+                    let _ = bh
+                        .execute(|| async {
+                            let c = now.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(c, Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            now.fetch_sub(1, Ordering::SeqCst);
+                            if n % 5 == 0 {
+                                Err(Rejected::Failed(()))
+                            } else {
+                                Ok(n)
+                            }
+                        })
+                        .await;
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) <= 4,
+        "never more than 4 at once"
+    );
+    let s = bh.statistics();
+    assert_eq!(
+        (s.total, s.succeeded + s.failed, s.rejected, s.available),
+        (3200, 3200, 0, 4)
+    );
+    assert_eq!(s.failed, 640);
+}

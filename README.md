@@ -149,8 +149,8 @@ Each crate's README has the full list of what it holds: [stm](crates/church-stm)
 - **Gate:** formatting, clippy with `-D warnings` and the `unwrap`/`missing_docs` lints, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub
   and Gitea.
 - **Measured, a little:** the STM benchmark is one workload on one machine. The resilience benchmarks give the fixed cost of one uncontended call through each pattern (0.1 to
-  0.5 µs, about 1 µs for a chain of four) and the cost with eight tasks on one instance, where the STM shows: a bulkhead that every caller writes to costs about ten times
-  `tokio::sync::Semaphore` ([numbers](crates/church-resilience/README.md)). Right for calls that take milliseconds, wrong for a hot loop.
+  0.5 µs, about 1 µs for a chain of four) and the cost with eight tasks on one instance, where the STM shows for the patterns every call writes to; the bulkhead is a plain
+  semaphore with atomic counts and costs what `tokio::sync::Semaphore` does ([numbers](crates/church-resilience/README.md)). Right for calls that take milliseconds, wrong for a hot loop.
 - **Redis:** the Redis store is tested against a real server (`just test-redis` starts one in Docker), on a developer's machine and not in CI, where those tests skip
   themselves. It uses the Kotlin kit's key prefix, values and compare-and-set script, and reads values written in the Kotlin format; it was not run against a Kotlin service.
 

@@ -147,16 +147,17 @@ That is the fixed cost with no contention, next to calls that take milliseconds.
 | circuit breaker, 1 call in 10 fails | 1 µs |
 | rate limiter | 2.4 µs |
 | sliding-window breaker, 1 call in 10 fails | 3.9 µs |
-| bulkhead | 6 to 7 µs |
-| breaker + rate limiter + bulkhead | 7.5 µs |
+| bulkhead, 4 slots with callers queueing (a semaphore and atomics) | 0.5 µs |
+| breaker + rate limiter + bulkhead | 3.5 µs (the rate limiter and the breaker write) |
 
-Here the STM shows. A pattern that every call writes to (a bulkhead counts each one in and out) makes the callers' transactions conflict and run again, and costs about ten
-times a semaphore built for the job. A healthy breaker is as cheap as that semaphore because its calls only read. For calls to a network service this is noise; do not put
-a bulkhead around something that takes a microsecond.
+Here the STM shows, for the patterns that need it. A pattern that every call writes to (a rate limiter's tokens, a breaker's failure count) makes the callers' transactions conflict and
+run again. The bulkhead used to be one of them and cost ten times a semaphore; it is now a `tokio::sync::Semaphore` with atomic counts, because nothing else joins its decision, and
+it costs what the semaphore costs. A healthy breaker is as cheap as that because its calls only read. For calls to a network service this is noise; do not put a pattern around
+something that takes a microsecond.
 
 **No locks in the patterns:** every pattern's shared state is transactional variables, with two exceptions that say why: the cache (one structure that every lookup
 reorders; a lock around it is the honest tool, and it is never held across an await) and the per-call template of the `tower` adapter (never contended).
-**Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots; a bulkhead's active, waiting and counts) is one
+**Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain
 atomics; see [the benchmark in church-stm](../church-stm/README.md) for what a transaction costs. These patterns guard calls that take milliseconds, where that cost is invisible.
 

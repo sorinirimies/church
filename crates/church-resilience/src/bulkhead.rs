@@ -1,11 +1,12 @@
-//! Bulkhead: at most `max_concurrent` calls run at once; up to `max_waiting` more wait for a slot; anything beyond that is refused at once. Waiting is by STM `retry`, so
-//! a waiting call sleeps until a slot is released. Ported from the Kotlin `Bulkhead`.
+//! Bulkhead: at most `max_concurrent` calls run at once; up to `max_waiting` more wait for a slot; anything beyond that is refused at once. Slots are a tokio `Semaphore` (fair, first come first served) and the counts are atomics,
+//! so a call costs about what a bare semaphore does: nothing here needs a transaction, because nothing else joins one. Ported from the Kotlin `Bulkhead`.
 
 use crate::policy::{Policy, Rejected};
-use church_stm::{TVar, atomically, check};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Settings of a [`Bulkhead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,138 +44,108 @@ pub struct BulkheadStatistics {
     pub available: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct Counts {
-    active: usize,
-    waiting: usize,
-    total: u64,
-    succeeded: u64,
-    failed: u64,
-    rejected: u64,
+struct Inner {
+    config: BulkheadConfig,
+    slots: Semaphore,
+    /// Calls running plus calls waiting: what the line capacity limits.
+    in_line: AtomicUsize,
+    total: AtomicU64,
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    rejected: AtomicU64,
 }
 
 /// A bulkhead. Cheap to clone: clones share the same slots and counts.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Bulkhead {
-    config: BulkheadConfig,
-    state: Arc<TVar<Counts>>,
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Bulkhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bulkhead")
+            .field("config", &self.inner.config)
+            .field("statistics", &self.statistics())
+            .finish()
+    }
 }
 
 impl Bulkhead {
     /// A bulkhead with these settings.
     #[must_use]
     pub fn new(config: BulkheadConfig) -> Self {
+        let config = BulkheadConfig {
+            max_concurrent: config.max_concurrent.max(1).min(Semaphore::MAX_PERMITS),
+            ..config
+        };
         Self {
-            config: BulkheadConfig {
-                max_concurrent: config.max_concurrent.max(1),
-                ..config
-            },
-            state: Arc::new(TVar::new(Counts::default())),
+            inner: Arc::new(Inner {
+                slots: Semaphore::new(config.max_concurrent),
+                config,
+                in_line: AtomicUsize::new(0),
+                total: AtomicU64::new(0),
+                succeeded: AtomicU64::new(0),
+                failed: AtomicU64::new(0),
+                rejected: AtomicU64::new(0),
+            }),
         }
     }
 
     /// The counts so far.
     #[must_use]
     pub fn statistics(&self) -> BulkheadStatistics {
-        let c = self.state.read_atomic();
+        let i = &self.inner;
         BulkheadStatistics {
-            total: c.total,
-            succeeded: c.succeeded,
-            failed: c.failed,
-            rejected: c.rejected,
-            available: self.config.max_concurrent.saturating_sub(c.active),
+            total: i.total.load(Ordering::Relaxed),
+            succeeded: i.succeeded.load(Ordering::Relaxed),
+            failed: i.failed.load(Ordering::Relaxed),
+            rejected: i.rejected.load(Ordering::Relaxed),
+            available: i.slots.available_permits(),
         }
     }
 
-    /// Reserve a place in line, or `false` when the line is full. All in one transaction, so two callers cannot both take the last place.
-    async fn enter_line(&self) -> bool {
-        let cfg = self.config;
-        atomically(|tx| {
-            let mut c = tx.read(&self.state)?;
-            c.total += 1;
-            // everyone in line counts, the callers about to take a free slot too: otherwise two callers racing for the last slot are both let in,
-            // and the loser waits although no waiting is allowed
-            let room = c.active + c.waiting < cfg.max_concurrent.saturating_add(cfg.max_waiting);
-            if room {
-                c.waiting += 1;
-            } else {
-                c.rejected += 1;
+    /// Reserve a place in line, or `None` when the line is full. One atomic step, so two callers cannot both take the last place. Everyone in line counts, the callers about to
+    /// take a free slot too: otherwise two callers racing for the last slot are both let in, and the loser waits although no waiting is allowed.
+    fn enter_line(&self) -> Option<Line<'_>> {
+        let i = &self.inner;
+        i.total.fetch_add(1, Ordering::Relaxed);
+        let cap = i.config.max_concurrent.saturating_add(i.config.max_waiting);
+        let mut n = i.in_line.load(Ordering::Acquire);
+        let entered = loop {
+            if n >= cap {
+                break false;
             }
-            tx.write(&self.state, c);
-            Ok(room)
-        })
-        .await
-    }
-
-    /// Wait until a slot is free and take it (a transaction that retries until `active < max`).
-    async fn take_slot(&self) {
-        let max = self.config.max_concurrent;
-        atomically(|tx| {
-            let mut c = tx.read(&self.state)?;
-            check(c.active < max)?;
-            c.waiting -= 1;
-            c.active += 1;
-            tx.write(&self.state, c);
-            Ok(())
-        })
-        .await;
-    }
-
-    /// Give up a place in line: a wait that timed out (`rejected`) or was cancelled. Not a future, so it also runs from a `Drop`.
-    fn leave_line(&self, rejected: bool) {
-        church_stm::atomically_blocking(|tx| {
-            let mut c = tx.read(&self.state)?;
-            c.waiting = c.waiting.saturating_sub(1);
-            if rejected {
-                c.rejected += 1;
+            match i
+                .in_line
+                .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break true,
+                Err(now) => n = now,
             }
-            tx.write(&self.state, c);
-            Ok(())
-        });
-    }
-
-    /// Give the slot back; `outcome` is how the call ended, or `None` for a call that was dropped before it did.
-    fn release(&self, outcome: Option<bool>) {
-        church_stm::atomically_blocking(|tx| {
-            let mut c = tx.read(&self.state)?;
-            c.active = c.active.saturating_sub(1);
-            match outcome {
-                Some(true) => c.succeeded += 1,
-                Some(false) => c.failed += 1,
-                None => {}
-            }
-            tx.write(&self.state, c);
-            Ok(())
-        });
+        };
+        if entered {
+            Some(Line {
+                inner: i,
+                permit: None,
+            })
+        } else {
+            i.rejected.fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
 }
 
-/// Puts a place in line back if the waiting call is dropped (cancelled) before it gets a slot.
-struct LineGuard<'a> {
-    bulkhead: &'a Bulkhead,
-    armed: bool,
+/// A place in line, and later the slot. Dropping it (finished, timed out or cancelled) leaves the line **first** and frees the slot after, so a call arriving in between is never
+/// refused although a slot is free.
+struct Line<'a> {
+    inner: &'a Inner,
+    permit: Option<SemaphorePermit<'a>>,
 }
 
-impl Drop for LineGuard<'_> {
+impl Drop for Line<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            // a dropped future cannot await: undo the reservation with a blocking transaction (short and never waits)
-            self.bulkhead.leave_line(false);
-        }
-    }
-}
-
-/// Gives the slot back when the running call is dropped before it finishes.
-struct SlotGuard<'a> {
-    bulkhead: &'a Bulkhead,
-    armed: bool,
-}
-
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.bulkhead.release(None);
-        }
+        self.inner.in_line.fetch_sub(1, Ordering::AcqRel);
+        // `permit` is released after this, as a field
     }
 }
 
@@ -190,32 +161,31 @@ impl Policy for Bulkhead {
         E: Send + Sync + 'a,
     {
         async move {
-            if !self.enter_line().await {
+            let Some(mut line) = self.enter_line() else {
                 return Err(Rejected::Full);
-            }
-            let mut line = LineGuard {
-                bulkhead: self,
-                armed: true,
             };
-            let got = match self.config.max_wait {
-                Some(wait) => tokio::time::timeout(wait, self.take_slot()).await.is_ok(),
-                None => {
-                    self.take_slot().await;
-                    true
-                }
+            let i = &self.inner;
+            let acquired = match i.config.max_wait {
+                Some(wait) => match tokio::time::timeout(wait, i.slots.acquire()).await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        i.rejected.fetch_add(1, Ordering::Relaxed);
+                        return Err(Rejected::TimedOut);
+                    }
+                },
+                None => i.slots.acquire().await,
             };
-            line.armed = false;
-            if !got {
-                self.leave_line(true);
-                return Err(Rejected::TimedOut);
-            }
-            let mut slot = SlotGuard {
-                bulkhead: self,
-                armed: true,
+            // the semaphore is never closed; if it somehow were, no slot can ever be had
+            let Ok(permit) = acquired else {
+                return Err(Rejected::Full);
             };
+            line.permit = Some(permit);
             let result = op().await;
-            slot.armed = false;
-            self.release(Some(result.is_ok()));
+            // a call dropped before it finishes counts as neither succeeded nor failed
+            match &result {
+                Ok(_) => i.succeeded.fetch_add(1, Ordering::Relaxed),
+                Err(_) => i.failed.fetch_add(1, Ordering::Relaxed),
+            };
             result
         }
     }
