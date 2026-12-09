@@ -4,7 +4,7 @@
 
 use crate::{Abort, Stm, TVar, Tx, check};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
@@ -105,15 +105,93 @@ impl<T: Clone + Send + Sync + 'static> TMVar<T> {
     }
 }
 
+/// One item of a [`List`] and the items behind it.
+struct Node<T> {
+    item: T,
+    next: Option<Arc<Node<T>>>,
+}
+
+impl<T> Drop for Node<T> {
+    /// Drop the nodes behind this one in a loop: the default would recurse once per item and overflow the stack on a long queue.
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(node) = next {
+            match Arc::try_unwrap(node) {
+                Ok(mut alone) => next = alone.next.take(),
+                // someone else still holds the rest
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// A persistent stack: adding and removing at the head makes a new list that shares the rest, so a copy costs nothing and a transaction that changes it does
+/// not copy the items.
+struct List<T> {
+    head: Option<Arc<Node<T>>>,
+    len: usize,
+}
+
+impl<T> Clone for List<T> {
+    fn clone(&self) -> Self {
+        Self {
+            head: self.head.clone(),
+            len: self.len,
+        }
+    }
+}
+
+impl<T: Clone> List<T> {
+    const fn new() -> Self {
+        Self { head: None, len: 0 }
+    }
+
+    fn push(&mut self, item: T) {
+        self.head = Some(Arc::new(Node {
+            item,
+            next: self.head.take(),
+        }));
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let node = self.head.take()?;
+        self.head.clone_from(&node.next);
+        self.len -= 1;
+        Some(node.item.clone())
+    }
+
+    /// The items, head first.
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::successors(self.head.as_deref(), |n| n.next.as_deref()).map(|n| &n.item)
+    }
+
+    fn reversed(&self) -> Self {
+        let mut out = Self::new();
+        for item in self.iter() {
+            out.push(item.clone());
+        }
+        out
+    }
+}
+
 /// An unbounded first-in first-out queue. `pop` waits while it is empty.
+///
+/// Two lists, each in its own variable: items are pushed onto the back list and popped from the front one, and the back is turned over into the front when
+/// the front runs out. So a `push` and a `pop` are constant time (the turning over is paid once per item), no operation copies the queue, and pushers do not
+/// conflict with poppers while the front has items.
 pub struct TQueue<T> {
-    items: TVar<VecDeque<T>>,
+    /// The items to pop, next first.
+    front: TVar<List<T>>,
+    /// The items pushed since, newest first.
+    back: TVar<List<T>>,
 }
 
 impl<T> Clone for TQueue<T> {
     fn clone(&self) -> Self {
         Self {
-            items: self.items.clone(),
+            front: self.front.clone(),
+            back: self.back.clone(),
         }
     }
 }
@@ -129,7 +207,8 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            items: TVar::new(VecDeque::new()),
+            front: TVar::new(List::new()),
+            back: TVar::new(List::new()),
         }
     }
 
@@ -139,9 +218,9 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn push(&self, tx: &mut Tx, item: T) -> Stm<()> {
-        tx.modify(&self.items, |mut q| {
-            q.push_back(item);
-            q
+        tx.modify(&self.back, |mut list| {
+            list.push(item);
+            list
         })
         .map(drop)
     }
@@ -152,11 +231,25 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn push_front(&self, tx: &mut Tx, item: T) -> Stm<()> {
-        tx.modify(&self.items, |mut q| {
-            q.push_front(item);
-            q
+        tx.modify(&self.front, |mut list| {
+            list.push(item);
+            list
         })
         .map(drop)
+    }
+
+    /// The front list, refilled from the back when it has run out (which empties the back). Empty only when the whole queue is.
+    fn refilled_front(&self, tx: &mut Tx) -> Stm<List<T>> {
+        let front = tx.read(&self.front)?;
+        if front.len > 0 {
+            return Ok(front);
+        }
+        let back = tx.read(&self.back)?;
+        if back.len == 0 {
+            return Ok(front);
+        }
+        tx.write(&self.back, List::new());
+        Ok(back.reversed())
     }
 
     /// Remove and return the item at the front, waiting while the queue is empty.
@@ -165,10 +258,7 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// A retry while empty.
     pub fn pop(&self, tx: &mut Tx) -> Stm<T> {
-        let mut q = tx.read(&self.items)?;
-        let item = q.pop_front().ok_or_else(Abort::retry)?;
-        tx.write(&self.items, q);
-        Ok(item)
+        self.try_pop(tx)?.ok_or_else(Abort::retry)
     }
 
     /// Remove and return the item at the front if there is one; never waits.
@@ -177,10 +267,10 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn try_pop(&self, tx: &mut Tx) -> Stm<Option<T>> {
-        let mut q = tx.read(&self.items)?;
-        let item = q.pop_front();
+        let mut front = self.refilled_front(tx)?;
+        let item = front.pop();
         if item.is_some() {
-            tx.write(&self.items, q);
+            tx.write(&self.front, front);
         }
         Ok(item)
     }
@@ -191,10 +281,11 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// A retry while empty.
     pub fn peek(&self, tx: &mut Tx) -> Stm<T> {
-        tx.read(&self.items)?
-            .front()
-            .cloned()
-            .ok_or_else(Abort::retry)
+        let front = self.refilled_front(tx)?;
+        let item = front.iter().next().cloned().ok_or_else(Abort::retry)?;
+        // keep the refill, so looking twice does not turn the back over twice
+        tx.write(&self.front, front);
+        Ok(item)
     }
 
     /// Remove and return every item, in order. Never waits.
@@ -203,9 +294,18 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn drain(&self, tx: &mut Tx) -> Stm<Vec<T>> {
-        let q = tx.read(&self.items)?;
-        tx.write(&self.items, VecDeque::new());
-        Ok(q.into_iter().collect())
+        let (front, back) = (tx.read(&self.front)?, tx.read(&self.back)?);
+        let mut items: Vec<T> = front.iter().cloned().collect();
+        let pushed = items.len();
+        items.extend(back.iter().cloned());
+        items[pushed..].reverse();
+        if front.len > 0 {
+            tx.write(&self.front, List::new());
+        }
+        if back.len > 0 {
+            tx.write(&self.back, List::new());
+        }
+        Ok(items)
     }
 
     /// How many items are queued.
@@ -214,7 +314,7 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn len(&self, tx: &mut Tx) -> Stm<usize> {
-        Ok(tx.read(&self.items)?.len())
+        Ok(tx.read(&self.front)?.len + tx.read(&self.back)?.len)
     }
 
     /// Whether the queue is empty.
@@ -223,7 +323,7 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn is_empty(&self, tx: &mut Tx) -> Stm<bool> {
-        Ok(tx.read(&self.items)?.is_empty())
+        Ok(self.len(tx)? == 0)
     }
 }
 
@@ -397,10 +497,14 @@ impl<T: Clone + Send + Sync + 'static> TArray<T> {
     }
 }
 
-/// A map from keys to values that scales with the number of keys: the entries live in a fixed number of buckets, each its own [`TVar`], so a transaction
-/// touching one key conflicts only with those touching a key in the same bucket.
+/// Which keys a bucket holds, and the variable of each.
+type Index<K, V> = Arc<HashMap<K, TVar<V>>>;
+
+/// A map from keys to values with one [`TVar`] per key. Reading or changing the value of a key touches that key's variable only: transactions on different
+/// keys do not conflict and nothing is copied. Which keys exist is kept in a fixed number of buckets, each its own variable: adding or removing a key
+/// copies its bucket's list of keys (not the values) and conflicts with others adding to, removing from or looking up an absent key in the same bucket.
 pub struct TMap<K, V, S = RandomState> {
-    buckets: Arc<Vec<TVar<HashMap<K, V>>>>,
+    buckets: Arc<Vec<TVar<Index<K, V>>>>,
     hasher: Arc<S>,
 }
 
@@ -436,13 +540,14 @@ where
         Self::with_buckets(DEFAULT_BUCKETS)
     }
 
-    /// An empty map with `buckets` buckets (at least one): more buckets mean fewer false conflicts between different keys, and more work to read every entry.
+    /// An empty map with `buckets` buckets (at least one): more buckets mean cheaper and less contended adding and removing of keys, and more work to read
+    /// every entry.
     #[must_use]
     pub fn with_buckets(buckets: usize) -> Self {
         Self {
             buckets: Arc::new(
                 (0..buckets.max(1))
-                    .map(|_| TVar::new(HashMap::new()))
+                    .map(|_| TVar::new(Index::default()))
                     .collect(),
             ),
             hasher: Arc::new(RandomState::new()),
@@ -456,10 +561,15 @@ where
     V: Clone + Send + Sync + 'static,
     S: BuildHasher + Send + Sync + 'static,
 {
-    fn bucket(&self, key: &K) -> &TVar<HashMap<K, V>> {
+    fn bucket(&self, key: &K) -> &TVar<Index<K, V>> {
         let h = self.hasher.hash_one(key);
         let n = self.buckets.len() as u64;
         &self.buckets[usize::try_from(h % n).unwrap_or(0)]
+    }
+
+    /// The variable of `key`, if the key is present.
+    fn var(&self, tx: &mut Tx, key: &K) -> Stm<Option<TVar<V>>> {
+        Ok(tx.read(self.bucket(key))?.get(key).cloned())
     }
 
     /// The value for `key`.
@@ -468,7 +578,10 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn get(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
-        Ok(tx.read(self.bucket(key))?.get(key).cloned())
+        match self.var(tx, key)? {
+            Some(var) => tx.read(&var).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Whether `key` is present.
@@ -486,11 +599,17 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn insert(&self, tx: &mut Tx, key: K, value: V) -> Stm<Option<V>> {
-        let b = self.bucket(&key);
-        let mut m = tx.read(b)?;
-        let old = m.insert(key, value);
-        tx.write(b, m);
-        Ok(old)
+        let bucket = self.bucket(&key);
+        let index = tx.read(bucket)?;
+        if let Some(var) = index.get(&key) {
+            let old = tx.read(var)?;
+            tx.write(var, value);
+            return Ok(Some(old));
+        }
+        let mut grown = HashMap::clone(&index);
+        grown.insert(key, TVar::new(value));
+        tx.write(bucket, Arc::new(grown));
+        Ok(None)
     }
 
     /// Remove `key` and return what it held.
@@ -499,13 +618,16 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn remove(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
-        let b = self.bucket(key);
-        let mut m = tx.read(b)?;
-        let old = m.remove(key);
-        if old.is_some() {
-            tx.write(b, m);
-        }
-        Ok(old)
+        let bucket = self.bucket(key);
+        let index = tx.read(bucket)?;
+        let Some(var) = index.get(key) else {
+            return Ok(None);
+        };
+        let old = tx.read(var)?;
+        let mut shrunk = HashMap::clone(&index);
+        shrunk.remove(key);
+        tx.write(bucket, Arc::new(shrunk));
+        Ok(Some(old))
     }
 
     /// Replace the value of `key` with `f` of it, when present; the new value.
@@ -514,15 +636,10 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn update(&self, tx: &mut Tx, key: &K, f: impl FnOnce(V) -> V) -> Stm<Option<V>> {
-        let b = self.bucket(key);
-        let mut m = tx.read(b)?;
-        let Some(v) = m.remove(key) else {
-            return Ok(None);
-        };
-        let new = f(v);
-        m.insert(key.clone(), new.clone());
-        tx.write(b, m);
-        Ok(Some(new))
+        match self.var(tx, key)? {
+            Some(var) => tx.modify(&var, f).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Wait until `key` is present and return its value.
@@ -534,28 +651,30 @@ where
         self.get(tx, key)?.ok_or_else(Abort::retry)
     }
 
-    /// Every entry, as one consistent snapshot of all the buckets (so it conflicts with every writer: use it for inspection, not in a hot path).
+    /// Every entry, as one consistent snapshot of the whole map (so it conflicts with every writer: use it for inspection, not in a hot path).
     ///
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn entries(&self, tx: &mut Tx) -> Stm<Vec<(K, V)>> {
         let mut out = Vec::new();
-        for b in self.buckets.iter() {
-            out.extend(tx.read(b)?);
+        for bucket in self.buckets.iter() {
+            for (key, var) in tx.read(bucket)?.iter() {
+                out.push((key.clone(), tx.read(var)?));
+            }
         }
         Ok(out)
     }
 
-    /// How many entries there are (reads every bucket).
+    /// How many entries there are (reads every bucket's list of keys, no values).
     ///
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn len(&self, tx: &mut Tx) -> Stm<usize> {
         let mut n = 0;
-        for b in self.buckets.iter() {
-            n += tx.read(b)?.len();
+        for bucket in self.buckets.iter() {
+            n += tx.read(bucket)?.len();
         }
         Ok(n)
     }
@@ -570,7 +689,7 @@ where
     }
 }
 
-/// A set that scales with the number of elements, bucketed like [`TMap`].
+/// A set that scales with the number of elements, bucketed like [`TMap`]: adding and removing conflict within a bucket, looking up does not write.
 pub struct TSet<T, S = RandomState> {
     map: TMap<T, (), S>,
 }
