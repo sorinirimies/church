@@ -342,6 +342,24 @@ impl RateWindow {
         Ok(ok)
     }
 
+    /// [`try_acquire`](Self::try_acquire) that says how long to wait when there is no room: `Err(ms)` is the time until the oldest request leaves
+    /// the window (at least 1), which is what a `Retry-After` header wants.
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`](crate::Abort) to pass on with `?`.
+    pub fn acquire_or_wait(&self, tx: &mut Tx, max: usize, now_ms: u64) -> Stm<Result<(), u64>> {
+        if self.try_acquire(tx, max, now_ms)? {
+            return Ok(Ok(()));
+        }
+        // the refusal above left the live requests in the variable (or in this transaction's write of them)
+        let oldest = tx.read(&self.requests)?.iter().copied().min();
+        let wait = oldest.map_or(self.window_ms, |t| {
+            (t + self.window_ms).saturating_sub(now_ms)
+        });
+        Ok(Err(wait.max(1)))
+    }
+
     /// How many requests are in the window at `now_ms`.
     ///
     /// # Errors

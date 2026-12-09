@@ -78,6 +78,7 @@ several variables changing together without ordering locks, waiting on a conditi
 state of a program (admission, queues, state machines), **not** for a hot inner loop. Commits lock only the variables they write, so transactions on different variables run in parallel;
 a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock. A transaction that stops waiting (woken, finished, or dropped by a cancelled
 task) takes its waker back from every variable it read, so a variable that never changes does not collect the wakers of everything that ever waited next to it.
+And every transaction ends: one that keeps losing to others (a long read under a stream of writes) runs its next attempt alone after 24 lost ones.
 
 ## The other crates in a minute
 

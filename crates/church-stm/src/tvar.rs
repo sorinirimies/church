@@ -167,6 +167,34 @@ impl<T: Send + Sync + 'static> TVar<T> {
         (*self.inner.peek().1).clone()
     }
 
+    /// Set the value, as a transaction of its own: `atomically(|tx| tx.write(var, value))` in one word, for the plain "store this" that needs no
+    /// other variable. Whoever waits on the variable is woken.
+    pub fn write_atomic(&self, value: T)
+    where
+        T: Clone,
+    {
+        crate::atomically_blocking(|tx| {
+            tx.write(self, value.clone());
+            Ok(())
+        });
+    }
+
+    /// Replace the value with `f` of it, as a transaction of its own, and return the new value. `f` may run more than once.
+    pub fn modify_atomic(&self, mut f: impl FnMut(T) -> T) -> T
+    where
+        T: Clone,
+    {
+        crate::atomically_blocking(|tx| tx.modify(self, &mut f))
+    }
+
+    /// Put `value` in and return what the variable held, as a transaction of its own.
+    pub fn swap_atomic(&self, value: T) -> T
+    where
+        T: Clone,
+    {
+        crate::atomically_blocking(|tx| tx.swap(self, value.clone()))
+    }
+
     pub(crate) fn erased(&self) -> Arc<dyn Erased> {
         let erased: Arc<dyn Erased> = self.inner.clone();
         erased
@@ -174,6 +202,21 @@ impl<T: Send + Sync + 'static> TVar<T> {
 
     pub(crate) fn id(&self) -> u64 {
         self.inner.id
+    }
+}
+
+impl<T> TVar<T> {
+    /// The value, taken out, when this handle is the last one to the variable and nothing else holds the value; `None` otherwise. For a `Drop` that
+    /// must take a chain of variables apart in a loop instead of letting it fall apart recursively.
+    pub(crate) fn take_last_value(&self) -> Option<T>
+    where
+        T: Default,
+    {
+        if Arc::strong_count(&self.inner) != 1 {
+            return None;
+        }
+        let mut slot = lock(&self.inner.slot);
+        Arc::get_mut(&mut slot.value).map(std::mem::take)
     }
 }
 

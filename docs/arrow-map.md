@@ -67,6 +67,7 @@ Left:
 1. The bulkhead under contention costs about ten times a semaphore, because every call writes one variable. A bulkhead on atomics with the STM only for the waiting
    line would close that, at the price of not composing with other variables in one transaction.
 2. A growing `TMap` (the bucket count is fixed when the map is made).
+   (Since 0.1.1: `TChan`, `TMap::{keys, retain, clear, get_or_insert_with}`, `RateWindow::acquire_or_wait`, and a transaction that keeps losing runs alone, so a long read ends.)
 3. The Redis tests in CI (a service container), and a run against a Kotlin service on the same Redis.
 
 ## What this does not settle

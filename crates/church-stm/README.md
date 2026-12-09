@@ -23,12 +23,35 @@ atomically_blocking(|tx| {
 A transaction takes effect all at once or not at all, and never sees a state that did not exist. `retry` (and `check`) waits until a variable the transaction read changes;
 `or_else` tries one transaction and, if it retries, another. The same transactions run in async code with `atomically(..).await`, without blocking the thread.
 
-Included: `TMVar`, `TQueue`, `TBQueue` (bounded, with back-pressure), `TArray`, `TMap` and `TSet` (a variable per key, so transactions on different keys do not conflict), and `Counter`, `Gauge`, `StateMachine`, `Semaphore` and `RateWindow`, small structures whose operations take a `Tx` so they combine with each other and with your own variables in one
+Included: `TMVar`, `TQueue`, `TChan` (a broadcast channel: every receiver gets every message), `TBQueue` (bounded, with back-pressure), `TArray`, `TMap` and `TSet` (a variable per key, so transactions on different keys do not conflict), and `Counter`, `Gauge`, `StateMachine`, `Semaphore` and `RateWindow`, small structures whose operations take a `Tx` so they combine with each other and with your own variables in one
 transaction. They are ports of the Kotlin helpers in [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit).
 
 **Rules:** the closure may run several times and must have no effects of its own (no printing, no sending): do those after `atomically` returns.
 **Cost:** a commit locks only the variables it writes, checks its reads and installs the writes (the scheme of TL2), so reads run in parallel and so do commits to different
 variables; a commit never waits for a lock, so commits cannot deadlock. A transaction costs 8 to 25 times a short `Mutex` section: fine for control state, not for a hot loop.
+**Every transaction ends:** a long read under a steady stream of writes would lose for ever (each write makes something it read too new: a scan of 10,000 keys
+against four writers never finished). After 24 lost attempts a transaction runs its next attempt alone, with no commit beside it; that scan now takes 3 ms. Ordinary
+contention never gets there, and the benchmark numbers did not move.
+**Message passing:** `TQueue` and `TBQueue` are mailboxes, `TChan` broadcasts. A receive is a transaction step, which a lock-free queue cannot give: take a message
+*and* record that it was handled in one step, or wait on two mailboxes at once with `or_else`:
+
+```rust
+use church_stm::{TChan, TQueue, TVar, atomically_blocking};
+
+let (orders, urgent) = (TChan::<u32>::new(), TQueue::<u32>::new());
+let inbox = orders.subscribe();
+let handled = TVar::new(0u32);
+atomically_blocking(|tx| { orders.send(tx, 1)?; urgent.push(tx, 99) });
+
+let next = atomically_blocking(|tx| {
+    // the urgent queue first, else the next order; asleep until one of them has something
+    let message = tx.or_else(|tx| urgent.pop(tx), |tx| inbox.recv(tx))?;
+    tx.modify(&handled, |n| n + 1)?;   // taken and counted, or neither
+    Ok(message)
+});
+assert_eq!(next, 99);
+```
+
 **Waiting:** a transaction asleep in a `retry` is woken by the commit that changes a variable it read; when it wakes, finishes or is dropped (a cancelled task) it takes its
 waker back from every variable it read. **Containers:** `TQueue` is two persistent lists (push and pop are constant time, nothing is copied, pushers do not conflict with poppers while the front has items).
 `TMap` has one variable per key: reading or changing a key's value touches that key only. Which keys exist is kept in buckets (64 by default); adding or removing a

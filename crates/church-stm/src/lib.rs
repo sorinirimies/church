@@ -36,8 +36,12 @@
 //! TL2). A commit locks only the variables it writes, checks its reads again and installs the writes: reads run in parallel, commits to different
 //! variables run in parallel, and a commit never waits for a lock (it runs again instead), so commits cannot deadlock. That is simple and correct, and
 //! fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free data structure
-//! on a hot path. A transaction that stops waiting (woken, finished or dropped) takes its waker back from every variable it read.
+//! on a hot path. A transaction that stops waiting (woken, finished or dropped) takes its waker back from every variable it read. A transaction that
+//! keeps losing to others (a long read under a stream of writes) runs its next attempt alone, with no commit beside it, so every transaction ends.
+//!
+//! Do not start a transaction inside a transaction's closure: the inner one commits on its own, whatever becomes of the outer attempt.
 
+mod chan;
 mod containers;
 mod helpers;
 mod run;
@@ -45,6 +49,7 @@ mod sync;
 mod tvar;
 mod tx;
 
+pub use chan::{TChan, TReceiver};
 pub use containers::{TArray, TBQueue, TMVar, TMap, TQueue, TSet};
 pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
 pub use run::{atomically, atomically_blocking, atomically_try, atomically_try_blocking};

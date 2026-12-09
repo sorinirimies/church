@@ -18,6 +18,83 @@ loom::lazy_static! {
     static ref CLOCK: AtomicU64 = AtomicU64::new(0);
 }
 
+/// The gate between ordinary commits and a transaction that runs alone. The low bits count the commits in flight (from their first lock to their
+/// last install); the top bit is set by a transaction that has lost too often and now runs with no commit beside it.
+#[cfg(not(loom))]
+static GATE: AtomicU64 = AtomicU64::new(0);
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref GATE: AtomicU64 = AtomicU64::new(0);
+}
+
+const ALONE: u64 = 1 << 63;
+
+#[cfg(not(loom))]
+std::thread_local! {
+    /// Whether this thread is running a transaction alone: a transaction started inside it commits without asking the gate (which it holds).
+    static RUNS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(loom)]
+loom::thread_local! {
+    static RUNS_ALONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// A commit's pass through the gate; gives it back when dropped.
+struct InFlight {
+    counted: bool,
+}
+
+impl InFlight {
+    /// `None` while a transaction runs alone: the commit gives up and runs again.
+    fn enter() -> Option<Self> {
+        if RUNS_ALONE.with(std::cell::Cell::get) {
+            return Some(Self { counted: false });
+        }
+        if GATE.fetch_add(1, Ordering::SeqCst) & ALONE != 0 {
+            GATE.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self { counted: true })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.counted {
+            GATE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The right to run one attempt with no commit beside it. A transaction that keeps losing to others (a long read under a stream of writes can lose
+/// for ever: every write makes something it read too new) asks for this after [`STARVED_AFTER`](crate::run) attempts; its next attempt then cannot
+/// be disturbed, so every transaction ends. Held for one attempt, never across an await, and given back when dropped.
+pub(crate) struct Alone(());
+
+impl Alone {
+    /// `None` when another transaction is running alone already (carry on as usual and ask again later).
+    pub(crate) fn claim() -> Option<Self> {
+        if RUNS_ALONE.with(std::cell::Cell::get)
+            || GATE.fetch_or(ALONE, Ordering::SeqCst) & ALONE != 0
+        {
+            return None;
+        }
+        // the commits already past the gate finish first: each holds it for the few instructions of an install
+        while GATE.load(Ordering::SeqCst) & !ALONE != 0 {
+            crate::sync::pause();
+        }
+        RUNS_ALONE.with(|c| c.set(true));
+        Some(Self(()))
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        RUNS_ALONE.with(|c| c.set(false));
+        GATE.fetch_and(!ALONE, Ordering::SeqCst);
+    }
+}
+
 /// How many times a commit tries a lock another commit holds before it gives up and runs again.
 #[cfg(not(loom))]
 const SPINS: u32 = 64;
@@ -221,13 +298,18 @@ impl Tx {
     /// Install the writes if nothing this transaction read has changed. `false`: run it again.
     ///
     /// Only the variables written are locked (in id order, never waiting: a lock that is taken makes this commit give up and run again), so commits
-    /// to different variables proceed at the same time. With the locks held the reads are checked again, a new version is drawn from the clock, and
+    /// to different variables proceed at the same time. A commit is counted at the gate while it holds locks, so a transaction that runs alone
+    /// (see [`Alone`]) knows when none is left. With the locks held the reads are checked again, a new version is drawn from the clock, and
     /// every write is installed with it.
     pub(crate) fn commit(self) -> bool {
         if self.writes.is_empty() {
             // everything it read was committed before it began: it is a consistent snapshot, nothing to install
             return true;
         }
+        // a transaction running alone lets no commit through
+        let Some(_in_flight) = InFlight::enter() else {
+            return false;
+        };
         let mut held: Vec<&Arc<dyn Erased>> = Vec::with_capacity(self.writes.len());
         for w in self.writes.values() {
             // a lock is held only for the few instructions of an install: a short spin usually gets it, and avoids a whole attempt run again

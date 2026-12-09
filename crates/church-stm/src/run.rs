@@ -1,7 +1,7 @@
 //! Running a transaction: again after a conflict, asleep after a retry.
 
 use crate::tvar::{Erased, waiter_id};
-use crate::tx::{Kind, Stm, Tx};
+use crate::tx::{Alone, Kind, Stm, Tx};
 #[cfg(loom)]
 use loom::thread::{self, Thread};
 use std::future::Future;
@@ -14,6 +14,14 @@ use std::thread::{self, Thread};
 /// After this many conflicts in a row, give the executor a turn instead of spinning.
 const CONFLICTS_BEFORE_YIELD: u32 = 64;
 
+/// After this many lost attempts a transaction asks to run its next attempt alone, with no commit beside it. Without this a long read under a steady
+/// stream of writes never ends: every write makes something it has read too new. High enough that ordinary contention never gets here.
+#[cfg(not(loom))]
+const STARVED_AFTER: u32 = 24;
+/// Under loom, at once: so that the model explores running alone against every interleaving of the others.
+#[cfg(loom)]
+const STARVED_AFTER: u32 = 1;
+
 struct Run<F, T> {
     f: F,
     /// Whether a result is to be committed. A failed result of [`atomically_try`] is returned as it is and its writes are dropped.
@@ -22,6 +30,8 @@ struct Run<F, T> {
     waiter: Option<u64>,
     /// The variables that hold its waker while it is asleep in a retry.
     watched: Vec<Arc<dyn Erased>>,
+    /// Attempts lost to other transactions since it last got anywhere (a result, or a wait).
+    lost: u32,
 }
 
 impl<F, T> Unpin for Run<F, T> {}
@@ -33,6 +43,7 @@ impl<F, T> Run<F, T> {
             keep,
             waiter: None,
             watched: Vec::new(),
+            lost: 0,
         }
     }
 
@@ -65,13 +76,17 @@ where
         this.stop_watching();
         let mut conflicts = 0;
         loop {
+            // starved: this attempt runs with no commit beside it, so nothing it reads can change under it
+            let alone = (this.lost >= STARVED_AFTER).then(Alone::claim).flatten();
             let mut tx = Tx::begin();
-            match (this.f)(&mut tx) {
+            let attempt = (this.f)(&mut tx);
+            match attempt {
                 Ok(value) => {
                     if !(this.keep)(&value) || tx.commit() {
                         return Poll::Ready(value);
                     }
                     conflicts += 1;
+                    this.lost += 1;
                     #[cfg(loom)]
                     loom::thread::yield_now();
                 }
@@ -81,6 +96,7 @@ where
                         tx.has_reads(),
                         "church-stm: a transaction retried without reading any TVar, so nothing could ever wake it"
                     );
+                    this.lost = 0;
                     let waiter = *this.waiter.get_or_insert_with(waiter_id);
                     if let Some(watched) = tx.watch(waiter, cx.waker()) {
                         this.watched = watched;
@@ -90,8 +106,12 @@ where
                     #[cfg(loom)]
                     loom::thread::yield_now();
                 }
-                Err(_) => conflicts += 1,
+                Err(_) => {
+                    conflicts += 1;
+                    this.lost += 1;
+                }
             }
+            drop(alone);
             // the other transaction that caused the conflict needs the processor to finish: give it up (and tell loom that this loop makes no progress alone)
             #[cfg(loom)]
             loom::thread::yield_now();

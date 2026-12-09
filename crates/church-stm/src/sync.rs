@@ -12,3 +12,13 @@ pub(crate) use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
 #[cfg(loom)]
 pub(crate) use loom::sync::{Mutex, MutexGuard};
+
+/// Let another thread run: used while waiting for something another thread is about to finish.
+#[cfg(not(loom))]
+pub(crate) fn pause() {
+    std::thread::yield_now();
+}
+#[cfg(loom)]
+pub(crate) fn pause() {
+    loom::thread::yield_now();
+}

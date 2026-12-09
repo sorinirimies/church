@@ -687,6 +687,70 @@ where
     pub fn is_empty(&self, tx: &mut Tx) -> Stm<bool> {
         Ok(self.len(tx)? == 0)
     }
+
+    /// Every key (reads every bucket's list of keys, no values: a change to a value does not disturb it).
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn keys(&self, tx: &mut Tx) -> Stm<Vec<K>> {
+        let mut out = Vec::new();
+        for bucket in self.buckets.iter() {
+            out.extend(tx.read(bucket)?.keys().cloned());
+        }
+        Ok(out)
+    }
+
+    /// Keep the entries `keep` says yes to and remove the others, as one step; how many were removed. Reads every entry.
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn retain(&self, tx: &mut Tx, mut keep: impl FnMut(&K, &V) -> bool) -> Stm<usize> {
+        let mut removed = 0;
+        for bucket in self.buckets.iter() {
+            let index = tx.read(bucket)?;
+            let mut kept = HashMap::with_capacity(index.len());
+            for (key, var) in index.iter() {
+                if keep(key, &tx.read(var)?) {
+                    kept.insert(key.clone(), var.clone());
+                }
+            }
+            if kept.len() != index.len() {
+                removed += index.len() - kept.len();
+                tx.write(bucket, Arc::new(kept));
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove every entry (values are not read: a change to one does not disturb this).
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn clear(&self, tx: &mut Tx) -> Stm<()> {
+        for bucket in self.buckets.iter() {
+            if !tx.read(bucket)?.is_empty() {
+                tx.write(bucket, Index::default());
+            }
+        }
+        Ok(())
+    }
+
+    /// The value for `key`, putting `make()` there first when the key is absent. `make` may run more than once (the transaction may run again).
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn get_or_insert_with(&self, tx: &mut Tx, key: &K, make: impl FnOnce() -> V) -> Stm<V> {
+        if let Some(value) = self.get(tx, key)? {
+            return Ok(value);
+        }
+        let value = make();
+        self.insert(tx, key.clone(), value.clone())?;
+        Ok(value)
+    }
 }
 
 /// A set that scales with the number of elements, bucketed like [`TMap`]: adding and removing conflict within a bucket, looking up does not write.
@@ -752,6 +816,24 @@ where
     /// An [`Abort`] to pass on with `?`.
     pub fn contains(&self, tx: &mut Tx, item: &T) -> Stm<bool> {
         self.map.contains_key(tx, item)
+    }
+
+    /// Keep the items `keep` says yes to and remove the others, as one step; how many were removed.
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn retain(&self, tx: &mut Tx, mut keep: impl FnMut(&T) -> bool) -> Stm<usize> {
+        self.map.retain(tx, |item, ()| keep(item))
+    }
+
+    /// Remove every item.
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn clear(&self, tx: &mut Tx) -> Stm<()> {
+        self.map.clear(tx)
     }
 
     /// Every element, as one consistent snapshot.

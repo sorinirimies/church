@@ -34,6 +34,71 @@ fn a_gauge_tracks_its_extremes_and_ignores_nan() {
 }
 
 #[test]
+fn a_rate_window_says_how_long_until_there_is_room() {
+    let w = RateWindow::new(1_000);
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 2, 100)),
+        Ok(())
+    );
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 2, 400)),
+        Ok(())
+    );
+    // full: the request of 100 leaves at 1100
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 2, 600)),
+        Err(500)
+    );
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 2, 1_099)),
+        Err(1)
+    );
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 2, 1_100)),
+        Ok(())
+    );
+    // nothing is ever allowed: wait a whole window, not for ever and not zero
+    let none = RateWindow::new(1_000);
+    assert_eq!(
+        atomically_blocking(|tx| none.acquire_or_wait(tx, 0, 5)),
+        Err(1_000)
+    );
+}
+
+#[test]
+fn a_tset_keeps_what_it_is_told_to_and_can_be_emptied() {
+    let s = church_stm::TSet::<u32>::new();
+    atomically_blocking(|tx| (0..10).try_for_each(|n| s.insert(tx, n).map(drop)));
+    assert_eq!(atomically_blocking(|tx| s.retain(tx, |n| n % 3 == 0)), 6);
+    assert_eq!(atomically_blocking(|tx| s.len(tx)), 4);
+    atomically_blocking(|tx| s.clear(tx));
+    assert!(atomically_blocking(|tx| s.is_empty(tx)));
+}
+
+#[test]
+fn a_variable_can_be_set_changed_and_swapped_without_writing_out_a_transaction() {
+    let v = TVar::new(1u32);
+    v.write_atomic(5);
+    assert_eq!(v.modify_atomic(|n| n * 2), 10);
+    assert_eq!(v.swap_atomic(3), 10);
+    assert_eq!(v.read_atomic(), 3);
+    // and a waiter on it is woken like by any other commit
+    let waiter = {
+        let v = v.clone();
+        thread::spawn(move || {
+            atomically_blocking(|tx| {
+                let n = tx.read(&v)?;
+                church_stm::check(n > 100)?;
+                Ok(n)
+            })
+        })
+    };
+    thread::sleep(Duration::from_millis(20));
+    v.write_atomic(101);
+    assert_eq!(waiter.join().expect("the waiter"), 101);
+}
+
+#[test]
 fn a_gauge_that_starts_at_nan_takes_its_extremes_from_the_first_real_value() {
     let g = Gauge::new(f64::NAN);
     atomically_blocking(|tx| g.set(tx, 3.0));

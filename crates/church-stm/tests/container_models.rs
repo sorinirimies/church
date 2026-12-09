@@ -43,6 +43,11 @@ enum MapOp {
     Contains(u8),
     Len,
     Entries,
+    Keys,
+    /// Keep the entries whose value is even.
+    RetainEven,
+    Clear,
+    GetOrInsert(u8, u16),
     /// Insert, read back, remove and insert again, in one transaction.
     Churn(u8, u16),
 }
@@ -58,6 +63,10 @@ fn map_op() -> impl Strategy<Value = MapOp> {
         1 => key.clone().prop_map(MapOp::Contains),
         1 => Just(MapOp::Len),
         1 => Just(MapOp::Entries),
+        1 => Just(MapOp::Keys),
+        1 => Just(MapOp::RetainEven),
+        1 => Just(MapOp::Clear),
+        2 => (key.clone(), any::<u16>()).prop_map(|(k, v)| MapOp::GetOrInsert(k, v)),
         1 => (key, any::<u16>()).prop_map(|(k, v)| MapOp::Churn(k, v)),
     ]
 }
@@ -149,6 +158,31 @@ proptest! {
                     got.sort_unstable();
                     want.sort_unstable();
                     prop_assert_eq!(got, want);
+                }
+                MapOp::Keys => {
+                    let mut got = atomically_blocking(|tx| m.keys(tx));
+                    let mut want: Vec<u8> = model.keys().copied().collect();
+                    got.sort_unstable();
+                    want.sort_unstable();
+                    prop_assert_eq!(got, want);
+                }
+                MapOp::RetainEven => {
+                    let before = model.len();
+                    model.retain(|_, v| *v % 2 == 0);
+                    prop_assert_eq!(
+                        atomically_blocking(|tx| m.retain(tx, |_, v| v % 2 == 0)),
+                        before - model.len()
+                    );
+                }
+                MapOp::Clear => {
+                    atomically_blocking(|tx| m.clear(tx));
+                    model.clear();
+                }
+                MapOp::GetOrInsert(k, v) => {
+                    prop_assert_eq!(
+                        atomically_blocking(|tx| m.get_or_insert_with(tx, &k, || v)),
+                        *model.entry(k).or_insert(v)
+                    );
                 }
                 MapOp::Churn(k, v) => {
                     let seen = atomically_blocking(|tx| {
