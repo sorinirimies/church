@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "church-actor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "church-schedule",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "church-resilience"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "church-schedule",
  "church-stm",
@@ -467,14 +467,14 @@ dependencies = [
 
 [[package]]
 name = "church-saga"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "church-schedule"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "church-stm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-stm",
  "criterion",

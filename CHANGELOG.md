@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.3.0](https://github.com/sorinirimies/church/compare/v0.2.0...v0.3.0) — 2026-12-09
+
+### ✨ Features
+
+- **church-actor:** Forward secrecy for Sealed; hellos only the two identities can make; 100 nodes over real TCP in the MQTT tests ([`c02a5eb`](https://github.com/sorinirimies/church/commit/c02a5eb971d04662b447474deb9e306f10cde81d))
+
 ## [0.2.0](https://github.com/sorinirimies/church/compare/v0.1.2...v0.2.0) — 2026-12-09
 
 ### ✨ Features
