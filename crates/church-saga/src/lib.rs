@@ -293,3 +293,8 @@ impl<In, Out, E> std::fmt::Debug for Saga<'_, In, Out, E> {
         f.debug_struct("Saga").finish_non_exhaustive()
     }
 }
+
+/// The README's examples are compiled and run with the doc tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

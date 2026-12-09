@@ -40,3 +40,8 @@ pub use rng::Rng;
 pub use schedule::{Schedule, Stepper};
 #[cfg(feature = "stream")]
 pub use stream::retry_stream;
+
+/// The README's examples are compiled and run with the doc tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

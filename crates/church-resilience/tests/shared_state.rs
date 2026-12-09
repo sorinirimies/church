@@ -468,3 +468,55 @@ async fn a_call_that_ends_after_the_breaker_was_tripped_does_not_change_it() {
         "left as the trip wrote it"
     );
 }
+
+/// A store where another instance always gets in first: the first compare-and-set of every key loses to a write of `intruder`.
+struct Contended {
+    inner: InMemorySharedStateStore,
+    intruder: &'static str,
+    lost: AtomicU32,
+}
+
+impl SharedStateStore for Contended {
+    type Error = std::convert::Infallible;
+    async fn get(&self, key: &str) -> Result<Option<String>, Self::Error> {
+        self.inner.get(key).await
+    }
+    async fn set(&self, key: &str, value: &str) -> Result<(), Self::Error> {
+        self.inner.set(key, value).await
+    }
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        new: &str,
+    ) -> Result<bool, Self::Error> {
+        if self.lost.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.inner.set(key, self.intruder).await?;
+        }
+        self.inner.compare_and_set(key, expected, new).await
+    }
+    async fn remove(&self, key: &str) -> Result<(), Self::Error> {
+        self.inner.remove(key).await
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_loses_the_race_reads_again_and_counts_on_top_of_the_winner() {
+    let (_, sc) = clock();
+    // another instance records a request in the same window between this one's read and its write
+    let store = Arc::new(Contended {
+        inner: InMemorySharedStateStore::new(),
+        intruder: "0:1",
+        lost: AtomicU32::new(0),
+    });
+    let rl =
+        DistributedRateLimiter::with_clock(Arc::clone(&store), "k", 2, Duration::from_secs(10), sc);
+    assert!(rl.try_acquire().await.unwrap());
+    assert_eq!(
+        store.get("rl:k").await.unwrap().as_deref(),
+        Some("0:2"),
+        "the other instance's request and this one: neither is lost"
+    );
+    assert_eq!(store.lost.load(Ordering::SeqCst), 2, "one lost, one won");
+    assert!(!rl.try_acquire().await.unwrap());
+}

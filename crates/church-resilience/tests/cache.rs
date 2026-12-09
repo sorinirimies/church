@@ -545,3 +545,22 @@ async fn a_waiter_whose_flight_failed_takes_a_value_put_meanwhile_instead_of_loa
         "the value was there already"
     );
 }
+
+#[test]
+fn a_listener_implements_only_the_events_it_wants() {
+    struct OnlyEvictions(AtomicU32);
+    impl CacheListener<&'static str, u32> for OnlyEvictions {
+        fn on_eviction(&self, _: &&'static str, _: &u32, _: EvictionReason) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (c, _) = cache(1, None, EvictionStrategy::Lru);
+    let listener = Arc::new(OnlyEvictions(AtomicU32::new(0)));
+    let as_dyn: Arc<dyn CacheListener<&'static str, u32>> = listener.clone();
+    c.add_listener(as_dyn);
+    c.put("a", 1); // heard by the default `on_put`, which does nothing
+    c.put("b", 2); // evicts "a"
+    assert_eq!(c.remove(&"b"), Some(2));
+    c.clear();
+    assert_eq!(listener.0.load(Ordering::SeqCst), 1);
+}

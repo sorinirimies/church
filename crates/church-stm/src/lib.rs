@@ -50,3 +50,8 @@ pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
 pub use run::{atomically, atomically_blocking, atomically_try, atomically_try_blocking};
 pub use tvar::TVar;
 pub use tx::{Abort, Stm, Tx, check};
+
+/// The README's examples are compiled and run with the doc tests, so they cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
