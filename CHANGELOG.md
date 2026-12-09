@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.5.0](https://github.com/sorinirimies/church/compare/v0.4.0...v0.5.0) — 2026-12-09
+
+### ✨ Features
+
+- **church-seal:** What a VPN data plane needs, and two rekey bugs fixed; church-schedule without tokio ([`0477270`](https://github.com/sorinirimies/church/commit/0477270726b25066953b3314b5bf4e35a5392105))
+
 ## [0.4.0](https://github.com/sorinirimies/church/compare/v0.3.0...v0.4.0) — 2026-12-09
 
 ### ✨ Features
