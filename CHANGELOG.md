@@ -4,6 +4,17 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.4.0](https://github.com/sorinirimies/church/compare/v0.3.0...v0.4.0) — 2026-12-09
+
+### ✨ Features
+
+- Church-seal, a secure channel with no I/O (hybrid post-quantum keys, a key per message); DynPolicy, observed, Retry::execute_if, SlidingWindowRateLimiter; saga run_all ([`e3e9144`](https://github.com/sorinirimies/church/commit/e3e9144f3a50a6d9ac30738c9b14d37d6a9c33e0))
+
+### 📚 Documentation
+
+- Haskell-map.md replaces arrow-map.md: what maps to what in Haskell (stm, retry, Cloud Haskell), where the Rust differs, the Kotlin parity ([`6ce310d`](https://github.com/sorinirimies/church/commit/6ce310dd1aa6e80db07a357f451ea8314e8c6f65))
+- README redone: what each crate is for, a taste of each, costs in one table, how it is checked, what is not claimed ([`83b5237`](https://github.com/sorinirimies/church/commit/83b5237d2623dee032fb9eb065cfb1c5354e34c0))
+
 ## [0.3.0](https://github.com/sorinirimies/church/compare/v0.2.0...v0.3.0) — 2026-12-09
 
 ### ✨ Features
