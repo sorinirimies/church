@@ -189,3 +189,123 @@ impl Policy for RateLimiter {
         }
     }
 }
+
+/// How a [`SlidingWindowRateLimiter`] limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingWindowRateConfig {
+    /// Calls allowed in any stretch of `window`.
+    pub max_requests: usize,
+    /// The length of that stretch.
+    pub window: Duration,
+}
+
+impl Default for SlidingWindowRateConfig {
+    /// 100 calls a minute.
+    fn default() -> Self {
+        Self {
+            max_requests: 100,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
+/// A rate limiter that allows at most N calls in **any** stretch of the window, by remembering when each call was let through. Where a token bucket
+/// allows a burst and then a steady trickle, this one never lets more than N through in a window wherever the window is laid, at the price of
+/// remembering N times. Cheap to clone: clones share the window.
+#[derive(Clone)]
+pub struct SlidingWindowRateLimiter {
+    config: SlidingWindowRateConfig,
+    clock: SharedClock,
+    window: church_stm::RateWindow,
+    wait: bool,
+}
+
+impl std::fmt::Debug for SlidingWindowRateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlidingWindowRateLimiter")
+            .field("config", &self.config)
+            .field("wait", &self.wait)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlidingWindowRateLimiter {
+    fn make(config: SlidingWindowRateConfig, clock: SharedClock, wait: bool) -> Self {
+        let config = SlidingWindowRateConfig {
+            max_requests: config.max_requests.max(1),
+            window: config.window.max(Duration::from_millis(1)),
+        };
+        Self {
+            window: church_stm::RateWindow::new(
+                u64::try_from(config.window.as_millis()).unwrap_or(u64::MAX),
+            ),
+            config,
+            clock,
+            wait,
+        }
+    }
+
+    /// A limiter that refuses a call when the window is full ([`Rejected::RateLimited`]).
+    #[must_use]
+    pub fn refusing(config: SlidingWindowRateConfig, clock: SharedClock) -> Self {
+        Self::make(config, clock, false)
+    }
+
+    /// A limiter that makes a call wait until the oldest call has left the window.
+    #[must_use]
+    pub fn waiting(config: SlidingWindowRateConfig, clock: SharedClock) -> Self {
+        Self::make(config, clock, true)
+    }
+
+    /// Take a place in the window if there is one; how long until there is (at least a millisecond) when not.
+    ///
+    /// # Errors
+    ///
+    /// The wait until the oldest call leaves the window.
+    pub fn try_acquire(&self) -> Result<(), Duration> {
+        let now = self.clock.now_ms();
+        church_stm::atomically_blocking(|tx| {
+            self.window
+                .acquire_or_wait(tx, self.config.max_requests, now)
+        })
+        .map_err(Duration::from_millis)
+    }
+
+    /// How many calls are in the window now.
+    #[must_use]
+    pub fn in_window(&self) -> usize {
+        let now = self.clock.now_ms();
+        church_stm::atomically_blocking(|tx| self.window.count(tx, now))
+    }
+
+    /// Forget every call: the window is empty again.
+    pub fn reset(&self) {
+        church_stm::atomically_blocking(|tx| {
+            self.window.reset(tx);
+            Ok(())
+        });
+    }
+}
+
+impl Policy for SlidingWindowRateLimiter {
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move {
+            while let Err(wait) = self.try_acquire() {
+                if !self.wait {
+                    return Err(Rejected::RateLimited);
+                }
+                tokio::time::sleep(wait).await;
+            }
+            op().await
+        }
+    }
+}

@@ -288,6 +288,39 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
     }
 }
 
+/// Run several sagas at the same time, each with its input, and return how each ended, in the order given. They are independent: one failing (and
+/// undoing its own steps) does not stop or undo the others. They run on the task that awaits this, taking turns; nothing is spawned.
+pub async fn run_all<'a, In, Out, E>(
+    sagas: impl IntoIterator<Item = (Saga<'a, In, Out, E>, In)>,
+) -> Vec<Outcome<Out, E>>
+where
+    In: Send + 'a,
+    Out: Send + 'a,
+    E: Send + 'a,
+{
+    let mut running: Vec<_> = sagas
+        .into_iter()
+        .map(|(saga, input)| Box::pin(saga.run(input)))
+        .collect();
+    let mut done: Vec<Option<Outcome<Out, E>>> = running.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        for (saga, slot) in running.iter_mut().zip(done.iter_mut()) {
+            if slot.is_none()
+                && let std::task::Poll::Ready(outcome) = saga.as_mut().poll(cx)
+            {
+                *slot = Some(outcome);
+            }
+        }
+        if done.iter().all(Option::is_some) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
 impl<In, Out, E> std::fmt::Debug for Saga<'_, In, Out, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Saga").finish_non_exhaustive()

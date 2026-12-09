@@ -124,7 +124,7 @@ async fn two_nodes_that_trust_each_other_talk_and_the_wire_shows_nothing() {
         let shown = String::from_utf8_lossy(frame);
         assert!(!shown.contains("launch") && !shown.contains("sink"));
     }
-    // three hellos (the offer, the answer with an offer, the answer), then 57 bytes on top of each frame
+    // three hellos (the offer, the answer with an offer, the answer), then 81 bytes on top of each frame
     let hellos = sent.iter().filter(|(_, f)| f[0] == 1).count();
     assert_eq!(hellos, 3);
     // the first frame went before there was a key, and was sent again
@@ -398,20 +398,21 @@ async fn a_changed_byte_is_refused_and_an_identity_survives_being_stored() {
 
     // the same frame with one byte changed, anywhere: refused
     let sealed = wire.lock().unwrap().last().unwrap().1.clone();
-    assert_eq!(sealed.len(), b"hello b".len() + 57);
+    assert_eq!(sealed.len(), b"hello b".len() + 81);
     let before = b.rejected();
     for at in [1, 10, 20, 40, sealed.len() - 1] {
         let mut changed = sealed.clone();
         changed[at] ^= 1;
         net.inject(&NodeId::new("a"), &idb(), changed);
     }
+    // and the frame itself, a second time: a repeat is refused here already
     net.inject(&NodeId::new("a"), &idb(), sealed);
+    a.send(&idb(), b"next".to_vec()).await.unwrap();
     assert_eq!(
         b.receive().await.unwrap(),
-        Some((NodeId::new("a"), b"hello b".to_vec())),
-        "the unchanged one is opened (telling a repeat from a new frame is the node's job)"
+        Some((NodeId::new("a"), b"next".to_vec()))
     );
-    assert_eq!(b.rejected() - before, 5);
+    assert_eq!(b.rejected() - before, 6);
 
     // an identity is its 96 bytes; the public half is 1 216 and has a fingerprint; neither prints a secret
     let id = Identity::generate();

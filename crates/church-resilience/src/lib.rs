@@ -57,8 +57,13 @@ pub use failover::{
     FailoverExhausted, FailoverRegistry, HealthProbe, ProviderStatistics,
 };
 pub use hedge::{Hedge, HedgeConfig};
-pub use policy::{BoxFuture, Identity, Policy, PolicyExt, Rejected, Then};
-pub use rate_limiter::{RateLimiter, RateLimiterConfig, RateLimiterStatistics};
+pub use policy::{
+    BoxFuture, DynPolicy, Identity, Observed, Outcome, Policy, PolicyExt, Rejected, Then,
+};
+pub use rate_limiter::{
+    RateLimiter, RateLimiterConfig, RateLimiterStatistics, SlidingWindowRateConfig,
+    SlidingWindowRateLimiter,
+};
 #[cfg(feature = "redis")]
 pub use redis_store::RedisSharedStateStore;
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};

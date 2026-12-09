@@ -86,6 +86,26 @@ pub trait PolicyExt: Policy + Sized {
         Then { outer: self, inner }
     }
 
+    /// `self`, telling `listener` how every call ended and how long it took. The counterpart of per-pattern listeners: it works on any policy, and on
+    /// a chain as on one pattern. A listener that panics is ignored.
+    fn observed<L>(self, listener: L) -> Observed<Self, L>
+    where
+        L: Fn(Outcome, std::time::Duration) + Send + Sync,
+    {
+        Observed {
+            policy: self,
+            listener,
+        }
+    }
+
+    /// This policy behind a pointer, with its type erased: see [`DynPolicy`].
+    fn boxed(self) -> DynPolicy
+    where
+        Self: 'static,
+    {
+        DynPolicy::new(self)
+    }
+
     /// Run `op` under this policy; when the *policy* turns the call away (a full bulkhead, a rate limit, an open circuit, a time-out of its own) call `fallback` with
     /// the refusal and return what it gives. The operation's own failures are not handled here: they are returned as they are.
     fn execute_or_fallback<'a, T, E, F, Fut, G, GFut>(
@@ -154,5 +174,206 @@ impl Policy for Identity {
         E: Send + Sync + 'a,
     {
         op()
+    }
+}
+
+/// How a call through a policy ended, for [`PolicyExt::observed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Outcome {
+    /// The operation returned a value.
+    Succeeded,
+    /// The operation ran and failed with its own error.
+    Failed,
+    /// A bulkhead or limiter was full.
+    Full,
+    /// A rate limiter had no permit.
+    RateLimited,
+    /// A circuit breaker was open.
+    CircuitOpen,
+    /// The call did not finish in time.
+    TimedOut,
+}
+
+impl Outcome {
+    /// Whether a policy turned the call away (anything but the operation's own success or failure).
+    #[must_use]
+    pub fn is_refusal(self) -> bool {
+        !matches!(self, Self::Succeeded | Self::Failed)
+    }
+
+    fn of<T, E>(result: &Result<T, Rejected<E>>) -> Self {
+        match result {
+            Ok(_) => Self::Succeeded,
+            Err(Rejected::Failed(_)) => Self::Failed,
+            Err(Rejected::Full) => Self::Full,
+            Err(Rejected::RateLimited) => Self::RateLimited,
+            Err(Rejected::CircuitOpen) => Self::CircuitOpen,
+            Err(Rejected::TimedOut) => Self::TimedOut,
+        }
+    }
+}
+
+/// A policy that reports every call to a listener. Made by [`PolicyExt::observed`].
+#[derive(Clone)]
+pub struct Observed<P, L> {
+    policy: P,
+    listener: L,
+}
+
+impl<P: std::fmt::Debug, L> std::fmt::Debug for Observed<P, L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Observed")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P, L> Policy for Observed<P, L>
+where
+    P: Policy,
+    L: Fn(Outcome, std::time::Duration) + Send + Sync,
+{
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move {
+            let started = tokio::time::Instant::now();
+            let result = self.policy.execute(op).await;
+            let (outcome, took) = (Outcome::of(&result), started.elapsed());
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.listener)(outcome, took);
+            }));
+            result
+        }
+    }
+}
+
+type AnyValue = Box<dyn std::any::Any + Send>;
+type AnyError = Box<dyn std::any::Any + Send + Sync>;
+type Erased = Result<AnyValue, Rejected<AnyError>>;
+type ErasedOp<'a> = dyn Fn() -> BoxFuture<'a, Erased> + Send + Sync + 'a;
+
+/// A policy with the types of the operation erased, so that it can live behind a pointer.
+trait ErasedPolicy: Send + Sync {
+    fn execute_erased<'a>(&'a self, op: &'a ErasedOp<'a>) -> BoxFuture<'a, Erased>;
+}
+
+impl<P: Policy> ErasedPolicy for P {
+    fn execute_erased<'a>(&'a self, op: &'a ErasedOp<'a>) -> BoxFuture<'a, Erased> {
+        Box::pin(self.execute(op))
+    }
+}
+
+/// Policies one inside the other, the first outermost.
+struct Chain(Vec<DynPolicy>);
+
+impl ErasedPolicy for Chain {
+    fn execute_erased<'a>(&'a self, op: &'a ErasedOp<'a>) -> BoxFuture<'a, Erased> {
+        run_chain(&self.0, op)
+    }
+}
+
+fn run_chain<'a>(policies: &'a [DynPolicy], op: &'a ErasedOp<'a>) -> BoxFuture<'a, Erased> {
+    match policies.split_first() {
+        None => op(),
+        Some((outer, inner)) => Box::pin(async move {
+            let rest = move || -> BoxFuture<'_, Erased> { run_chain(inner, op) };
+            outer.0.execute_erased(&rest).await
+        }),
+    }
+}
+
+/// A policy whose type is not known until the program runs: chosen from configuration, or a chain built from a list.
+///
+/// [`Policy`] is generic over the operation, which is what lets `a.then(b)` compile to plain calls, and what keeps it from being a trait object. A
+/// `DynPolicy` pays for one with a boxed future per policy and call, and asks that the operation's value and error be `'static`.
+///
+/// ```
+/// use church_resilience::{Bulkhead, BulkheadConfig, DynPolicy, PolicyExt, Rejected, Retry, RetryConfig};
+///
+/// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+/// let wanted = ["retry", "bulkhead"];   // say, from a configuration file
+/// let chain = DynPolicy::combine(wanted.iter().map(|name| match *name {
+///     "retry" => Retry::new(RetryConfig::default()).boxed(),
+///     _ => Bulkhead::new(BulkheadConfig::default()).boxed(),
+/// }));
+/// let reply: Result<u32, Rejected<String>> = chain.execute(|| async { Ok(7) }).await;
+/// assert_eq!(reply, Ok(7));
+/// # });
+/// ```
+#[derive(Clone)]
+pub struct DynPolicy(Arc<dyn ErasedPolicy>);
+
+impl std::fmt::Debug for DynPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynPolicy").finish_non_exhaustive()
+    }
+}
+
+impl DynPolicy {
+    /// `policy`, with its type erased.
+    #[must_use]
+    pub fn new(policy: impl Policy + 'static) -> Self {
+        Self(Arc::new(policy))
+    }
+
+    /// The policies one inside the other: the first is outermost, like `first.then(second).then(third)`. None at all is a policy that does nothing.
+    #[must_use]
+    pub fn combine(policies: impl IntoIterator<Item = Self>) -> Self {
+        Self(Arc::new(Chain(policies.into_iter().collect())))
+    }
+
+    /// Run `op` under this policy.
+    ///
+    /// # Errors
+    ///
+    /// What the policy or the operation returns.
+    pub async fn execute<T, E, F, Fut>(&self, op: F) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send + 'static,
+        E: Send + Sync + 'static,
+    {
+        let erased = || -> BoxFuture<'_, Erased> {
+            let attempt = op();
+            Box::pin(async move {
+                match attempt.await {
+                    Ok(value) => {
+                        let boxed: AnyValue = Box::new(value);
+                        Ok(boxed)
+                    }
+                    Err(Rejected::Failed(e)) => {
+                        let boxed: AnyError = Box::new(e);
+                        Err(Rejected::Failed(boxed))
+                    }
+                    Err(Rejected::Full) => Err(Rejected::Full),
+                    Err(Rejected::RateLimited) => Err(Rejected::RateLimited),
+                    Err(Rejected::CircuitOpen) => Err(Rejected::CircuitOpen),
+                    Err(Rejected::TimedOut) => Err(Rejected::TimedOut),
+                }
+            })
+        };
+        // a policy returns what the operation made, or a refusal of its own: the types inside the boxes are the ones put in above
+        match self.0.execute_erased(&erased).await {
+            Ok(value) => Ok(*value
+                .downcast::<T>()
+                .expect("a policy returns the operation's own value")),
+            Err(Rejected::Failed(e)) => Err(Rejected::Failed(
+                *e.downcast::<E>()
+                    .expect("a policy returns the operation's own error"),
+            )),
+            Err(Rejected::Full) => Err(Rejected::Full),
+            Err(Rejected::RateLimited) => Err(Rejected::RateLimited),
+            Err(Rejected::CircuitOpen) => Err(Rejected::CircuitOpen),
+            Err(Rejected::TimedOut) => Err(Rejected::TimedOut),
+        }
     }
 }

@@ -1,0 +1,30 @@
+[package]
+name = "church-seal"
+description = "A secure channel between named peers with no I/O of its own: identities, hybrid post-quantum key agreement (X25519 + ML-KEM-768), a key per message (forward secrecy), replay protection. Bytes in, bytes out, over any transport"
+readme = "README.md"
+documentation = "https://docs.rs/church-seal"
+keywords = ["post-quantum", "encryption", "ratchet", "sans-io", "ml-kem"]
+categories = ["cryptography", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_seal"
+path = "src/lib.rs"
+
+[dependencies]
+ml-kem = { workspace = true }
+x25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

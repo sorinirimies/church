@@ -354,3 +354,76 @@ async fn failures_are_errors_that_name_the_step_and_carry_the_cause() {
     assert!(undo.source().is_some());
     assert!(!outcome.fully_compensated());
 }
+
+#[tokio::test(start_paused = true)]
+async fn several_sagas_run_at_the_same_time_and_one_failing_leaves_the_others_alone() {
+    use church_saga::run_all;
+    use std::time::Duration;
+    let log: Log = Arc::default();
+    // each saga: a step that takes 100 ms, then one that fails for odd inputs
+    let saga = |log: &Log| {
+        let (l1, l2) = (Arc::clone(log), Arc::clone(log));
+        Saga::start(
+            "reserve",
+            |n: u32| async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok::<u32, String>(n)
+            },
+            move |n: u32| {
+                let l = Arc::clone(&l1);
+                async move {
+                    note(&l, format!("release {n}"));
+                    Ok(())
+                }
+            },
+        )
+        .then_irreversible("charge", move |n: u32| {
+            let l = Arc::clone(&l2);
+            async move {
+                if n % 2 == 1 {
+                    return Err(format!("card {n} declined"));
+                }
+                note(&l, format!("charged {n}"));
+                Ok(n * 10)
+            }
+        })
+    };
+    let start = tokio::time::Instant::now();
+    let outcomes = run_all((0..6u32).map(|n| (saga(&log), n))).await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_millis(100),
+        "together, not one after the other"
+    );
+    let results: Vec<Option<u32>> = outcomes
+        .iter()
+        .map(|o| o.result.as_ref().ok().copied())
+        .collect();
+    assert_eq!(
+        results,
+        [Some(0), None, Some(20), None, Some(40), None],
+        "in the order given"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.is_success() || o.fully_compensated())
+    );
+    let mut seen = log.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "charged 0",
+            "charged 2",
+            "charged 4",
+            "release 1",
+            "release 3",
+            "release 5"
+        ]
+    );
+    // none at all is none at all
+    let none: Vec<church_saga::Outcome<u32, String>> =
+        run_all(Vec::<(Saga<'_, u32, u32, String>, u32)>::new()).await;
+    assert!(none.is_empty());
+}

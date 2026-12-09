@@ -38,6 +38,8 @@ pub use actor::{
 };
 #[cfg(feature = "auth")]
 pub use auth::Authenticated;
+#[cfg(feature = "secure")]
+pub use church_seal::{Identity, PublicIdentity};
 pub use journal::{Entry, FileJournal, Journal};
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};
@@ -50,7 +52,7 @@ pub use node::{
     RemoteError, Undelivered, UndeliveredHook,
 };
 #[cfg(feature = "secure")]
-pub use secure::{Identity, PublicIdentity, Sealed};
+pub use secure::Sealed;
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};
 

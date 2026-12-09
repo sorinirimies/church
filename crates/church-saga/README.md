@@ -24,6 +24,8 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 
 `cargo run -p church-saga --example checkout` runs it both ways.
 
+**Several at once:** `run_all(sagas)` runs independent sagas at the same time and returns how each ended, in order; one failing does not touch the others.
+
 **Typed:** each step receives the output of the one before it, and the saga returns the last step's output, so a mismatch is a compile error. (The Kotlin original passes results
 as `Any` and casts.) A compensation receives what its step produced, so the id to release is the one the step returned.
 

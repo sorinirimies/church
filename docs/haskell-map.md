@@ -88,7 +88,7 @@ each reader its own copy.
 Delivery is where the two differ most. Cloud Haskell gives reliable, ordered delivery between two processes while their connection lasts, and says
 nothing after it breaks. `church-actor` assumes the transport loses, repeats and reorders: every message is numbered, acknowledged, sent again until
 it is, and handed to the actor once; ordered on request; kept in a journal across a restart if asked. It adds what Cloud Haskell leaves to the
-network: limits on what a peer can make a node hold, and frames sealed per pair of nodes with hybrid post-quantum keys.
+network: limits on what a peer can make a node hold, and frames sealed per pair of nodes (`church-seal`).
 
 ## Resilience: `church-resilience`
 
@@ -112,11 +112,28 @@ semaphore is about ten times faster when many callers meet.
 
 ### The Kotlin kit
 
-`church-resilience` matches [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit) piece for piece, with three left out on
-purpose: `DispatcherBulkhead` (it bounds a JVM dispatcher), `ResilienceConfig.fromProperties` (the TOML reader replaces it, and refuses unknown keys),
-and the `Flow` operators (any `Stream` works with `through_policy` and `retry_stream`). `Chaos` wraps an operation here instead of being a policy.
-The distributed limiter and breaker write the same values as the Kotlin ones: `just interop-kotlin` runs a Rust and a Kotlin process against one
-Redis, and each reads the other's state.
+`church-resilience` covers [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), under Rust names:
+
+| Kotlin kit | church |
+|---|---|
+| `Policy`, `a + b`, `Policy.identity` | `Policy`, `a.then(b)`, `Identity` |
+| `Policy.combine(vararg)` | `DynPolicy::combine` |
+| `x.asPolicy()` | not needed: each pattern is a `Policy` |
+| `retryPolicy`, `retryIfPolicy`, `hedgePolicy` | `Retry`, `Retry::execute_if`, `Hedge` |
+| `SlidingWindowRateLimiter` | `SlidingWindowRateLimiter` |
+| listeners on the bulkhead, the rate limiter and the time limiter | `policy.observed(..)`, on any policy |
+| `ParallelSagaCoordinator` | `church_saga::run_all` |
+
+Left out on purpose: `DispatcherBulkhead` (it bounds a JVM dispatcher), `ResilienceConfig.fromProperties` (the TOML reader replaces it, and refuses
+unknown keys), the `Flow` operators (any `Stream` works with `through_policy` and `retry_stream`), and the config builders (Rust has struct update
+syntax). `Chaos` wraps an operation here instead of being a policy. This table was made by comparing the public classes of the kit with the Rust
+crates; the Kotlin tests were not read in full, so edge cases may differ. The distributed limiter and breaker write the same values as the Kotlin
+ones: `just interop-kotlin` runs a Rust and a Kotlin process against one Redis, and each reads the other's state.
+
+## A secure channel: `church-seal`
+
+No Haskell ancestor: its relatives are the Noise protocols and the Signal ratchet. What it shares with the rest of church is the shape: a value with
+no input or output, turned by pure-looking steps (`seal`, `open`) that say what to send, so the effects stay with the caller.
 
 ## Sagas: `church-saga`
 

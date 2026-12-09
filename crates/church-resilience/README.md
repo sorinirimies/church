@@ -22,6 +22,17 @@ let reply: Result<String, Rejected<std::io::Error>> = policy.execute(|| async { 
 
 `cargo run -p church-resilience --example policies` shows a flaky service behind this chain.
 
+**More ways to compose:**
+
+| | |
+|---|---|
+| `a.then(b)` | `a` around `b`, checked and inlined at compile time |
+| `DynPolicy::combine([a.boxed(), b.boxed()])` | the same chain from a list, when what is in it is decided at run time (a configuration file) |
+| `policy.observed(\|outcome, took\| ..)` | a listener on any policy or chain: how each call ended and how long it took |
+| `retry.execute_if(\|e\| e.is_transient(), op)` | retry only the errors that waiting can fix |
+| `policy.execute_or_fallback(op, fallback)` | something else when the policy turns the call away |
+| `Identity` | the policy that does nothing |
+
 `a.then(b)` runs the operation through `b`, which runs through `a`: the usual order, outermost first, is **retry, circuit breaker, rate limiter, bulkhead**, so a retry goes
 back through the breaker (which can refuse it) and the bulkhead bounds concurrency on the real resource. The operation is any closure returning a future; its error type is yours.
 A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `CircuitOpen`, `TimedOut`) next to `Failed(your error)`.
@@ -34,6 +45,7 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 | `CircuitBreaker` | opens after N failures in a row, lets a few trial calls through after a timeout, closes after enough successes |
 | `TimeLimiter` | drops a call that takes too long |
 | `Retry` + `RetryBudget` | exponential backoff; a shared budget stops retries from burying a struggling service |
+| `SlidingWindowRateLimiter` | at most N calls in **any** stretch of the window (refusing or waiting) |
 | `SlidingWindowCircuitBreaker` | opens when the failure *rate* over the last N calls is too high |
 | `Hedge` | a second identical call after a delay; the first success wins (for idempotent reads) |
 | `Failover` / `FailoverRegistry` | ordered providers, each behind its own breaker; open ones are skipped, a background probe heals back to the preferred one |

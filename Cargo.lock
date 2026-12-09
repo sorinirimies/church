@@ -432,19 +432,16 @@ dependencies = [
 name = "church-actor"
 version = "0.3.0"
 dependencies = [
- "chacha20poly1305",
  "church-schedule",
+ "church-seal",
  "church-stm",
  "criterion",
- "hkdf",
  "hmac",
- "ml-kem",
  "proptest",
  "sha2",
  "stem-mqtt-broker",
  "stem-mqtt-client",
  "tokio",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -479,6 +476,17 @@ dependencies = [
  "futures-core",
  "futures-util",
  "tokio",
+]
+
+[[package]]
+name = "church-seal"
+version = "0.3.0"
+dependencies = [
+ "chacha20poly1305",
+ "hkdf",
+ "ml-kem",
+ "sha2",
+ "x25519-dalek",
 ]
 
 [[package]]

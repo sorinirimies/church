@@ -156,6 +156,66 @@ impl Retry {
     }
 }
 
+impl Retry {
+    /// Like [`execute`](Policy::execute), but only the failures `retry_this` says yes to are tried again; any other is returned at once. For errors
+    /// that will not go away by waiting: a refused request, a missing record, bad input.
+    ///
+    /// # Errors
+    ///
+    /// The operation's last failure, or a refusal from a policy further in.
+    pub async fn execute_if<T, E, F, Fut>(
+        &self,
+        retry_this: impl Fn(&E) -> bool + Send + Sync,
+        op: F,
+    ) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send,
+        E: Send + Sync,
+    {
+        self.run(op, |e| retry_this(e)).await
+    }
+
+    async fn run<T, E, F, Fut>(
+        &self,
+        op: F,
+        retry_this: impl Fn(&E) -> bool + Send + Sync,
+    ) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send,
+        E: Send + Sync,
+    {
+        let mut step = self.schedule.start();
+        loop {
+            match op().await {
+                Ok(v) => {
+                    if let Some(b) = &self.budget {
+                        b.record_success();
+                    }
+                    return Ok(v);
+                }
+                Err(Rejected::Failed(e)) if !retry_this(&e) => return Err(Rejected::Failed(e)),
+                Err(e @ (Rejected::Failed(_) | Rejected::TimedOut)) => {
+                    let Some(delay) = step(&()) else {
+                        return Err(e);
+                    };
+                    if let Some(b) = &self.budget
+                        && !b.try_withdraw()
+                    {
+                        // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
+                        return Err(e);
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Policy for Retry {
     fn execute<'a, T, E, F, Fut>(
         &'a self,
@@ -167,31 +227,6 @@ impl Policy for Retry {
         T: Send + 'a,
         E: Send + Sync + 'a,
     {
-        async move {
-            let mut step = self.schedule.start();
-            loop {
-                match op().await {
-                    Ok(v) => {
-                        if let Some(b) = &self.budget {
-                            b.record_success();
-                        }
-                        return Ok(v);
-                    }
-                    Err(e @ (Rejected::Failed(_) | Rejected::TimedOut)) => {
-                        let Some(delay) = step(&()) else {
-                            return Err(e);
-                        };
-                        if let Some(b) = &self.budget
-                            && !b.try_withdraw()
-                        {
-                            // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
-                            return Err(e);
-                        }
-                        tokio::time::sleep(delay).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        self.run(op, |_| true)
     }
 }

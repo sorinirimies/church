@@ -22,17 +22,19 @@ does: values that describe what should happen, combined with a few operators, wi
 |---|---|---|
 | [`church-stm`](crates/church-stm) | several pieces of shared state must change together | Software transactional memory: `TVar`, `atomically`, `retry`, `or_else`, queues, a broadcast channel, a map and a set |
 | [`church-actor`](crates/church-actor) | work is done by independent parts that send each other messages, on one machine or many | Actors with supervision; between nodes, delivery that is acknowledged, resent and de-duplicated, ordered on request, sealed with post-quantum keys |
+| [`church-seal`](crates/church-seal) | bytes cross something you do not trust | A secure channel between named peers with no I/O of its own: identities, hybrid post-quantum keys, a key per message, no replays |
 | [`church-resilience`](crates/church-resilience) | you call something that can be slow, overloaded or down | Bulkhead, circuit breakers, rate and adaptive limiters, time limiter, retry, hedging, failover and cache, composed as policies |
 | [`church-schedule`](crates/church-schedule) | something must be tried again, or repeated | Schedules as values (exponential, fibonacci, jitter, caps, `and`/`or`) and the runners that follow them |
 | [`church-saga`](crates/church-saga) | a sequence of steps must be undone when a later one fails | A typed chain of steps with compensations, undone newest first |
 
-Each crate stands alone: take one, or all five.
+Each crate stands alone: take one, or all six.
 
 ## Install
 
 ```sh
 cargo add church-stm           # no dependencies
 cargo add church-actor         # needs tokio
+cargo add church-seal          # no runtime, no I/O
 cargo add church-resilience    # needs tokio
 cargo add church-schedule      # needs tokio, for the waits
 cargo add church-saga          # no dependencies
@@ -43,7 +45,7 @@ cargo add church-saga          # no dependencies
 
 | Crate | Feature | Adds |
 |---|---|---|
-| `church-actor` | `secure` | `Sealed`: an identity per node; frames encrypted with keys from X25519 and ML-KEM-768 together, with forward secrecy |
+| `church-actor` | `secure` | `Sealed`: every frame between two nodes through a [`church-seal`](crates/church-seal) channel |
 | `church-actor` | `mqtt` | `MqttTransport`: nodes talk through an MQTT broker, over TCP or TLS ([`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client)) |
 | `church-actor` | `auth` | `Authenticated`: one shared key, an HMAC tag on every frame |
 | `church-resilience` | `config` | every pattern that has settings, by name, from a TOML file |
@@ -54,7 +56,7 @@ cargo add church-saga          # no dependencies
 
 </details>
 
-**Rust:** 1.90 or newer for `church-stm`, `church-schedule` and `church-saga`; 1.93 for `church-resilience` and `church-actor`.
+**Rust:** 1.90 or newer for `church-stm`, `church-schedule` and `church-saga`; 1.93 for the others.
 
 ## A taste of each
 
@@ -106,6 +108,21 @@ let total = counter.addr().ask(Msg::Total).await?;
 The same actor answers from another machine: `node.expose("counter", &addr, codec)` there, `node.remote(&peer, "counter", codec)` here. Between nodes
 every message is numbered, acknowledged, sent again until it is, and handed to the actor once.
 
+### `church-seal`: bytes nobody else can read, forge or replay
+
+```rust
+use church_seal::{Channel, Identity};
+
+let mut alice = Channel::new("alice", Identity::generate());
+alice.trust("bob", &bob_public);                 // bob's public identity, from your configuration
+
+let out = alice.seal("bob", b"the launch code"); // frames to send, over anything
+let got = alice.open("bob", &frame, now_ms);     // a frame that arrived: the message, or a handshake reply to send back
+```
+
+No sockets, no runtime, no clock: it turns bytes into bytes, so it works through an MQTT broker, over UDP, or in a file. Keys come from X25519
+**and** ML-KEM-768 together, every message has a key of its own, and a message opens once.
+
 ### `church-resilience`: calls that fail
 
 ```rust
@@ -122,8 +139,9 @@ let reply: Result<String, Rejected<std::io::Error>> =
     policy.execute(|| async { fetch().await.map_err(Rejected::Failed) }).await;
 ```
 
-Your error arrives as `Rejected::Failed`; a policy turning the call away is `Full`, `RateLimited`, `CircuitOpen` or `TimedOut`. In a `tower` stack
-(`axum`, `tonic`, `hyper`) the same chain is one layer: `PolicyLayer::new(policy)`.
+Your error arrives as `Rejected::Failed`; a policy turning the call away is `Full`, `RateLimited`, `CircuitOpen` or `TimedOut`. A chain can also be
+built from a list at run time (`DynPolicy::combine`), watched (`policy.observed(..)`), and in a `tower` stack (`axum`, `tonic`, `hyper`) it is one
+layer: `PolicyLayer::new(policy)`.
 
 ### `church-schedule`: when to try again
 
@@ -172,6 +190,7 @@ Measured on one machine, release builds, medians. Read the ratios, not the last 
 | An STM transaction | 0.14 µs | 0.017 µs for a short `Mutex` section: **8 to 25 times** |
 | A message into an actor | 0.12 µs | 0.07 µs through a bare tokio `mpsc` |
 | A message between two nodes (numbered, acknowledged, de-duplicated) | 6 µs | an in-memory network; a real one costs more |
+| Sealing a message | 81 bytes on the wire | plus about 9 kB once per pair of peers; time not measured |
 | One call through a policy | 0.1 to 0.5 µs | 1.1 µs for a chain of four |
 | A bulkhead with eight callers at once | about a tokio `Semaphore` | which is what it is built on |
 
@@ -186,7 +205,7 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 | **Coverage** | About **97 % of lines**; the gate fails below 95 % |
 | **Interleavings** | [loom](https://github.com/tokio-rs/loom) explores every ordering of the small cases of the STM core; a stress suite, a model-based property test and a fuzz target cover the rest |
 | **Bad networks** | The actor tests lose, repeat and split frames. The MQTT transport runs against a real broker, a broker restart included. The Redis store runs against a real Redis in CI |
-| **Safeguards switched off** | De-duplication, session checks, tag checks, each half of the hybrid key, the one-time keys: each, removed on purpose, makes a test fail |
+| **Safeguards switched off** | De-duplication, session checks, tag checks, each half of the hybrid key, the key chain, forgetting the handshake secrets: each, removed on purpose, makes a test fail |
 | **Regressions** | Every race or lost message that was found has a test that fails on the code before the fix |
 | **Kotlin** | A Rust and a Kotlin process on one Redis read each other's rate limit and breaker state (`just interop-kotlin`, by hand) |
 | **Supply chain** | `cargo audit`, `cargo deny`, unused-dependency checks and secret scanning, on GitHub and Gitea |
@@ -194,8 +213,8 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 ## What is not claimed
 
 - **Speed in a hot loop.** A transaction costs many times a lock. The benchmarks are one machine and one workload each.
-- **Reviewed cryptography.** `Sealed` is built from the RustCrypto primitives (`ml-kem` is not audited), and its composition has not been read by a
-  cryptographer. Its forward secrecy is per life of a node, not per message.
+- **Reviewed cryptography.** `church-seal` is built from the RustCrypto primitives (`ml-kem` is not audited), and its composition has not been read
+  by a cryptographer. It does not recover by itself after a peer's memory was copied.
 - **Exactly-once across restarts.** Between nodes delivery is at-least-once; handlers should be idempotent.
 - **Scale across machines.** 2,000 nodes are tested in one process, and 100 over real TCP connections to one broker. Thousands of machines are not.
 - **Distributed transactions.** The STM lives in one process. Between nodes it is message passing: nothing here makes two machines agree.

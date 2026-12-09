@@ -9,7 +9,7 @@ cargo add church-actor
 | Feature | Adds |
 |---|---|
 | `mqtt` | `MqttTransport`: nodes talk through an MQTT broker ([`stem-mqtt-client`](https://crates.io/crates/stem-mqtt-client)), over TCP or TLS |
-| `secure` | `Sealed`: every node its own identity; frames encrypted and authenticated per pair of nodes, keys from X25519 and ML-KEM-768 together |
+| `secure` | `Sealed`: every frame between two nodes goes through a [`church-seal`](../church-seal) channel: an identity per node, hybrid post-quantum keys, a key per frame |
 | `auth` | `Authenticated`: one shared key, an HMAC-SHA256 tag on every frame (the light option, when all nodes are yours and the wire is already private) |
 
 Rust 1.93 or newer. `unsafe` is forbidden.
@@ -95,20 +95,14 @@ on; the next life of the node sends what is left.
 | `accept_from` | everyone | a list of nodes; frames from any other are dropped |
 
 **Who is speaking, and who can read** (feature `secure`). A name on the wire proves nothing by itself. `Sealed::new(transport, &me, identity)` wraps any transport, and
-`sealed.trust(&peer, &public_identity)` says whom to talk to.
+`sealed.trust(&peer, &public_identity)` says whom to talk to. Every frame then goes through a [`church-seal`](../church-seal) channel:
 
-- An `Identity` is an X25519 key and an **ML-KEM-768** key (FIPS 203). The key of a pair of nodes is derived from the X25519 agreement **and** an ML-KEM secret in each
-  direction. Reading the traffic or speaking as a node takes both of that node's secrets: a quantum computer that breaks X25519 (also a future one, fed traffic recorded
-  today) is not enough, and neither is a flaw in ML-KEM.
-- **Forward secrecy:** each node also makes one-time X25519 and ML-KEM keys per peer, kept only in memory, and the key of the pair needs those too. Once a node has
-  stopped, or has called `trust` for the peer again, someone who recorded the traffic and later steals both identities still cannot read it. There is no ratchet within
-  a life.
-- Frames are sealed with XChaCha20-Poly1305: 57 bytes on top of each, and three hellos (about 9 kB in all) per pair of nodes. A hello carries a tag only the two
-  identities can make, so a stranger's hello is dropped unread.
-- A node speaks only in its own name. A forged hello cannot replace the key in use. A restarted node is reached again by itself, and what was recorded before its restart
-  cannot be replayed to it.
-- **Not given:** hiding who talks to whom, or how much.
-- **Not reviewed:** the primitives are the RustCrypto crates (`ml-kem` is not audited), and this composition has not been looked at by a cryptographer.
+- keys agreed by X25519 **and** ML-KEM-768 together (post-quantum, hybrid);
+- a key per frame, forgotten after use: someone who takes over a running node cannot read what was sent before;
+- a node speaks only in its own name, a frame is opened once, and a restarted node is reached again by itself;
+- three hellos (about 9 kB) per pair of nodes, 81 bytes per frame.
+
+What it does not give, and that it has not been reviewed by a cryptographer, is said in [its README](../church-seal).
 
 ## Transports
 
@@ -122,7 +116,7 @@ on; the next life of the node sends what is left.
 - A network that drops, repeats and splits: a thousand messages through it arrive once each; with `ordered`, in order.
 - The cases that were bugs each have a test: a frame resent after more later messages than the receiver remembers, a late frame of a sender's earlier life, an answer from
   a node that was not asked.
-- Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, the tag check, each half of the hybrid key, and the one-time keys behind forward secrecy.
+- Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, and the tag check. (The channel's own safeguards are tested in `church-seal`.)
 - `MqttTransport` runs against `stem-mqtt-broker` started in the test process, a broker restart included.
 - A node that dies with messages undelivered sends them in its next life (two runtimes, one journal file).
 
