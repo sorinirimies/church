@@ -75,6 +75,8 @@ jobs:
         run: nu scripts/ci/apt.nu
       - name: cargo check
         run: cargo check --workspace --locked
+      - name: cargo check (the crates that promise 1.90)
+        run: rustup toolchain install 1.90 --profile minimal && cargo +1.90 check --locked --all-features -p church-stm -p church-schedule -p church-saga
 
   # Library: a breaking change needs a major (or 0.x minor) bump. Skipped until the
   # first publish (no baseline on crates.io).

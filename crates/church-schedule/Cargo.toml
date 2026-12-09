@@ -7,7 +7,8 @@ keywords = ["retry", "backoff", "schedule", "repeat", "async"]
 categories = ["asynchronous", "concurrency"]
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Lower than the workspace: only church-resilience needs 1.93. Checked by the MSRV job.
+rust-version = "1.90"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

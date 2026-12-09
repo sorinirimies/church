@@ -35,7 +35,7 @@ Features, all off by default:
 | `church-resilience` | `redis` | `RedisSharedStateStore`: the distributed limiter and breaker on a Redis server |
 | `church-schedule` | `stream` | `retry_stream`: subscribe again when a stream yields an error |
 
-Rust **1.93** or newer (`church-resilience` composes generic async policies, which older compilers reject: rust-lang/rust#100013). `unsafe` is forbidden in every crate.
+Rust **1.93** or newer for `church-resilience` (it composes generic async policies, which older compilers reject: rust-lang/rust#100013); **1.90** for `church-stm`, `church-schedule` and `church-saga`. `unsafe` is forbidden in every crate.
 Licensed MIT OR Apache-2.0.
 
 ## `church-stm` in a minute
