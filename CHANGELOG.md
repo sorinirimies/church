@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.5.1](https://github.com/sorinirimies/church/compare/v0.5.0...v0.5.1) — 2026-12-09
+
+### 🧪 Tests
+
+- Church-integration, the crates together (checkout saga over actors behind policies, a sealed fleet through a real MQTT broker, church-seal over real UDP, actors sharing transactional state) ([`e5ac917`](https://github.com/sorinirimies/church/commit/e5ac9173a72f388dbe3bac18474400353db6b373))
+
 ## [0.5.0](https://github.com/sorinirimies/church/compare/v0.4.0...v0.5.0) — 2026-12-09
 
 ### ✨ Features
