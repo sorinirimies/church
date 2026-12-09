@@ -76,9 +76,9 @@ async fn ten_thousand_actors_each_handle_their_messages_and_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn three_hundred_nodes_send_to_a_hub_and_to_each_other_and_nothing_is_lost() {
-    const NODES: usize = 300;
-    const EACH: u64 = 20;
+async fn two_thousand_nodes_send_to_a_hub_and_to_each_other_and_nothing_is_lost() {
+    const NODES: usize = 2_000;
+    const EACH: u64 = 10;
     let net = MemoryNetwork::new();
     let ids: Vec<NodeId> = (0..NODES).map(|i| NodeId::new(&format!("n{i}"))).collect();
     let mut running = Vec::new();
@@ -89,7 +89,7 @@ async fn three_hundred_nodes_send_to_a_hub_and_to_each_other_and_nothing_is_lost
             let node = Node::new(id.clone(), net.endpoint(id), NodeConfig::default());
             let sum = Sum::default();
             sums.push(Arc::clone(&sum.1));
-            let actor = spawn(sum, 256);
+            let actor = spawn(sum, 1024);
             node.expose("sum", &actor.addr(), codec());
             running.push((node.start(), actor));
             node

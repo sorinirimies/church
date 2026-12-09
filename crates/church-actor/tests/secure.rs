@@ -1,0 +1,431 @@
+//! `Sealed`: every node its own identity, frames encrypted and authenticated per pair, keys from X25519 and ML-KEM-768 together.
+#![cfg(feature = "secure")]
+
+use church_actor::{
+    Actor, Codec, CodecError, Confirmation, Context, FnCodec, Identity, MemoryNetwork,
+    MemoryTransport, Node, NodeConfig, NodeId, PublicIdentity, Sealed, Transport, spawn,
+};
+use church_schedule::Schedule;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn text() -> impl Codec<String> {
+    FnCodec::new(
+        |s: &String| s.as_bytes().to_vec(),
+        |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|e| CodecError(e.to_string())),
+    )
+}
+
+struct Sink(mpsc::UnboundedSender<String>);
+
+impl Actor for Sink {
+    type Message = String;
+    async fn handle(&mut self, m: String, _: &Context<String>) {
+        let _ = self.0.send(m);
+    }
+}
+
+/// Everything a transport sent, as it went onto the network.
+type Wire = Arc<Mutex<Vec<(NodeId, Vec<u8>)>>>;
+
+/// A transport that keeps a copy of what is sent through it.
+struct Tap {
+    inner: MemoryTransport,
+    wire: Wire,
+}
+
+impl Transport for Tap {
+    type Error = <MemoryTransport as Transport>::Error;
+    async fn send(&self, to: &NodeId, frame: Vec<u8>) -> Result<(), Self::Error> {
+        self.wire
+            .lock()
+            .expect("the tap")
+            .push((to.clone(), frame.clone()));
+        self.inner.send(to, frame).await
+    }
+    async fn receive(&self) -> Result<Option<(NodeId, Vec<u8>)>, Self::Error> {
+        self.inner.receive().await
+    }
+}
+
+fn quick() -> NodeConfig {
+    NodeConfig {
+        resend: Schedule::constant(Duration::from_millis(20)).take(15),
+        ..NodeConfig::default()
+    }
+}
+
+type SealedNode = (Node<Arc<Sealed<Tap>>>, Arc<Sealed<Tap>>);
+
+/// A node called `name` with `identity`, trusting `peers`.
+fn node(
+    net: &MemoryNetwork,
+    wire: &Wire,
+    name: &str,
+    identity: Identity,
+    peers: &[(&str, PublicIdentity)],
+) -> SealedNode {
+    let id = NodeId::new(name);
+    let tap = Tap {
+        inner: net.endpoint(&id),
+        wire: Arc::clone(wire),
+    };
+    let sealed = Arc::new(Sealed::new(tap, &id, identity));
+    for (peer, public) in peers {
+        assert!(sealed.trust(&NodeId::new(peer), public));
+    }
+    (Node::new(id, Arc::clone(&sealed), quick()), sealed)
+}
+
+/// A receiving node "b" with an actor, and what the actor gets.
+fn receiver(
+    net: &MemoryNetwork,
+    wire: &Wire,
+    identity: Identity,
+    peers: &[(&str, PublicIdentity)],
+) -> (
+    SealedNode,
+    mpsc::UnboundedReceiver<String>,
+    impl Sized + use<>,
+) {
+    let (tx, out) = mpsc::unbounded_channel();
+    let b = node(net, wire, "b", identity, peers);
+    let actor = spawn(Sink(tx), 64);
+    b.0.expose("sink", &actor.addr(), text());
+    let running = b.0.start();
+    (b, out, (actor, running))
+}
+
+fn idb() -> NodeId {
+    NodeId::new("b")
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_nodes_that_trust_each_other_talk_and_the_wire_shows_nothing() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (_b, mut out, _keep) = receiver(&net, &wire, ib, &[("a", pa)]);
+    let (a, sealed_a) = node(&net, &wire, "a", ia, &[("b", pb)]);
+    let _running = a.start();
+    let to_b = a.remote(&idb(), "sink", text());
+    for n in 0..20 {
+        let secret = format!("the launch code is {n:04}");
+        assert_eq!(
+            to_b.send_confirmed(&secret).await,
+            Ok(Confirmation::Delivered)
+        );
+        assert_eq!(out.recv().await, Some(secret));
+    }
+    let sent = wire.lock().unwrap().clone();
+    assert!(sent.len() >= 40);
+    for (_, frame) in &sent {
+        let shown = String::from_utf8_lossy(frame);
+        assert!(!shown.contains("launch") && !shown.contains("sink"));
+    }
+    // one hello each way (1 105 bytes), then 57 bytes on top of each frame
+    let hellos = sent.iter().filter(|(_, f)| f[0] == 1).count();
+    assert_eq!(hellos, 2);
+    assert!(
+        sent.iter()
+            .filter(|(_, f)| f[0] == 1)
+            .all(|(_, f)| f.len() == 1 + 1088 + 16)
+    );
+    // the first frame went before there was a key, and was sent again
+    assert_eq!((sealed_a.not_sent(), sealed_a.rejected()), (1, 0));
+    assert!(format!("{sealed_a:?}").contains("PublicIdentity("));
+}
+
+/// Whether a node "a" with `identity` gets a message through to a "b" that trusts `trusted` as "a".
+async fn heard(
+    identity: Identity,
+    trusted: PublicIdentity,
+) -> (Result<Confirmation, church_actor::RemoteError>, u64) {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let ib = Identity::generate();
+    let pb = ib.public();
+    let ((_b, sealed_b), _out, _keep) = receiver(&net, &wire, ib, &[("a", trusted)]);
+    let (a, _) = node(&net, &wire, "a", identity, &[("b", pb)]);
+    let _running = a.start();
+    let sent = a
+        .remote(&idb(), "sink", text())
+        .send_confirmed(&"hi".to_string())
+        .await;
+    (sent, sealed_b.rejected())
+}
+
+#[tokio::test(start_paused = true)]
+async fn speaking_as_a_node_needs_both_of_its_secrets_the_classical_and_the_post_quantum_one() {
+    let seed = Identity::generate().secret_bytes();
+    let real = || Identity::from_secret_bytes(&seed);
+    assert_eq!(
+        heard(real(), real().public()).await.0,
+        Ok(Confirmation::Delivered)
+    );
+
+    // someone with the node's X25519 secret (say, a quantum computer worked it out from the public key) but not its ML-KEM secret
+    let mut only_classical = seed;
+    only_classical[40] ^= 1;
+    let (sent, rejected) = heard(
+        Identity::from_secret_bytes(&only_classical),
+        real().public(),
+    )
+    .await;
+    assert_eq!(sent, Ok(Confirmation::Undelivered));
+    assert!(rejected > 0);
+
+    // someone with its ML-KEM secret (say, ML-KEM turned out to be flawed) but not its X25519 secret
+    let mut only_post_quantum = seed;
+    only_post_quantum[3] ^= 1;
+    let (sent, rejected) = heard(
+        Identity::from_secret_bytes(&only_post_quantum),
+        real().public(),
+    )
+    .await;
+    assert_eq!(sent, Ok(Confirmation::Undelivered));
+    assert!(rejected > 0);
+
+    // and a stranger
+    let (sent, _) = heard(Identity::generate(), real().public()).await;
+    assert_eq!(sent, Ok(Confirmation::Undelivered));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_speaks_only_in_its_own_name_and_only_to_those_who_trust_it() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib, ic) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
+    let (pa, pb, pc) = (ia.public(), ib.public(), ic.public());
+    // b trusts a and c, each under its own name
+    let ((_b, sealed_b), mut out, _keep) =
+        receiver(&net, &wire, ib, &[("a", pa), ("c", pc.clone())]);
+    // c, a real member of the fleet, claims to be "a"
+    let (impostor, _) = node(&net, &wire, "a", ic, &[("b", pb.clone())]);
+    let _running = impostor.start();
+    let to_b = impostor.remote(&idb(), "sink", text());
+    assert_eq!(
+        to_b.send_confirmed(&"I am a".to_string()).await,
+        Ok(Confirmation::Undelivered)
+    );
+    assert!(out.try_recv().is_err());
+    assert!(sealed_b.rejected() > 0);
+
+    // a node b does not know at all is not sent to, and not heard
+    assert!(sealed_b.distrust(&NodeId::new("c")));
+    assert!(!sealed_b.distrust(&NodeId::new("c")));
+    // its own name, or an identity that is not one, is not trusted
+    assert!(!sealed_b.trust(&idb(), &pb));
+    assert_eq!(PublicIdentity::from_bytes(&[0; 100]), None);
+    let zero_point =
+        PublicIdentity::from_bytes(&[vec![0; 32], pc.to_bytes()[32..].to_vec()].concat())
+            .expect("the right length");
+    assert!(
+        !sealed_b.trust(&NodeId::new("z"), &zero_point),
+        "a key of low order"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forged_hello_in_a_nodes_name_does_not_cut_the_real_node_off() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (_b, mut out, _keep) = receiver(&net, &wire, ib, &[("a", pa)]);
+    let (a, _) = node(&net, &wire, "a", ia, &[("b", pb)]);
+    let _running = a.start();
+    let to_b = a.remote(&idb(), "sink", text());
+    assert_eq!(
+        to_b.send_confirmed(&"before".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+
+    // five hellos "from a" with made-up contents, and some junk, straight onto the network
+    for i in 0..5u8 {
+        let forged = [vec![1u8], vec![i; 1088], vec![0; 16]].concat();
+        net.inject(&NodeId::new("a"), &idb(), forged);
+        net.inject(&NodeId::new("a"), &idb(), vec![2, i, i, i]);
+        net.inject(&NodeId::new("a"), &idb(), Vec::new());
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for n in 0..5 {
+        let m = format!("after {n}");
+        assert_eq!(to_b.send_confirmed(&m).await, Ok(Confirmation::Delivered));
+    }
+    let mut got = Vec::new();
+    while let Ok(m) = out.try_recv() {
+        got.push(m);
+    }
+    assert_eq!(got.len(), 6, "the real node was heard throughout");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_the_pair_agrees_on_a_new_key_and_what_was_recorded_before_is_worthless() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (seed_a, seed_b) = (
+        Identity::generate().secret_bytes(),
+        Identity::generate().secret_bytes(),
+    );
+    let (pa, pb) = (
+        Identity::from_secret_bytes(&seed_a).public(),
+        Identity::from_secret_bytes(&seed_b).public(),
+    );
+    let (a, _) = node(
+        &net,
+        &wire,
+        "a",
+        Identity::from_secret_bytes(&seed_a),
+        &[("b", pb)],
+    );
+    let _running = a.start();
+    let to_b = a.remote(&idb(), "sink", text());
+
+    let first_life = receiver(
+        &net,
+        &wire,
+        Identity::from_secret_bytes(&seed_b),
+        &[("a", pa.clone())],
+    );
+    let (_, mut out, keep) = first_life;
+    assert_eq!(
+        to_b.send_confirmed(&"to the first life".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+    assert_eq!(out.recv().await.as_deref(), Some("to the first life"));
+    // everything a sent to b so far, as an eavesdropper has it
+    let recorded: Vec<Vec<u8>> = wire
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(to, _)| *to == idb())
+        .map(|(_, f)| f.clone())
+        .collect();
+    drop(keep);
+
+    // b restarts: the same identity, nothing remembered
+    let ((_b, sealed_b), mut out, _keep) = receiver(
+        &net,
+        &wire,
+        Identity::from_secret_bytes(&seed_b),
+        &[("a", pa)],
+    );
+    // the eavesdropper plays the recording to the new life, hello and all
+    for frame in &recorded {
+        net.inject(&NodeId::new("a"), &idb(), frame.clone());
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        out.try_recv().is_err(),
+        "an old frame was taken for a new one"
+    );
+    assert!(sealed_b.rejected() > 0);
+
+    // the real node gets through again, without being told anything: one resend later there is a new key
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        to_b.send_confirmed(&"to the second life".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+    assert_eq!(out.recv().await.as_deref(), Some("to the second life"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_restarts_is_reached_again_with_nobody_doing_anything() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, seed_b) = (Identity::generate(), Identity::generate().secret_bytes());
+    let (pa, pb) = (ia.public(), Identity::from_secret_bytes(&seed_b).public());
+    let (a, _) = node(&net, &wire, "a", ia, &[("b", pb)]);
+    let _running = a.start();
+    let to_b = a.remote(&idb(), "sink", text());
+    for life in 0..3 {
+        let (_b, mut out, _keep) = receiver(
+            &net,
+            &wire,
+            Identity::from_secret_bytes(&seed_b),
+            &[("a", pa.clone())],
+        );
+        let m = format!("to life {life}");
+        assert_eq!(to_b.send_confirmed(&m).await, Ok(Confirmation::Delivered));
+        assert_eq!(out.recv().await, Some(m));
+        // long enough that the next life's first unreadable frame is answered with a hello again
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_byte_is_refused_and_an_identity_survives_being_stored() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let endpoint = |name: &str, identity, peer: (&str, &PublicIdentity)| {
+        let id = NodeId::new(name);
+        let sealed = Sealed::new(
+            Tap {
+                inner: net.endpoint(&id),
+                wire: Arc::clone(&wire),
+            },
+            &id,
+            identity,
+        );
+        assert!(sealed.trust(&NodeId::new(peer.0), peer.1));
+        sealed
+    };
+    let (a, b) = (endpoint("a", ia, ("b", &pb)), endpoint("b", ib, ("a", &pa)));
+    // to a node not trusted: not sent at all
+    a.send(&NodeId::new("nobody"), vec![1]).await.unwrap();
+    assert_eq!((a.not_sent(), wire.lock().unwrap().len()), (1, 0));
+
+    // a says hello; b answers; then frames flow. Each side is driven by hand here
+    a.send(&idb(), b"dropped: no key yet".to_vec())
+        .await
+        .unwrap();
+    let b = Arc::new(b);
+    let b_receiving = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.receive().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await; // b takes the hello and answers
+    let a = Arc::new(a);
+    let a_receiving = {
+        let a = Arc::clone(&a);
+        tokio::spawn(async move { a.receive().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    a.send(&idb(), b"hello b".to_vec()).await.unwrap();
+    assert_eq!(
+        b_receiving.await.unwrap().unwrap(),
+        Some((NodeId::new("a"), b"hello b".to_vec()))
+    );
+    a_receiving.abort();
+
+    // the same frame with one byte changed, anywhere: refused
+    let sealed = wire.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(sealed.len(), b"hello b".len() + 57);
+    let before = b.rejected();
+    for at in [1, 10, 20, 40, sealed.len() - 1] {
+        let mut changed = sealed.clone();
+        changed[at] ^= 1;
+        net.inject(&NodeId::new("a"), &idb(), changed);
+    }
+    net.inject(&NodeId::new("a"), &idb(), sealed);
+    assert_eq!(
+        b.receive().await.unwrap(),
+        Some((NodeId::new("a"), b"hello b".to_vec())),
+        "the unchanged one is opened (telling a repeat from a new frame is the node's job)"
+    );
+    assert_eq!(b.rejected() - before, 5);
+
+    // an identity is its 96 bytes; the public half is 1 216 and has a fingerprint; neither prints a secret
+    let id = Identity::generate();
+    let again = Identity::from_secret_bytes(&id.secret_bytes());
+    assert_eq!(id.public(), again.public());
+    let public = PublicIdentity::from_bytes(&id.public().to_bytes()).unwrap();
+    assert_eq!(public.to_bytes().len(), 1216);
+    assert_eq!(public.fingerprint(), id.public().fingerprint());
+    assert_ne!(public, Identity::generate().public());
+    let shown = format!("{id:?} {public:?}");
+    assert!(shown.contains("PublicIdentity(") && shown.len() < 120);
+}

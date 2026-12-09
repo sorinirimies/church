@@ -16,11 +16,12 @@
 //! makes two nodes agree.
 
 use crate::actor::{Addr, Reply, SendError};
+use crate::journal::{Entry, Journal};
 use crate::transport::Transport;
 use crate::wire::{Codec, CodecError, Frame, Kind, NodeId};
 use church_schedule::Schedule;
 use church_stm::{TMap, atomically_blocking};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -38,15 +39,20 @@ pub struct Undelivered {
 }
 
 /// Why a send failed before anything was sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteError {
     /// The node is shutting down (its limit on outstanding messages was closed).
     Closed,
+    /// The message could not be written to the journal, and so was not sent.
+    Journal(String),
 }
 
 impl std::fmt::Display for RemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the node is shut down")
+        match self {
+            Self::Closed => f.write_str("the node is shut down"),
+            Self::Journal(why) => write!(f, "the journal: {why}"),
+        }
     }
 }
 
@@ -85,6 +91,13 @@ pub struct NodeConfig {
     /// When set, frames from any other node are dropped. A name on the wire proves nothing by itself: on a network you do not fully trust, wrap the transport in
     /// `Authenticated` (feature `auth`) as well.
     pub accept_from: Option<Arc<HashSet<NodeId>>>,
+    /// Hand an actor the messages of each sender **in the order they were sent**. A message that arrives ahead of an earlier one is held (not acknowledged, up to
+    /// [`dedupe_window`](Self::dedupe_window) of them per sender) until the earlier one has arrived or its sender has given up on it. Off by default: without it a
+    /// message that had to be sent again can arrive after later ones.
+    pub ordered: bool,
+    /// Where messages are written down until they are delivered, so that a node that stops and starts again still sends them ([`Node::recover`]). Applies to
+    /// [`Remote::send`] and [`Remote::send_confirmed`]; questions and answers are not kept (whoever asked is gone with the node).
+    pub journal: Option<Arc<dyn Journal>>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -95,6 +108,8 @@ impl std::fmt::Debug for NodeConfig {
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("max_senders", &self.max_senders)
             .field("accept_from", &self.accept_from)
+            .field("ordered", &self.ordered)
+            .field("journal", &self.journal.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -111,6 +126,8 @@ impl Default for NodeConfig {
             max_frame_bytes: 1 << 20,
             max_senders: 4096,
             accept_from: None,
+            ordered: false,
+            journal: None,
         }
     }
 }
@@ -136,6 +153,8 @@ pub struct NodeStats {
     pub backpressure: u64,
     /// Frames of a session older than the one already seen from that sender (ignored).
     pub stale: u64,
+    /// Writes to the journal that failed (a message that could not be crossed out may be sent again after a restart).
+    pub journal_errors: u64,
     /// Frames dropped by a limit: too large, from a node not in [`NodeConfig::accept_from`], or from one sender more than [`NodeConfig::max_senders`].
     pub refused: u64,
     /// Messages that arrived but did not decode (acknowledged and dropped).
@@ -158,6 +177,7 @@ struct Counters {
     backpressure: AtomicU64,
     stale: AtomicU64,
     refused: AtomicU64,
+    journal_errors: AtomicU64,
     undecodable: AtomicU64,
     bad_frames: AtomicU64,
     transport_errors: AtomicU64,
@@ -203,6 +223,18 @@ enum Status {
 #[derive(Clone)]
 struct Pending {
     status: Arc<watch::Sender<Status>>,
+    /// Its number in the journal, when it is written down there.
+    journal: Option<u64>,
+}
+
+/// Whether a message is written to the journal.
+enum Keep {
+    /// Not at all (a question, an answer).
+    No,
+    /// Write it down now.
+    Write,
+    /// It is there already, under this number (a message recovered after a restart).
+    Written(u64),
 }
 
 /// What a sender keeps for one receiving node.
@@ -235,6 +267,8 @@ struct Seen {
     session: u64,
     floor: u64,
     above: BTreeSet<u64>,
+    /// With ordered delivery: the frames that arrived ahead of an earlier one, waiting for it.
+    held: BTreeMap<u64, Arc<Frame>>,
 }
 
 impl Seen {
@@ -243,6 +277,7 @@ impl Seen {
             session,
             floor: 0,
             above: BTreeSet::new(),
+            held: BTreeMap::new(),
         }
     }
 
@@ -262,6 +297,7 @@ impl Seen {
         if floor > self.floor {
             self.floor = floor;
             self.above = self.above.split_off(&(floor + 1));
+            self.held = self.held.split_off(&(floor + 1));
             self.absorb();
         }
     }
@@ -373,6 +409,7 @@ impl<T: Transport> Node<T> {
             backpressure: get(&c.backpressure),
             stale: get(&c.stale),
             refused: get(&c.refused),
+            journal_errors: get(&c.journal_errors),
             undecodable: get(&c.undecodable),
             bad_frames: get(&c.bad_frames),
             transport_errors: get(&c.transport_errors),
@@ -452,7 +489,9 @@ impl<T: Transport> Node<T> {
                     Err(_) => payload.push(0),
                 }
                 if let Some(inner) = node.upgrade() {
-                    let _ = Node { inner }.post(&from, REPLY_ROUTE, payload).await;
+                    let _ = Node { inner }
+                        .post(&from, REPLY_ROUTE, payload, Keep::No)
+                        .await;
                 }
             });
             Delivery::Delivered
@@ -492,15 +531,47 @@ impl<T: Transport> Node<T> {
         peer: &NodeId,
         actor: &str,
         payload: Vec<u8>,
+        keep: Keep,
     ) -> Result<watch::Receiver<Status>, RemoteError> {
         let inner = &self.inner;
         let permit = Arc::clone(&inner.room)
             .acquire_owned()
             .await
             .map_err(|_| RemoteError::Closed)?;
+        // written down before it is sent: what was sent can always be sent again
+        let journal = match (keep, &inner.config.journal) {
+            (Keep::Written(id), _) => Some(id),
+            (Keep::Write, Some(journal)) => {
+                let entry = Entry {
+                    peer: peer.clone(),
+                    actor: actor.to_string(),
+                    payload,
+                };
+                let id = journal.append(&entry).map_err(|e| {
+                    bump(&inner.counters.journal_errors);
+                    RemoteError::Journal(e.to_string())
+                })?;
+                return self.posted(entry.payload, peer, actor, Some(id), permit);
+            }
+            _ => None,
+        };
+        self.posted(payload, peer, actor, journal, permit)
+    }
+
+    /// The second half of [`post`](Self::post): number the message and start delivering it.
+    fn posted(
+        &self,
+        payload: Vec<u8>,
+        peer: &NodeId,
+        actor: &str,
+        journal: Option<u64>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<watch::Receiver<Status>, RemoteError> {
+        let inner = &self.inner;
         let (status_tx, status_rx) = watch::channel(Status::InFlight);
         let pending = Pending {
             status: Arc::new(status_tx),
+            journal,
         };
         let peer = peer.clone();
         // the number is taken and the message put in the outbox in one step: the numbers towards a node have no holes
@@ -611,7 +682,7 @@ impl<T: Transport> Node<T> {
     /// Take a message out of the outbox: it is acknowledged or given up on. `None` when someone else already did.
     fn finish(&self, key: &(NodeId, u64)) -> Option<Pending> {
         let inner = &self.inner;
-        atomically_blocking(|tx| {
+        let finished = atomically_blocking(|tx| {
             let Some(pending) = inner.outbox.remove(tx, key)? else {
                 return Ok(None);
             };
@@ -620,7 +691,36 @@ impl<T: Transport> Node<T> {
                 out
             })?;
             Ok(Some(pending))
-        })
+        });
+        // delivered, or given up on: either way it is not to be sent again after a restart
+        if let (Some(journal), Some(id)) = (
+            &inner.config.journal,
+            finished.as_ref().and_then(|p| p.journal),
+        ) && journal.remove(id).is_err()
+        {
+            bump(&inner.counters.journal_errors);
+        }
+        finished
+    }
+
+    /// Send again what an earlier life of this node wrote to its journal and did not see delivered; how many messages that is. Call it once, after
+    /// [`start`](Self::start). A message the earlier life delivered without learning of it arrives a second time.
+    ///
+    /// # Errors
+    ///
+    /// The journal could not be read, or the node is shut down.
+    pub async fn recover(&self) -> std::io::Result<usize> {
+        let Some(journal) = &self.inner.config.journal else {
+            return Ok(0);
+        };
+        let pending = journal.pending()?;
+        let n = pending.len();
+        for (id, entry) in pending {
+            self.post(&entry.peer, &entry.actor, entry.payload, Keep::Written(id))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        Ok(n)
     }
 
     /// The lowest number still being delivered to `peer`.
@@ -639,21 +739,38 @@ impl<T: Transport> Node<T> {
         }
     }
 
-    async fn on_data(&self, from: &NodeId, frame: Frame) {
-        let inner = &self.inner;
-        let route: Route = if frame.actor == REPLY_ROUTE {
+    /// What an actor name leads to: the answer to a question this node asked, or an exposed actor.
+    fn route(&self, actor: &str) -> Option<Route> {
+        if actor == REPLY_ROUTE {
             let node = self.clone();
-            Arc::new(move |from: &NodeId, bytes: &[u8]| {
+            return Some(Arc::new(move |from: &NodeId, bytes: &[u8]| {
                 node.on_reply(from, bytes);
                 Delivery::Delivered
-            })
-        } else {
-            let exposed = atomically_blocking(|tx| inner.routes.get(tx, &frame.actor));
-            let Some(route) = exposed else {
-                bump(&inner.counters.unrouted);
-                return;
-            };
-            route
+            }));
+        }
+        atomically_blocking(|tx| self.inner.routes.get(tx, &actor.to_string()))
+    }
+
+    /// Give one frame to its actor; whether it is dealt with (in the mailbox, or never deliverable because it does not decode).
+    fn hand_over(&self, from: &NodeId, frame: &Frame, route: &Route) -> bool {
+        let counters = &self.inner.counters;
+        match route(from, &frame.payload) {
+            Delivery::Delivered => bump(&counters.received),
+            Delivery::Undecodable => bump(&counters.undecodable),
+            Delivery::Full | Delivery::Closed => {
+                // not in a mailbox: say nothing, the sender will try again
+                bump(&counters.backpressure);
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn on_data(&self, from: &NodeId, frame: Frame) {
+        let inner = &self.inner;
+        let Some(route) = self.route(&frame.actor) else {
+            bump(&inner.counters.unrouted);
+            return;
         };
         // frames are handled one at a time (by the receiving task), so reading and writing what was seen in two steps is safe
         let known = atomically_blocking(|tx| inner.seen.get(tx, from));
@@ -684,25 +801,54 @@ impl<T: Transport> Node<T> {
             self.ack(from, &frame).await;
             return;
         }
+        if inner.config.ordered {
+            self.in_order(from, frame, seen).await;
+            return;
+        }
         if !seen.has_room_for(frame.seq, inner.config.dedupe_window) {
             // taking it would mean forgetting a number: say nothing, the sender will try again when the missing one has come or was given up on
             remember(&seen);
             bump(&inner.counters.backpressure);
             return;
         }
-        match route(from, &frame.payload) {
-            Delivery::Delivered => bump(&inner.counters.received),
-            Delivery::Undecodable => bump(&inner.counters.undecodable),
-            Delivery::Full | Delivery::Closed => {
-                // not in a mailbox: say nothing, the sender will try again
-                remember(&seen);
+        if self.hand_over(from, &frame, &route) {
+            seen.mark(frame.seq);
+            remember(&seen);
+            self.ack(from, &frame).await;
+        } else {
+            remember(&seen);
+        }
+    }
+
+    /// Ordered delivery of a frame not seen before: it waits with the others that came ahead of their turn, and whatever is next in line is handed over, one
+    /// after the other, each acknowledged as it goes. A frame is acknowledged only once it is in a mailbox, so one that waits here is sent again meanwhile.
+    async fn in_order(&self, from: &NodeId, frame: Frame, mut seen: Seen) {
+        let inner = &self.inner;
+        let is_next = frame.seq == seen.floor + 1;
+        if !seen.held.contains_key(&frame.seq) {
+            // the next in line always has a place; the others only while there is room
+            if is_next || seen.held.len() < inner.config.dedupe_window {
+                seen.held.insert(frame.seq, Arc::new(frame));
+            } else {
                 bump(&inner.counters.backpressure);
-                return;
             }
         }
-        seen.mark(frame.seq);
-        remember(&seen);
-        self.ack(from, &frame).await;
+        let mut handed = Vec::new();
+        while let Some(next) = seen.held.get(&(seen.floor + 1)).cloned() {
+            let delivered = self
+                .route(&next.actor)
+                .is_some_and(|route| self.hand_over(from, &next, &route));
+            if !delivered {
+                break;
+            }
+            seen.held.remove(&next.seq);
+            seen.floor = next.seq;
+            handed.push(next);
+        }
+        atomically_blocking(|tx| inner.seen.insert(tx, from.clone(), seen.clone()));
+        for frame in handed {
+            self.ack(from, &frame).await;
+        }
     }
 
     async fn ack(&self, to: &NodeId, frame: &Frame) {
@@ -852,7 +998,12 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
 
     async fn send_inner(&self, message: &M) -> Result<watch::Receiver<Status>, RemoteError> {
         self.node
-            .post(&self.peer, &self.actor, self.codec.encode(message))
+            .post(
+                &self.peer,
+                &self.actor,
+                self.codec.encode(message),
+                Keep::Write,
+            )
             .await
     }
 }
@@ -954,7 +1105,7 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
         let answered = async {
             let mut delivery = self
                 .node
-                .post(&self.peer, &self.actor, payload)
+                .post(&self.peer, &self.actor, payload, Keep::No)
                 .await
                 .map_err(|_| RemoteAskError::Closed)?;
             let mut delivering = true;

@@ -9,6 +9,9 @@
 //! - **Limits and trust**: a node bounds what a peer can make it hold ([`NodeConfig::max_frame_bytes`], [`NodeConfig::max_senders`], [`NodeConfig::dedupe_window`]) and can
 //!   refuse nodes it does not know ([`NodeConfig::accept_from`]). A name on the wire proves nothing: behind the `auth` feature, `Authenticated` wraps any transport so that
 //!   only holders of a shared key can make a frame this node will read.
+//!   Behind the `secure` feature, `Sealed` gives every node its own identity and encrypts every frame, with keys agreed by X25519 and ML-KEM-768 together (post-quantum).
+//! - **Order and restarts**: [`NodeConfig::ordered`] hands an actor each sender's messages in the order they were sent; a [`Journal`] ([`FileJournal`]) keeps what is being
+//!   delivered, so a node that restarts sends it after all ([`Node::recover`]).
 //! - **Transports**: [`MemoryNetwork`] (in one process, with injectable loss, duplication and partitions) and, behind the `mqtt` feature, MQTT.
 
 // `Actor::handle` and `Transport` return `impl Future + Send` so an implementor's `async fn` must be `Send`: that is the point, and clippy would prefer `async fn` in the trait.
@@ -20,9 +23,12 @@
 mod actor;
 #[cfg(feature = "auth")]
 mod auth;
+mod journal;
 #[cfg(feature = "mqtt")]
 mod mqtt;
 pub mod node;
+#[cfg(feature = "secure")]
+mod secure;
 mod transport;
 mod wire;
 
@@ -32,11 +38,14 @@ pub use actor::{
 };
 #[cfg(feature = "auth")]
 pub use auth::Authenticated;
+pub use journal::{Entry, FileJournal, Journal};
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};
 pub use node::{
     Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteAskError,
     RemoteError, Undelivered, UndeliveredHook,
 };
+#[cfg(feature = "secure")]
+pub use secure::{Identity, PublicIdentity, Sealed};
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};

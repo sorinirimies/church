@@ -80,8 +80,8 @@ restarted cannot tell a replayed old frame from a new one.
 **MQTT** (feature `mqtt`): a node's name is one topic level whatever it contains (`/`, `+` and `#` are escaped, so a node called `+` does not read everyone's inbox), and what is
 received and not yet handled is bounded (a flood waits at the broker).
 
-**Scale, as far as it is tested:** 10 000 actors in one process, and 300 nodes in one process sending to a hub and to each other with nothing lost. Thousands of nodes on a
-real network are not tested here.
+**Scale, as far as it is tested:** 10 000 actors in one process, and 2 000 nodes in one process sending to a hub and to each other with nothing lost (about 3 s). That is an
+in-memory network: thousands of nodes on a real one are not tested here.
 
 **What it costs** (`cargo bench -p church-actor`, medians, one machine under other load):
 
@@ -96,9 +96,23 @@ real network are not tested here.
 A local `ask` round trip is about 9 µs (a task wake-up each way). The mailbox was a transactional queue at first: 5 times slower with one sender and 18 times with eight,
 which is why it is a channel now. Between nodes the cost is the bookkeeping (a task and four small transactions per message); a real network costs more than that.
 
-**What is not promised:** ordering while frames are lost (a message can overtake one that is being resent); survival of a *sender* restart (the outbox is in memory); that a message reported
-undelivered did not arrive (only that no acknowledgement did); and it is
-not a distributed transaction: nothing here makes two nodes agree. STM is inside one process; between machines this is message passing over a transport you choose.
+**Each node its own identity, post-quantum** (feature `secure`). `Sealed::new(transport, &me, identity)` gives a node an `Identity` (an X25519 key and an ML-KEM-768 key, FIPS 203)
+and you tell it whom to `trust` by their `PublicIdentity`. The key of a pair of nodes is derived from the X25519 agreement **and** an ML-KEM secret in each direction, so reading
+the traffic or speaking as a node needs both of that node's secrets: breaking X25519 (a quantum computer, also a future one fed traffic recorded today) is not enough, and
+neither is a flaw in ML-KEM. Frames are sealed with XChaCha20-Poly1305 (57 bytes on top of each; one 1.1 kB hello each way per pair). A node speaks only in its own name; a
+forged hello in a node's name cannot replace the key in use; a restarted node is reached again without anyone doing anything, and what was recorded before its restart cannot be
+replayed to it. Not given: forward secrecy (someone who later steals an identity and has the recorded traffic can read it) and hiding who talks to whom. The primitives are the
+RustCrypto crates; this composition has not been reviewed by a cryptographer.
+
+**In order** (`NodeConfig::ordered`): an actor gets each sender's messages in the order they were sent; one that arrives ahead of an earlier one is held until that one has come
+or its sender has given up on it.
+
+**Across a restart** (`NodeConfig::journal`, `FileJournal`, `Node::recover`): a message is written down before it is sent and crossed out when it is delivered or given up on; the
+next life of the node sends what is left. A message delivered just before the stop, whose acknowledgement was not written down, arrives twice: at-least-once across a restart.
+
+**What is not promised:** exactly-once across a restart of either side (a receiver that restarts has forgotten what it saw, so a message being resent then can arrive twice: make
+handlers idempotent); that a message reported undelivered did not arrive (only that no acknowledgement did); order between different senders; and it is not a distributed
+transaction: nothing here makes two nodes agree.
 
 Checked by tests that drop, duplicate and split the network (a thousand messages through a network that loses and repeats frames arrive once each), and by breaking the de-duplication,
 the session check, the finished-numbers report and the last wait on purpose and seeing tests fail. One sender, a full window and a lost frame (the case that used to lose a message while

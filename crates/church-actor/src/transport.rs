@@ -26,6 +26,25 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<(NodeId, Vec<u8>)>, Self::Error>> + Send;
 }
 
+/// A transport behind an `Arc` is a transport: keep a handle to it (to read its counters, or to change whom it trusts) after giving it to a node.
+impl<T: Transport> Transport for Arc<T> {
+    type Error = T::Error;
+
+    fn send(
+        &self,
+        to: &NodeId,
+        frame: Vec<u8>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        T::send(self, to, frame)
+    }
+
+    fn receive(
+        &self,
+    ) -> impl Future<Output = Result<Option<(NodeId, Vec<u8>)>, Self::Error>> + Send {
+        T::receive(self)
+    }
+}
+
 /// A [`MemoryTransport`] cannot fail; this is its error type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryError {}
@@ -97,6 +116,14 @@ impl MemoryNetwork {
             me: id.clone(),
             net: self.clone(),
             rx: AsyncMutex::new(rx),
+        }
+    }
+
+    /// Put `frame` into node `to`'s inbox as if node `from` had sent it, without touching `from`'s own endpoint: what someone who can write to the network
+    /// can do. Faults do not apply to it.
+    pub fn inject(&self, from: &NodeId, to: &NodeId, frame: Vec<u8>) {
+        if let Some(inbox) = atomically_blocking(|tx| self.inner.inboxes.get(tx, to)) {
+            let _ = inbox.send((from.clone(), frame));
         }
     }
 

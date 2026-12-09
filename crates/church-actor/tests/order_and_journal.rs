@@ -1,0 +1,369 @@
+//! Ordered delivery, and the journal that carries undelivered messages over a restart.
+
+use church_actor::{
+    Actor, Codec, CodecError, Confirmation, Context, Entry, FileJournal, FnCodec, Journal,
+    MemoryNetwork, MemoryTransport, Node, NodeConfig, NodeId, RemoteError, spawn,
+};
+use church_schedule::Schedule;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn codec() -> impl Codec<u32> {
+    FnCodec::new(
+        |n: &u32| n.to_le_bytes().to_vec(),
+        |b: &[u8]| {
+            <[u8; 4]>::try_from(b)
+                .map(u32::from_le_bytes)
+                .map_err(|_| CodecError("not 4 bytes".into()))
+        },
+    )
+}
+
+struct Sink(mpsc::UnboundedSender<u32>);
+
+impl Actor for Sink {
+    type Message = u32;
+    async fn handle(&mut self, m: u32, _: &Context<u32>) {
+        let _ = self.0.send(m);
+    }
+}
+
+fn config(resends: u32, ordered: bool) -> NodeConfig {
+    NodeConfig {
+        resend: Schedule::constant(Duration::from_millis(50)).take(resends),
+        ordered,
+        ..NodeConfig::default()
+    }
+}
+
+/// Node a sends eleven messages to b; the first frame of message 0 is lost, so it arrives (resent) after the others. What b's actor got, in order.
+async fn late_first_message(ordered: bool, window: usize) -> (Vec<u32>, u64) {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let cfg = NodeConfig {
+        dedupe_window: window,
+        ..config(40, ordered)
+    };
+    let a = Node::new(ida.clone(), net.endpoint(&ida), cfg.clone());
+    let b = Node::new(idb.clone(), net.endpoint(&idb), cfg);
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 64);
+    b.expose("sink", &actor.addr(), codec());
+    let _running = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", codec());
+    net.drop_next(1);
+    let mut sends = Vec::new();
+    for n in 0..=10u32 {
+        let to_b = to_b.clone();
+        sends.push(tokio::spawn(async move { to_b.send_confirmed(&n).await }));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for s in sends {
+        assert_eq!(s.await.expect("a send"), Ok(Confirmation::Delivered));
+    }
+    let mut got = Vec::new();
+    while let Ok(m) = out.try_recv() {
+        got.push(m);
+    }
+    (got, b.stats().backpressure)
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_ordered_delivery_a_message_that_had_to_be_sent_again_still_arrives_first() {
+    let (plain, _) = late_first_message(false, 4096).await;
+    assert_eq!(
+        plain.last(),
+        Some(&0),
+        "without it, the resent one comes last"
+    );
+    let (ordered, _) = late_first_message(true, 4096).await;
+    assert_eq!(ordered, (0..=10).collect::<Vec<u32>>());
+    // and with room to hold only three ahead of their turn: the rest are made to wait (sent again), the order is the same
+    let (ordered, backpressure) = late_first_message(true, 3).await;
+    assert_eq!(ordered, (0..=10).collect::<Vec<u32>>());
+    assert!(backpressure > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordered_delivery_does_not_wait_for_ever_for_a_message_its_sender_gave_up_on() {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let a = Node::new(ida.clone(), net.endpoint(&ida), config(2, true));
+    let b = Node::new(idb.clone(), net.endpoint(&idb), config(2, true));
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 64);
+    b.expose("sink", &actor.addr(), codec());
+    let _running = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", codec());
+    // message 0 is lost three times over: given up on
+    net.drop_next(3);
+    assert_eq!(to_b.send_confirmed(&0).await, Ok(Confirmation::Undelivered));
+    for n in 1..=5u32 {
+        assert_eq!(to_b.send_confirmed(&n).await, Ok(Confirmation::Delivered));
+    }
+    let mut got = Vec::new();
+    while let Ok(m) = out.try_recv() {
+        got.push(m);
+    }
+    assert_eq!(got, [1, 2, 3, 4, 5]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordered_delivery_keeps_the_order_through_a_full_mailbox_and_a_network_that_loses_frames() {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let a = Node::new(ida.clone(), net.endpoint(&ida), config(400, true));
+    let b = Node::new(idb.clone(), net.endpoint(&idb), config(400, true));
+    let (tx, mut out) = mpsc::unbounded_channel();
+    // a mailbox of two: most frames find it full the first time
+    let actor = spawn(Sink(tx), 2);
+    b.expose("sink", &actor.addr(), codec());
+    let _running = (a.start(), b.start());
+    let to_b = a.remote(&idb, "sink", codec());
+    let mut sends = Vec::new();
+    for n in 0..200u32 {
+        if n % 7 == 0 {
+            net.drop_next(1);
+        }
+        if n % 11 == 0 {
+            net.duplicate_next(1);
+        }
+        let to_b = to_b.clone();
+        sends.push(tokio::spawn(async move { to_b.send_confirmed(&n).await }));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for s in sends {
+        assert_eq!(s.await.expect("a send"), Ok(Confirmation::Delivered));
+    }
+    let mut got = Vec::new();
+    while let Ok(m) = out.try_recv() {
+        got.push(m);
+    }
+    assert_eq!(got, (0..200).collect::<Vec<u32>>(), "each once, in order");
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("church-journal-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a directory");
+    dir.join("outbox.journal")
+}
+
+fn entry(peer: &str, payload: &[u8]) -> Entry {
+    Entry {
+        peer: NodeId::new(peer),
+        actor: "sink".into(),
+        payload: payload.to_vec(),
+    }
+}
+
+#[test]
+fn a_file_journal_keeps_what_is_not_crossed_out_across_reopening_and_ignores_a_torn_end() {
+    let path = temp("file");
+    let j = FileJournal::open(&path, true).expect("a new journal");
+    let one = j.append(&entry("b", b"one")).unwrap();
+    let two = j.append(&entry("c", b"")).unwrap();
+    let three = j.append(&entry("b", &[7; 1000])).unwrap();
+    j.remove(two).unwrap();
+    j.remove(999).unwrap(); // crossing out what is not there changes nothing
+    let pending = j.pending().unwrap();
+    assert_eq!(
+        pending,
+        [(one, entry("b", b"one")), (three, entry("b", &[7; 1000]))]
+    );
+    assert!(format!("{j:?}").contains("outbox.journal"));
+    drop(j);
+
+    // the process died in the middle of a record: all but the last bytes of one more are at the end of the file
+    let whole = std::fs::read(&path).unwrap();
+    let j = FileJournal::open(&path, true).unwrap();
+    j.append(&entry("b", b"never finished")).unwrap();
+    drop(j);
+    let mut torn = std::fs::read(&path).unwrap();
+    torn.truncate(torn.len() - 5);
+    std::fs::write(&path, &torn).unwrap();
+
+    let j = FileJournal::open(&path, false).expect("reopened");
+    assert_eq!(j.pending().unwrap(), pending, "the torn record is ignored");
+    assert!(
+        std::fs::metadata(&path).unwrap().len() < whole.len() as u64,
+        "rewritten without what was crossed out"
+    );
+    // numbers go on after the highest that is left
+    let four = j.append(&entry("b", b"four")).unwrap();
+    assert!(four > three);
+    j.remove(one).unwrap();
+    j.remove(three).unwrap();
+    j.remove(four).unwrap();
+    drop(j);
+    assert!(
+        FileJournal::open(&path, false)
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    );
+
+    // a flipped bit in a record ends the reading there, it does not invent a message
+    let j = FileJournal::open(&path, false).unwrap();
+    j.append(&entry("b", b"good")).unwrap();
+    j.append(&entry("b", b"spoiled")).unwrap();
+    drop(j);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 6;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    let left = FileJournal::open(&path, false).unwrap().pending().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].1, entry("b", b"good"));
+
+    // what cannot be written is refused, not cut
+    let j = FileJournal::open(&path, false).unwrap();
+    let long = "x".repeat(70_000);
+    assert!(j.append(&entry(&long, b"")).is_err());
+    assert!(
+        FileJournal::open(path.parent().unwrap(), false).is_err(),
+        "a directory is not a journal"
+    );
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .expect("a runtime")
+}
+
+fn journaled(net: &MemoryNetwork, path: &std::path::Path) -> Node<MemoryTransport> {
+    let id = NodeId::new("a");
+    Node::new(
+        id.clone(),
+        net.endpoint(&id),
+        NodeConfig {
+            journal: Some(Arc::new(
+                FileJournal::open(path, true).expect("the journal"),
+            )),
+            ..config(1_000, false)
+        },
+    )
+}
+
+#[test]
+fn a_node_that_dies_with_messages_undelivered_sends_them_in_its_next_life() {
+    let path = temp("node");
+    let net = MemoryNetwork::new();
+    let idb = NodeId::new("b");
+
+    // node b lives in a runtime of its own, through both lives of a
+    let world_b = runtime();
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let b = Node::new(idb.clone(), net.endpoint(&idb), config(10, false));
+    let _b_alive = world_b.block_on(async {
+        let actor = spawn(Sink(tx), 64);
+        b.expose("sink", &actor.addr(), codec());
+        (b.start(), actor)
+    });
+
+    // the first life: one message arrives, then b cannot be reached and three more are sent into the void
+    let first_life = runtime();
+    first_life.block_on(async {
+        let a = journaled(&net, &path);
+        let _running = a.start();
+        let to_b = a.remote(&idb, "sink", codec());
+        assert_eq!(to_b.send_confirmed(&1).await, Ok(Confirmation::Delivered));
+        net.partition(a.id(), &idb);
+        for n in [2, 3, 4] {
+            to_b.send(&n).await.expect("accepted");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(a.outstanding(), 3);
+    });
+    // the node dies: every task of it is gone, with what it held in memory
+    drop(first_life);
+    net.heal();
+    assert_eq!(out.try_recv(), Ok(1));
+    assert!(
+        out.try_recv().is_err(),
+        "nothing else arrived in the first life"
+    );
+
+    // the second life finds the three in its journal and sends them; the one that was delivered is not sent again
+    let second_life = runtime();
+    second_life.block_on(async {
+        let a = journaled(&net, &path);
+        let _running = a.start();
+        assert_eq!(a.recover().await.expect("the journal"), 3);
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.push(
+                tokio::time::timeout(Duration::from_secs(10), out.recv())
+                    .await
+                    .expect("recovered messages arrive")
+                    .expect("open"),
+            );
+        }
+        got.sort_unstable();
+        assert_eq!(got, [2, 3, 4]);
+        for _ in 0..200 {
+            if a.outstanding() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(a.stats().journal_errors, 0);
+    });
+    drop(second_life);
+    // delivered and crossed out: a third life has nothing to do
+    assert!(
+        FileJournal::open(&path, false)
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(b.stats().received, 4);
+}
+
+/// A journal that cannot be written.
+struct Broken;
+
+impl Journal for Broken {
+    fn append(&self, _: &Entry) -> std::io::Result<u64> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn remove(&self, _: u64) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn pending(&self) -> std::io::Result<Vec<(u64, Entry)>> {
+        Err(std::io::Error::other("unreadable"))
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_cannot_be_written_down_is_not_sent_and_the_sender_is_told() {
+    let net = MemoryNetwork::new();
+    let id = NodeId::new("a");
+    let a = Node::new(
+        id.clone(),
+        net.endpoint(&id),
+        NodeConfig {
+            journal: Some(Arc::new(Broken)),
+            ..config(1, false)
+        },
+    );
+    let to_b = a.remote(&NodeId::new("b"), "sink", codec());
+    let refused = to_b.send(&1).await;
+    assert_eq!(refused, Err(RemoteError::Journal("disk full".into())));
+    assert!(refused.unwrap_err().to_string().contains("disk full"));
+    assert_eq!(
+        (a.outstanding(), net.sent(), a.stats().journal_errors),
+        (0, 0, 1)
+    );
+    assert!(a.recover().await.is_err());
+    // without a journal there is nothing to recover
+    let plain = Node::new(id.clone(), net.endpoint(&id), config(1, false));
+    assert_eq!(plain.recover().await.unwrap(), 0);
+    assert!(format!("{:?}", NodeConfig::default()).contains("ordered"));
+}
