@@ -88,7 +88,7 @@ And for a long-running system:
 | `max_skipped` | 256 | message keys kept for late messages, per peer (32 bytes each); a VPN that switches paths wants a few thousand |
 | `max_jump` | 65 536 | how far ahead a message may be before the pair makes new keys instead |
 | `answer_unknown_keys` | on | answer a frame under unknown keys with a hello (how a restarted peer is reached again). **Turn it off where the sender's address can be forged (UDP)**: a 49-byte frame would draw a 3.4 kB reply to a victim. Then call `rekey` when your transport says the peer is back |
-| `hello_again_ms` | 250 | the least time between two such hellos to one peer |
+| `hello_again_ms` | 250 | the least time between two such hellos to one peer, and between two answers to a hello that brings nothing new (sent again, or a recording played back) |
 
 A `Channel` is a plain value with `&mut self` methods. Put it behind a lock or in an actor to share it. It never sends, receives, sleeps or reads
 the time: `now_ms` is any counter that does not go backwards.
@@ -112,6 +112,8 @@ the time: `now_ms` is any counter that does not go backwards.
 - **Post-quantum hellos without a pre-shared key.** A hello's tag is keyed from the X25519 agreement of the two identities. Someone who breaks X25519 can
   forge hellos: not read or forge messages (the keys need the ML-KEM secrets too), but make a peer do a handshake for nothing. `trust_with_psk` closes
   that as well.
+- **Telling a recorded hello from a new one, the first time.** There is no clock in the handshake, so a peer that has restarted answers a recorded
+  hello once (it cannot know it is old); played again, it is answered at most once per `hello_again_ms`. No keys come of it.
 - **Delivery.** A message that could not be sealed yet, or a frame that was refused, is yours to send again. (`church-actor` does that.)
 - **Hiding who talks to whom**, or how much.
 - **Groups.** A channel is between two peers. One message for many readers needs a key per reader.

@@ -1026,3 +1026,42 @@ fn a_rekey_works_when_only_one_side_has_heard_from_the_other() {
     );
     assert_eq!((a.rejected(), b.rejected()), (0, 0));
 }
+
+#[test]
+fn a_recorded_hello_played_again_and_again_draws_at_most_one_reply_per_interval() {
+    // found by Noren's review: to a peer without keys (it restarted), every replay of a recorded hello drew a 3 kB reply
+    let (mut a, b) = pair();
+    let recorded = a.seal("b", b"").frames.remove(0);
+    let mut restarted = Channel::new("b", Identity::from_secret_bytes(&b.identity.seed));
+    assert!(restarted.trust("a", &a.public()));
+    let replies = |c: &mut Channel, times: &[u64]| -> Vec<usize> {
+        times
+            .iter()
+            .map(|&t| c.open("a", &recorded, t).reply.len())
+            .collect()
+    };
+    // the first time it is new (the peer cannot know it is a recording): answered. Played again: once per 250 ms
+    assert_eq!(
+        replies(&mut restarted, &[0, 1, 2, 100, 249]),
+        [1, 0, 0, 0, 0]
+    );
+    assert_eq!(replies(&mut restarted, &[250, 260, 499, 500]), [1, 0, 0, 1]);
+    // none of it was refused, and none of it made keys
+    assert_eq!(restarted.rejected(), 0);
+    assert!(!restarted.is_ready("a"));
+
+    // the real handshake still goes through, also when a's hellos are sent again because a reply was lost
+    let (mut a, mut b) = pair();
+    let first = a.seal("b", b"").frames.remove(0);
+    let lost = b.open("a", &first, 0).reply;
+    assert_eq!(lost.len(), 1);
+    assert!(
+        b.open("a", &first, 10).reply.is_empty(),
+        "a resent too soon: not answered again"
+    );
+    let second = b.open("a", &first, 300).reply.remove(0);
+    let third = a.open("b", &second, 300).reply.remove(0);
+    let confirm = b.open("a", &third, 300).reply;
+    a.open("b", &confirm[0], 300);
+    assert_eq!(send(&mut a, &mut b, b"through").len(), 1);
+}

@@ -125,7 +125,8 @@ pub struct Settings {
     /// makes this peer send a large reply to whoever was named. Then make new keys another way: [`Channel::rekey`] when the transport says the peer is back.
     /// Default on.
     pub answer_unknown_keys: bool,
-    /// The least time between two hellos sent in answer to unreadable frames from one peer. Default 250 ms.
+    /// The least time between two hellos sent in answer to unreadable frames from one peer, and between two answers to hellos that bring nothing new
+    /// (sent again, or a recording played back). Default 250 ms.
     pub hello_again_ms: u64,
 }
 
@@ -552,6 +553,9 @@ struct Peer {
     /// The keys a message from the peer has proven.
     confirmed: Option<[u8; KEY_ID]>,
     hello_again_at: Option<u64>,
+    /// When a hello that brought nothing new was last answered: a recorded hello played again and again is answered at most once per
+    /// [`Settings::hello_again_ms`].
+    repeat_answered_at: Option<u64>,
     /// The `order` of the next keys made with the peer.
     next_order: u64,
 }
@@ -878,6 +882,7 @@ impl Channel {
                 links: Vec::new(),
                 confirmed: None,
                 hello_again_at: None,
+                repeat_answered_at: None,
                 next_order: 0,
             },
         );
@@ -1066,6 +1071,7 @@ impl Channel {
         let (has_my_answer, their_answer) = rest.split_first()?;
         let hash: [u8; HASH] = short(&Sha256::digest(offer));
         let known = peer.theirs.iter().position(|t| t.hash == hash);
+        let settings = self.settings;
         if let Some(i) = known
             && peer.theirs[i].link.is_some()
             && peer.theirs[i].link == peer.confirmed
@@ -1111,10 +1117,20 @@ impl Channel {
             }
         }
         peer.theirs.push(theirs);
-        // the peer lacks this peer's offer, or its answer to the offer just taken: say it. When it lacks nothing, and keys were made here just now, say so
+        // the peer lacks this peer's offer, or its answer to the offer just taken: say it. When it lacks nothing, and keys were made here just now, say so.
+        // A hello with an offer already seen that led to no keys brings nothing new (a retransmission, or a recording played back): it is answered at
+        // most once per `hello_again_ms`, so replaying it does not draw a 3 kB reply every time
+        let nothing_new = known.is_some() && made.is_none();
         let reply = if peer_has_it {
             made
+        } else if nothing_new
+            && peer
+                .repeat_answered_at
+                .is_some_and(|t| now_ms.saturating_sub(t) < settings.hello_again_ms)
+        {
+            None
         } else {
+            peer.repeat_answered_at = Some(now_ms);
             Some(hello(&self.me, from, peer))
         };
         self.index();
