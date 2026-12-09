@@ -288,6 +288,20 @@ impl<T: Clone + Send + Sync + 'static> TQueue<T> {
         Ok(item)
     }
 
+    /// Every item, in order, without removing any. Never waits.
+    ///
+    /// # Errors
+    ///
+    /// An [`Abort`] to pass on with `?`.
+    pub fn snapshot(&self, tx: &mut Tx) -> Stm<Vec<T>> {
+        let (front, back) = (tx.read(&self.front)?, tx.read(&self.back)?);
+        let mut items: Vec<T> = front.iter().cloned().collect();
+        let pushed = items.len();
+        items.extend(back.iter().cloned());
+        items[pushed..].reverse();
+        Ok(items)
+    }
+
     /// Remove and return every item, in order. Never waits.
     ///
     /// # Errors

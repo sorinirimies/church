@@ -101,6 +101,10 @@ proptest! {
                     prop_assert_eq!(atomically_blocking(|tx| q.drain(tx)), all);
                 }
                 QueueOp::Len => {
+                    prop_assert_eq!(
+                        atomically_blocking(|tx| q.snapshot(tx)),
+                        model.iter().copied().collect::<Vec<_>>()
+                    );
                     prop_assert_eq!(atomically_blocking(|tx| q.len(tx)), model.len());
                     prop_assert_eq!(atomically_blocking(|tx| q.is_empty(tx)), model.is_empty());
                 }
