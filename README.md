@@ -204,6 +204,8 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 | **Tests** | Unit, integration and doc tests in every crate; the examples in the crate READMEs are doc tests. Time is a hand-moved clock or paused tokio time: no test sleeps to make time pass |
 | **Coverage** | About **97 % of lines**; the gate fails below 95 % |
 | **Interleavings** | [loom](https://github.com/tokio-rs/loom) explores every ordering of the small cases of the STM core; a stress suite, a model-based property test and a fuzz target cover the rest |
+| **Together** | `church-integration` (not published) uses the crates as a program would: a checkout saga over actors on three nodes behind retry, time limit and a breaker per service, through a network that loses frames; a sealed fleet through a real MQTT broker while an eavesdropper subscribed to everything reads nothing; `church-seal` over real UDP sockets (a moved peer, forged-source reflection, a restart); eight actors moving money in one `TMap` while an auditor never sees it half moved |
+| **Fuzzing** | three targets, run nightly: STM transaction scripts, `church-seal` fed arbitrary and altered frames, and the actor wire decoder |
 | **Bad networks** | The actor tests lose, repeat and split frames. The MQTT transport runs against a real broker, a broker restart included. The Redis store runs against a real Redis in CI |
 | **Safeguards switched off** | De-duplication, session checks, tag checks, each half of the hybrid key, the key chain, forgetting the handshake secrets: each, removed on purpose, makes a test fail |
 | **Regressions** | Every race or lost message that was found has a test that fails on the code before the fix |

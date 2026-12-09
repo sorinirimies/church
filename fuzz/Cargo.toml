@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 church-stm = { path = "../crates/church-stm" }
+church-seal = { path = "../crates/church-seal" }
+church-actor = { path = "../crates/church-actor", default-features = false }
 
 # Not part of the main workspace (needs nightly).
 [workspace]
@@ -17,6 +19,20 @@ church-stm = { path = "../crates/church-stm" }
 [[bin]]
 name = "script"
 path = "fuzz_targets/script.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_open"
+path = "fuzz_targets/seal_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "actor_frame"
+path = "fuzz_targets/actor_frame.rs"
 test = false
 doc = false
 bench = false
