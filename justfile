@@ -214,6 +214,10 @@ release-preview: _check-git-cliff
     @git-cliff --unreleased
     @echo "Ships: church-stm, church-schedule, church-resilience, church-saga (crates.io, in that order; docs on docs.rs)"
 
+# The Redis store against a real server: starts one in Docker, runs tests/redis.rs, stops it
+test-redis:
+    nu scripts/test_redis.nu
+
 # Everything in check-all plus a release build and the docs
 check-release: check-all build-release doc
     @echo "✅ Release gate passed"

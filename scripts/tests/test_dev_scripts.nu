@@ -8,6 +8,7 @@ use ../remotes.nu [REMOTES targets git_args]
 use ../tools.nu [TOOLS TARGETS missing install_args]
 use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
+use ../test_redis.nu [run_args url_of test_args CONTAINER]
 
 def "test remotes: all hosts, github first" [] {
     assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg"]
@@ -23,6 +24,22 @@ def "test remotes: push carries tags and force only when asked" [] {
     assert equal (git_args push origin main --force) [push --follow-tags --force origin main]
     assert equal (git_args push-tags origin main) [push origin --tags]
     assert equal (git_args pull origin main) [pull origin main]
+}
+
+def "test redis: the server is published on a free local port only" [] {
+    let args = (run_args)
+    assert ("127.0.0.1::6379" in $args)
+    assert ($CONTAINER in $args)
+    assert ("--rm" in $args)
+}
+
+def "test redis: the address comes from the published port" [] {
+    assert equal (url_of "127.0.0.1:49153\n") "redis://127.0.0.1:49153/"
+    assert equal (url_of "127.0.0.1:6380") "redis://127.0.0.1:6380/"
+}
+
+def "test redis: the tests run with the feature on" [] {
+    assert equal (test_args) [test -p church-resilience --features redis --test redis]
 }
 
 def "test tools: only the missing ones are installed" [] {

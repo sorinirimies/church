@@ -19,6 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 serde = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
 tower-layer = { workspace = true, optional = true }
 tower-service = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
@@ -34,6 +35,8 @@ config = ["dep:serde", "dep:toml"]
 stream = ["dep:futures-core", "dep:futures-util", "church-schedule/stream"]
 # `PolicyLayer`: any policy (or chain of policies) as a `tower::Layer` around a `tower::Service`.
 tower = ["dep:tower-layer", "dep:tower-service"]
+# `RedisSharedStateStore`: the distributed rate limiter and circuit breaker on a Redis server.
+redis = ["dep:redis"]
 
 [dev-dependencies]
 tower = { workspace = true }
@@ -43,6 +46,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sy
 
 [[bench]]
 name = "overhead"
+harness = false
+
+[[bench]]
+name = "contention"
 harness = false
 
 [package.metadata.docs.rs]
