@@ -515,17 +515,30 @@ impl<T: Clone + Send + Sync + 'static> TArray<T> {
 type Index<K, V> = Arc<HashMap<K, TVar<V>>>;
 
 /// A map from keys to values with one [`TVar`] per key. Reading or changing the value of a key touches that key's variable only: transactions on different
-/// keys do not conflict and nothing is copied. Which keys exist is kept in a fixed number of buckets, each its own variable: adding or removing a key
+/// keys do not conflict and nothing is copied. Which keys exist is kept in buckets, each its own variable: adding or removing a key
 /// copies its bucket's list of keys (not the values) and conflicts with others adding to, removing from or looking up an absent key in the same bucket.
+///
+/// The number of buckets **grows**: it doubles when a bucket fills up (more than 8 keys) and the map holds more than two keys per bucket, so the cost of adding a key stays
+/// flat however large the map gets. The table of buckets is itself one variable that every operation reads and only a doubling writes, so doubling is one transaction that
+/// conflicts with the operations running at that moment and with none after it.
 pub struct TMap<K, V, S = RandomState> {
-    buckets: Arc<Vec<TVar<Index<K, V>>>>,
+    table: Arc<TVar<Table<K, V>>>,
     hasher: Arc<S>,
 }
+
+/// The buckets of a [`TMap`] at one moment.
+type Table<K, V> = Arc<Vec<TVar<Index<K, V>>>>;
+
+/// A bucket that holds more keys than this asks the map to grow (if it is crowded overall).
+const GROW_AT: usize = 8;
+
+/// The most buckets a map grows to (about a million); beyond it buckets simply get longer.
+const MAX_BUCKETS: usize = 1 << 20;
 
 impl<K, V, S> Clone for TMap<K, V, S> {
     fn clone(&self) -> Self {
         Self {
-            buckets: Arc::clone(&self.buckets),
+            table: Arc::clone(&self.table),
             hasher: Arc::clone(&self.hasher),
         }
     }
@@ -554,16 +567,17 @@ where
         Self::with_buckets(DEFAULT_BUCKETS)
     }
 
-    /// An empty map with `buckets` buckets (at least one): more buckets mean cheaper and less contended adding and removing of keys, and more work to read
-    /// every entry.
+    /// An empty map that starts with `buckets` buckets (at least one) and grows from there: more buckets mean cheaper and less contended adding and removing of keys, and more
+    /// work to read every entry. Starting large avoids the doublings of a map you know will be big.
     #[must_use]
     pub fn with_buckets(buckets: usize) -> Self {
+        let table: Table<K, V> = Arc::new(
+            (0..buckets.max(1))
+                .map(|_| TVar::new(Index::default()))
+                .collect(),
+        );
         Self {
-            buckets: Arc::new(
-                (0..buckets.max(1))
-                    .map(|_| TVar::new(Index::default()))
-                    .collect(),
-            ),
+            table: Arc::new(TVar::new(table)),
             hasher: Arc::new(RandomState::new()),
         }
     }
@@ -575,15 +589,45 @@ where
     V: Clone + Send + Sync + 'static,
     S: BuildHasher + Send + Sync + 'static,
 {
-    fn bucket(&self, key: &K) -> &TVar<Index<K, V>> {
+    /// The bucket of `key` in `table`.
+    fn pick<'t>(&self, table: &'t Table<K, V>, key: &K) -> &'t TVar<Index<K, V>> {
         let h = self.hasher.hash_one(key);
-        let n = self.buckets.len() as u64;
-        &self.buckets[usize::try_from(h % n).unwrap_or(0)]
+        let n = table.len() as u64;
+        &table[usize::try_from(h % n).unwrap_or(0)]
     }
 
     /// The variable of `key`, if the key is present.
     fn var(&self, tx: &mut Tx, key: &K) -> Stm<Option<TVar<V>>> {
-        Ok(tx.read(self.bucket(key))?.get(key).cloned())
+        let table = tx.read(&self.table)?;
+        Ok(tx.read(self.pick(&table, key))?.get(key).cloned())
+    }
+
+    /// Double the buckets if the map is crowded (more than two keys per bucket on average). Reads every bucket, so it conflicts with everything running: it is only
+    /// asked for when one bucket has just overflowed, which is rare.
+    fn grow_if_crowded(&self, tx: &mut Tx, table: &Table<K, V>) -> Stm<()> {
+        if table.len() >= MAX_BUCKETS {
+            return Ok(());
+        }
+        let mut all = Vec::new();
+        for bucket in table.iter() {
+            all.push(tx.read(bucket)?);
+        }
+        let total: usize = all.iter().map(|i| i.len()).sum();
+        if total <= 2 * table.len() {
+            return Ok(());
+        }
+        let n = table.len() * 2;
+        let mut fresh: Vec<HashMap<K, TVar<V>>> = (0..n).map(|_| HashMap::new()).collect();
+        for index in &all {
+            for (key, var) in index.iter() {
+                let slot = usize::try_from(self.hasher.hash_one(key) % n as u64).unwrap_or(0);
+                fresh[slot].insert(key.clone(), var.clone());
+            }
+        }
+        let doubled: Table<K, V> =
+            Arc::new(fresh.into_iter().map(|m| TVar::new(Arc::new(m))).collect());
+        tx.write(&self.table, doubled);
+        Ok(())
     }
 
     /// The value for `key`.
@@ -604,7 +648,8 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn contains_key(&self, tx: &mut Tx, key: &K) -> Stm<bool> {
-        Ok(tx.read(self.bucket(key))?.contains_key(key))
+        let table = tx.read(&self.table)?;
+        Ok(tx.read(self.pick(&table, key))?.contains_key(key))
     }
 
     /// Set `key` to `value` and return what it held.
@@ -613,7 +658,8 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn insert(&self, tx: &mut Tx, key: K, value: V) -> Stm<Option<V>> {
-        let bucket = self.bucket(&key);
+        let table = tx.read(&self.table)?;
+        let bucket = self.pick(&table, &key);
         let index = tx.read(bucket)?;
         if let Some(var) = index.get(&key) {
             let old = tx.read(var)?;
@@ -622,7 +668,12 @@ where
         }
         let mut grown = HashMap::clone(&index);
         grown.insert(key, TVar::new(value));
+        // asked once, when the bucket crosses the line, so a map whose keys all collide does not scan everything on every insert
+        let overflowed = grown.len() == GROW_AT + 1;
         tx.write(bucket, Arc::new(grown));
+        if overflowed {
+            self.grow_if_crowded(tx, &table)?;
+        }
         Ok(None)
     }
 
@@ -632,7 +683,8 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn remove(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
-        let bucket = self.bucket(key);
+        let table = tx.read(&self.table)?;
+        let bucket = self.pick(&table, key);
         let index = tx.read(bucket)?;
         let Some(var) = index.get(key) else {
             return Ok(None);
@@ -672,7 +724,8 @@ where
     /// An [`Abort`] to pass on with `?`.
     pub fn entries(&self, tx: &mut Tx) -> Stm<Vec<(K, V)>> {
         let mut out = Vec::new();
-        for bucket in self.buckets.iter() {
+        let table = tx.read(&self.table)?;
+        for bucket in table.iter() {
             for (key, var) in tx.read(bucket)?.iter() {
                 out.push((key.clone(), tx.read(var)?));
             }
@@ -687,7 +740,8 @@ where
     /// An [`Abort`] to pass on with `?`.
     pub fn len(&self, tx: &mut Tx) -> Stm<usize> {
         let mut n = 0;
-        for bucket in self.buckets.iter() {
+        let table = tx.read(&self.table)?;
+        for bucket in table.iter() {
             n += tx.read(bucket)?.len();
         }
         Ok(n)
@@ -709,7 +763,8 @@ where
     /// An [`Abort`] to pass on with `?`.
     pub fn keys(&self, tx: &mut Tx) -> Stm<Vec<K>> {
         let mut out = Vec::new();
-        for bucket in self.buckets.iter() {
+        let table = tx.read(&self.table)?;
+        for bucket in table.iter() {
             out.extend(tx.read(bucket)?.keys().cloned());
         }
         Ok(out)
@@ -722,7 +777,8 @@ where
     /// An [`Abort`] to pass on with `?`.
     pub fn retain(&self, tx: &mut Tx, mut keep: impl FnMut(&K, &V) -> bool) -> Stm<usize> {
         let mut removed = 0;
-        for bucket in self.buckets.iter() {
+        let table = tx.read(&self.table)?;
+        for bucket in table.iter() {
             let index = tx.read(bucket)?;
             let mut kept = HashMap::with_capacity(index.len());
             for (key, var) in index.iter() {
@@ -744,7 +800,8 @@ where
     ///
     /// An [`Abort`] to pass on with `?`.
     pub fn clear(&self, tx: &mut Tx) -> Stm<()> {
-        for bucket in self.buckets.iter() {
+        let table = tx.read(&self.table)?;
+        for bucket in table.iter() {
             if !tx.read(bucket)?.is_empty() {
                 tx.write(bucket, Index::default());
             }
@@ -891,11 +948,15 @@ macro_rules! opaque_debug {
 
 opaque_debug!(TMVar<T>, TQueue<T>, TBQueue<T>, TArray<T>, TSet<T, S>);
 
-impl<K, V, S> std::fmt::Debug for TMap<K, V, S> {
+impl<K, V, S> std::fmt::Debug for TMap<K, V, S>
+where
+    K: Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
     /// Shows the type and its bucket count: reading the entries needs a transaction.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TMap")
-            .field("buckets", &self.buckets.len())
+            .field("buckets", &self.table.read_atomic().len())
             .finish_non_exhaustive()
     }
 }

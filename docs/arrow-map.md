@@ -19,7 +19,7 @@ columns describe the code as it is now.
 | Retry that read nothing | throws `BlockedIndefinitely` | panics with a message (added after reading this) |
 | Structures | `TVar`, `TMVar`, `TQueue` (two lists), `TSemaphore`, `TArray`, `TMap`, `TSet` (a HAMT **of TVars**: different keys do not conflict) | `TVar`, `TMVar`, `TQueue` (two persistent lists), `TBQueue`, `TArray`, `TMap` and `TSet` (a `TVar` per key; which keys exist is kept in a fixed number of buckets), and `Counter`, `Gauge`, `StateMachine`, `Semaphore`, `RateWindow` |
 
-**Where Arrow is ahead:** its map is a HAMT, so adding a key copies a path of the tree; church copies the key list of one bucket (a 64th of the keys by default), and two
+**Where Arrow is ahead:** its map is a HAMT, so adding a key copies a path of the tree; church copies the key list of one bucket (a 64th of the keys at first; the table doubles as the map fills), and two
 additions to the same bucket conflict. Values are a variable per key in both. **Where church is ahead:** no ABA, no zombies, no exceptions for control flow, and the interleavings of the core
 are model-checked with loom.
 
@@ -64,9 +64,9 @@ And then: a two-list `TQueue` and a `TMap` with a variable per key, a benchmark 
 
 Left:
 
-1. The bulkhead under contention costs about ten times a semaphore, because every call writes one variable. A bulkhead on atomics with the STM only for the waiting
-   line would close that, at the price of not composing with other variables in one transaction.
-2. A growing `TMap` (the bucket count is fixed when the map is made).
+1. ~~The bulkhead under contention costs about ten times a semaphore~~ Done: it is a tokio `Semaphore` with atomic counts and costs what the semaphore does. (It no longer joins
+   other variables in one transaction; nothing needed it to.)
+2. ~~A growing `TMap`~~ Done: the bucket table doubles when a bucket fills and the map is crowded.
    (Since 0.1.1: `TChan`, `TMap::{keys, retain, clear, get_or_insert_with}`, `RateWindow::acquire_or_wait`, and a transaction that keeps losing runs alone, so a long read ends.)
 3. The Redis tests in CI (a service container), and a run against a Kotlin service on the same Redis.
 

@@ -54,8 +54,8 @@ assert_eq!(next, 99);
 
 **Waiting:** a transaction asleep in a `retry` is woken by the commit that changes a variable it read; when it wakes, finishes or is dropped (a cancelled task) it takes its
 waker back from every variable it read. **Containers:** `TQueue` is two persistent lists (push and pop are constant time, nothing is copied, pushers do not conflict with poppers while the front has items).
-`TMap` has one variable per key: reading or changing a key's value touches that key only. Which keys exist is kept in buckets (64 by default); adding or removing a
-key copies its bucket's list of keys, not the values. Both are checked against `VecDeque` and `HashMap` by property tests.
+`TMap` has one variable per key: reading or changing a key's value touches that key only. Which keys exist is kept in buckets (64 to start with, and the table doubles when a bucket fills up and the map holds more than two keys per bucket, so adding a key stays
+cheap however big the map gets); adding or removing a key copies its bucket's list of keys, not the values. Both are checked against `VecDeque` and `HashMap` by property tests.
 **Checked** with stress tests, a model-based property test, a fuzz target and loom (exhaustive interleavings). `unsafe` is forbidden.
 
 ## License

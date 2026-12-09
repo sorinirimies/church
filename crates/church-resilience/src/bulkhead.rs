@@ -75,7 +75,7 @@ impl Bulkhead {
     #[must_use]
     pub fn new(config: BulkheadConfig) -> Self {
         let config = BulkheadConfig {
-            max_concurrent: config.max_concurrent.max(1).min(Semaphore::MAX_PERMITS),
+            max_concurrent: config.max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
             ..config
         };
         Self {

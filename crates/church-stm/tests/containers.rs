@@ -299,3 +299,139 @@ async fn the_containers_wait_in_async_code_without_blocking_the_thread() {
     }
     assert_eq!(consumer.await.unwrap(), vec![0, 1, 2, 3, 4]);
 }
+
+fn bucket_count(m: &TMap<u32, u32>) -> usize {
+    let text = format!("{m:?}");
+    let n = text
+        .split("buckets: ")
+        .nth(1)
+        .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+        .expect("a bucket count");
+    n.parse().expect("a number")
+}
+
+#[test]
+fn a_map_grows_its_buckets_as_keys_are_added_and_keeps_every_entry() {
+    let m = TMap::<u32, u32>::with_buckets(1);
+    assert_eq!(bucket_count(&m), 1);
+    for k in 0..5_000u32 {
+        atomically_blocking(|tx| m.insert(tx, k, k * 2));
+    }
+    let buckets = bucket_count(&m);
+    assert!(
+        buckets >= 1024,
+        "5000 keys at about two per bucket or fewer: {buckets} buckets"
+    );
+    assert!(buckets <= 8192, "and not wildly more: {buckets}");
+    assert_eq!(atomically_blocking(|tx| m.len(tx)), 5_000);
+    for k in (0..5_000u32).step_by(7) {
+        assert_eq!(
+            atomically_blocking(|tx| m.get(tx, &k)),
+            Some(k * 2),
+            "key {k}"
+        );
+    }
+    assert_eq!(atomically_blocking(|tx| m.get(tx, &5_000)), None);
+}
+
+#[test]
+fn a_small_map_does_not_grow_and_removing_keys_does_not_shrink_it() {
+    let m = TMap::<u32, u32>::with_buckets(64);
+    for k in 0..100u32 {
+        atomically_blocking(|tx| m.insert(tx, k, k));
+    }
+    assert_eq!(
+        bucket_count(&m),
+        64,
+        "100 keys in 64 buckets is not crowded"
+    );
+    let big = TMap::<u32, u32>::with_buckets(1);
+    for k in 0..1_000u32 {
+        atomically_blocking(|tx| big.insert(tx, k, k));
+    }
+    let grown = bucket_count(&big);
+    for k in 0..1_000u32 {
+        atomically_blocking(|tx| big.remove(tx, &k));
+    }
+    assert_eq!(bucket_count(&big), grown, "no shrinking");
+    assert!(atomically_blocking(|tx| big.is_empty(tx)));
+}
+
+#[test]
+fn a_doubling_inside_a_bigger_transaction_is_seen_by_the_rest_of_it() {
+    let m = TMap::<u32, u32>::with_buckets(1);
+    // many inserts in ONE transaction: the table doubles in the middle of it, and later operations of the same transaction must use the new table
+    atomically_blocking(|tx| {
+        for k in 0..300u32 {
+            m.insert(tx, k, k)?;
+            assert_eq!(
+                m.get(tx, &k)?,
+                Some(k),
+                "read your own write across a doubling"
+            );
+            assert_eq!(m.get(tx, &(k / 2))?, Some(k / 2));
+        }
+        Ok(())
+    });
+    assert_eq!(atomically_blocking(|tx| m.len(tx)), 300);
+    let before = bucket_count(&m);
+    // and a second, bigger one doubles again in the middle of reading the count
+    let n = atomically_blocking(|tx| {
+        for k in 1_000..2_000u32 {
+            m.insert(tx, k, k)?;
+        }
+        m.len(tx)
+    });
+    assert_eq!(n, 1_300);
+    assert!(bucket_count(&m) > before);
+}
+
+#[test]
+fn many_threads_adding_keys_while_the_map_doubles_lose_nothing() {
+    let m = TMap::<u32, u32>::with_buckets(1);
+    let threads: Vec<_> = (0..8u32)
+        .map(|t| {
+            let m = m.clone();
+            thread::spawn(move || {
+                for i in 0..1_500u32 {
+                    let k = t * 10_000 + i;
+                    atomically_blocking(|tx| m.insert(tx, k, k + 1));
+                    // a reader in the middle of the growth sees what this thread wrote
+                    assert_eq!(atomically_blocking(|tx| m.get(tx, &k)), Some(k + 1));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("a writer");
+    }
+    assert_eq!(atomically_blocking(|tx| m.len(tx)), 12_000);
+    let mut keys = atomically_blocking(|tx| m.keys(tx));
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 12_000, "no key twice, none missing");
+    for t in 0..8u32 {
+        assert_eq!(
+            atomically_blocking(|tx| m.get(tx, &(t * 10_000 + 1_499))),
+            Some(t * 10_000 + 1_500)
+        );
+    }
+}
+
+#[test]
+fn a_map_of_keys_that_all_collide_does_not_double_forever() {
+    // every key hashes to the same bucket: 40 keys in one bucket must not make the table balloon on every insert
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    struct Same(u32);
+    impl std::hash::Hash for Same {
+        fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+            0u8.hash(h);
+        }
+    }
+    let m = TMap::<Same, u32>::with_buckets(4);
+    for k in 0..200u32 {
+        atomically_blocking(|tx| m.insert(tx, Same(k), k));
+    }
+    assert_eq!(atomically_blocking(|tx| m.len(tx)), 200);
+    assert_eq!(atomically_blocking(|tx| m.get(tx, &Same(77))), Some(77));
+}
