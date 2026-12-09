@@ -4,6 +4,42 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.2.0](https://github.com/sorinirimies/church/compare/v0.1.2...v0.2.0) — 2026-12-09
+
+### ✨ Features
+
+- **church-actor:** Per-node identities with post-quantum hybrid keys (Sealed), ordered delivery, a journal that carries undelivered messages over a restart ([`cf02764`](https://github.com/sorinirimies/church/commit/cf02764493fa352ece5ac0e72bf12ea9c913eed8))
+- **church-actor:** Questions across nodes, limits on what a peer can make a node hold, authenticated frames; a channel for the mailbox (5 to 18 times faster); askers of a dead actor are told ([`aa2d0ec`](https://github.com/sorinirimies/church/commit/aa2d0ec411c2e3b66485294e40d862c02dfe4f19))
+- **church-actor:** MqttTransport (feature mqtt) with a Mosquitto test job; more tests for transport errors, stale acks and closed mailboxes ([`03642f4`](https://github.com/sorinirimies/church/commit/03642f4791bd1058c05e80a1613570ac2e67e49c))
+- Church-actor - actors with a transactional mailbox, ask, supervision, and at-least-once message passing between nodes over any transport ([`6776c20`](https://github.com/sorinirimies/church/commit/6776c2034a9bd6a910ee48027cff922e48a4f818))
+- **church-stm:** TMap grows its buckets (the table is one variable, doubled in one transaction) ([`98d26fe`](https://github.com/sorinirimies/church/commit/98d26fe251e3ed738108f64728d6c3d43e785e18))
+
+### 🐛 Bug fixes
+
+- **church-actor:** Only the node that was asked can answer a question, and only one of this life; MQTT node names cannot widen a subscription; bounded MQTT inbox; scale tests ([`24edf00`](https://github.com/sorinirimies/church/commit/24edf008c50a66cf5ab5a0e07a7b4c7ebebcc067))
+- **church-actor:** A resent message could be acknowledged and dropped; numbers per receiving node; the last resend waits for its ack; late frames of an earlier session are ignored ([`a127006`](https://github.com/sorinirimies/church/commit/a127006bc140e76f3839fe99307ebb2eef458946))
+
+### ⚡ Performance
+
+- **church-resilience:** Bulkhead on a tokio Semaphore with atomic counts (was ten times a semaphore under contention, now equal) ([`46ffb88`](https://github.com/sorinirimies/church/commit/46ffb884b2a6ba7090399b692b538dcc625e330d))
+
+### ♻️ Refactor
+
+- **church-actor:** The MQTT transport on stem-mqtt-client instead of rumqttc; TLS; tests against stem-mqtt-broker in process ([`f58e5f8`](https://github.com/sorinirimies/church/commit/f58e5f85a52acafce643ba87886dc9df5d48137e))
+
+### 📚 Documentation
+
+- README rewritten around the five crates; church-actor README restructured and run as a doc test; gitea-microlab in remotes.nu ([`87296dc`](https://github.com/sorinirimies/church/commit/87296dcf9b7b901942f6ffd735f1fba3159c4bd9))
+- The per-variable lock was measured; a lock-free read is not worth it ([`c0c5d11`](https://github.com/sorinirimies/church/commit/c0c5d1157449ed32b1ab7986e6d4fe654d052b2b))
+
+### 🧪 Tests
+
+- Redis store job in GitHub CI; interop check of the distributed limiter and breaker against the Kotlin kit (just interop-kotlin) ([`ea2c93c`](https://github.com/sorinirimies/church/commit/ea2c93c83e51bda7042edc6a7d3f9b1bf23cdf68))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-09 ([`852976b`](https://github.com/sorinirimies/church/commit/852976b8f3f70d28713a98d92eb35be422552702))
+
 ## [0.1.2](https://github.com/sorinirimies/church/compare/v0.1.1...v0.1.2) — 2026-12-09
 
 ### ✨ Features
