@@ -4,6 +4,16 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.1.1](https://github.com/sorinirimies/church/compare/v0.1.0...v0.1.1) — 2026-12-09
+
+### ✨ Features
+
+- **church-stm:** Every transaction ends; TChan; TMap keys, retain, clear, get_or_insert_with; RateWindow::acquire_or_wait; TVar write/modify/swap_atomic ([`adb1797`](https://github.com/sorinirimies/church/commit/adb1797facafda4440e475218a0201c669bf7dd4))
+
+### ♻️ Refactor
+
+- **church-resilience:** Chaos generator and breaker listeners as transactional variables instead of mutexes ([`2cf1075`](https://github.com/sorinirimies/church/commit/2cf10755986b8b62650b939a2a8e2d3104e01d13))
+
 ## [0.1.0](https://github.com/sorinirimies/church/releases/tag/v0.1.0) — 2026-12-09
 
 ### ✨ Features
