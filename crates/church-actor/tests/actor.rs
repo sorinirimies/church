@@ -1,0 +1,274 @@
+//! Actors: mailbox, ask, order, back-pressure, closing, crashes and supervision.
+
+use church_actor::{
+    Actor, AskError, Context, Exit, Reply, SendError, Supervision, spawn, spawn_supervised,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
+
+enum Msg {
+    Add(u32),
+    Get(Reply<u32>),
+    Drop(Reply<u32>),
+    Crash,
+    Stop,
+    Wait(Arc<Notify>),
+}
+
+#[derive(Default)]
+struct Counter {
+    total: u32,
+    stopped: Option<Arc<AtomicU32>>,
+}
+
+impl Actor for Counter {
+    type Message = Msg;
+
+    async fn handle(&mut self, m: Msg, ctx: &Context<Msg>) {
+        match m {
+            Msg::Add(n) => self.total += n,
+            Msg::Get(r) => {
+                r.send(self.total);
+            }
+            Msg::Drop(r) => drop(r),
+            Msg::Crash => panic!("boom"),
+            Msg::Stop => ctx.stop(),
+            Msg::Wait(n) => n.notified().await,
+        }
+    }
+
+    async fn stopped(&mut self) {
+        if let Some(s) = &self.stopped {
+            s.store(self.total + 1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_are_handled_one_at_a_time_in_order_and_ask_gets_the_answer() {
+    let h = spawn(Counter::default(), 16);
+    let a = h.addr();
+    for n in 1..=10 {
+        a.send(Msg::Add(n)).await.unwrap();
+    }
+    assert_eq!(
+        a.ask(Msg::Get).await,
+        Ok(55),
+        "all ten added before the question was answered"
+    );
+    assert_eq!((a.sent(), a.handled()), (11, 11));
+    assert!(!a.is_closed() && a.is_empty() && a.crashes() == 0);
+    assert!(format!("{a:?}").contains("Addr"));
+    h.stop();
+    assert_eq!(h.join().await, Exit::Stopped);
+}
+
+#[tokio::test]
+async fn a_full_mailbox_refuses_try_send_with_the_message_and_makes_send_wait_for_room() {
+    let h = spawn(Counter::default(), 2);
+    let a = h.addr();
+    let gate = Arc::new(Notify::new());
+    a.send(Msg::Wait(Arc::clone(&gate))).await.unwrap(); // the actor takes this and waits
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    a.try_send(Msg::Add(1)).unwrap();
+    a.try_send(Msg::Add(2)).unwrap();
+    assert_eq!(a.len(), 2);
+    match a.try_send(Msg::Add(3)) {
+        Err(SendError::Full(Msg::Add(3))) => {}
+        other => panic!(
+            "expected Full with the message back, got {:?}",
+            other.is_ok()
+        ),
+    }
+    // a blocking send waits; it completes once the actor frees room
+    let a2 = a.clone();
+    let waiting = tokio::spawn(async move { a2.send(Msg::Add(100)).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiting.is_finished(), "send is waiting for room");
+    gate.notify_one();
+    waiting.await.unwrap().unwrap();
+    assert_eq!(a.ask(Msg::Get).await, Ok(103));
+    assert_eq!(
+        SendError::Full(1).to_string(),
+        "the actor's mailbox is full"
+    );
+    assert_eq!(
+        SendError::Closed(1).to_string(),
+        "the actor's mailbox is closed"
+    );
+}
+
+#[tokio::test]
+async fn closing_lets_the_queued_messages_finish_refuses_new_ones_and_calls_stopped() {
+    let stopped = Arc::new(AtomicU32::new(0));
+    let h = spawn(
+        Counter {
+            total: 0,
+            stopped: Some(Arc::clone(&stopped)),
+        },
+        8,
+    );
+    let a = h.addr();
+    let gate = Arc::new(Notify::new());
+    a.send(Msg::Wait(Arc::clone(&gate))).await.unwrap();
+    a.send(Msg::Add(5)).await.unwrap();
+    a.send(Msg::Add(6)).await.unwrap();
+    a.close();
+    assert!(a.is_closed());
+    match a.send(Msg::Add(7)).await {
+        Err(SendError::Closed(Msg::Add(7))) => {}
+        _ => panic!("a send after close must hand the message back"),
+    }
+    assert!(matches!(
+        a.try_send(Msg::Add(8)),
+        Err(SendError::Closed(Msg::Add(8)))
+    ));
+    assert_eq!(a.ask(Msg::Get).await, Err(AskError::Closed));
+    gate.notify_one();
+    assert_eq!(h.join().await, Exit::Stopped);
+    assert_eq!(
+        stopped.load(Ordering::SeqCst),
+        12,
+        "stopped() ran after 5 + 6 were handled"
+    );
+}
+
+#[tokio::test]
+async fn an_actor_can_stop_itself_and_the_asker_of_a_dropped_reply_is_told() {
+    let h = spawn(Counter::default(), 8);
+    let a = h.addr();
+    assert_eq!(a.ask(Msg::Drop).await, Err(AskError::NoReply));
+    a.send(Msg::Stop).await.unwrap();
+    assert_eq!(h.join().await, Exit::Stopped);
+    assert_eq!(AskError::Closed.to_string(), "the actor is not running");
+    assert_eq!(AskError::NoReply.to_string(), "the actor did not answer");
+}
+
+#[tokio::test]
+async fn a_crash_without_supervision_ends_the_actor_and_closes_its_mailbox() {
+    let h = spawn(Counter::default(), 8);
+    let a = h.addr();
+    a.send(Msg::Crash).await.unwrap();
+    assert_eq!(h.join().await, Exit::GaveUp);
+    assert!(a.is_closed());
+    assert_eq!(a.crashes(), 1);
+    assert!(a.send(Msg::Add(1)).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_supervised_actor_is_restarted_with_fresh_state_until_it_crashes_too_often() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let m2 = Arc::clone(&made);
+    let h = spawn_supervised(
+        move || {
+            m2.fetch_add(1, Ordering::SeqCst);
+            Some(Counter::default())
+        },
+        8,
+        Supervision {
+            max_restarts: 2,
+            restart_delay: Duration::from_secs(1),
+        },
+    );
+    let a = h.addr();
+    a.send(Msg::Add(10)).await.unwrap();
+    a.send(Msg::Crash).await.unwrap();
+    a.send(Msg::Add(1)).await.unwrap(); // queued behind the crash: handled by the second actor
+    assert_eq!(
+        a.ask(Msg::Get).await,
+        Ok(1),
+        "the state restarted from zero, the message after the crash was kept"
+    );
+    assert_eq!((made.load(Ordering::SeqCst), a.crashes()), (2, 1));
+    a.send(Msg::Crash).await.unwrap();
+    assert_eq!(a.ask(Msg::Get).await, Ok(0), "second restart");
+    a.send(Msg::Crash).await.unwrap(); // the third crash is more than two restarts allow
+    assert_eq!(h.join().await, Exit::GaveUp);
+    assert_eq!((made.load(Ordering::SeqCst), a.crashes()), (3, 3));
+    assert!(a.is_closed());
+}
+
+#[tokio::test]
+async fn a_factory_with_nothing_to_give_ends_the_actor() {
+    let h = spawn_supervised(|| None::<Counter>, 4, Supervision::default());
+    assert_eq!(h.join().await, Exit::GaveUp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_producers_lose_nothing_and_the_actor_never_runs_two_handlers_at_once() {
+    struct Check {
+        inside: Arc<AtomicUsize>,
+        seen: mpsc::UnboundedSender<u32>,
+    }
+    impl Actor for Check {
+        type Message = u32;
+        async fn handle(&mut self, m: u32, _: &Context<u32>) {
+            assert_eq!(
+                self.inside.fetch_add(1, Ordering::SeqCst),
+                0,
+                "two handlers at once"
+            );
+            tokio::task::yield_now().await;
+            self.inside.fetch_sub(1, Ordering::SeqCst);
+            let _ = self.seen.send(m);
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let h = spawn(
+        Check {
+            inside: Arc::default(),
+            seen: tx,
+        },
+        8,
+    );
+    let producers: Vec<_> = (0..8u32)
+        .map(|p| {
+            let a = h.addr();
+            tokio::spawn(async move {
+                for i in 0..500u32 {
+                    a.send(p * 1000 + i).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for p in producers {
+        p.await.unwrap();
+    }
+    h.stop();
+    assert_eq!(h.join().await, Exit::Stopped);
+    let mut got = Vec::new();
+    while let Ok(v) = rx.try_recv() {
+        got.push(v);
+    }
+    assert_eq!(got.len(), 4000);
+    for p in 0..8u32 {
+        let mine: Vec<u32> = got.iter().copied().filter(|v| v / 1000 == p).collect();
+        assert!(
+            mine.windows(2).all(|w| w[0] < w[1]),
+            "one producer's messages stay in order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_send_that_is_given_up_while_waiting_for_room_queues_nothing() {
+    let h = spawn(Counter::default(), 1);
+    let a = h.addr();
+    let gate = Arc::new(Notify::new());
+    a.send(Msg::Wait(Arc::clone(&gate))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    a.send(Msg::Add(1)).await.unwrap(); // fills the one place
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), a.send(Msg::Add(1000))).await;
+    assert!(
+        timed_out.is_err(),
+        "no room: the send was still waiting when it was dropped"
+    );
+    gate.notify_one();
+    assert_eq!(
+        a.ask(Msg::Get).await,
+        Ok(1),
+        "the abandoned 1000 never arrived"
+    );
+}

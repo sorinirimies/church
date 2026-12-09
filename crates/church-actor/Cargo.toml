@@ -1,0 +1,32 @@
+[package]
+name = "church-actor"
+description = "Actors on software transactional memory: a bounded mailbox, ask, supervision, and message passing between nodes with at-least-once delivery, acknowledgements and de-duplication over any transport"
+readme = "README.md"
+documentation = "https://docs.rs/church-actor"
+keywords = ["actor", "mailbox", "stm", "messaging", "async"]
+categories = ["asynchronous", "concurrency", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_actor"
+path = "src/lib.rs"
+
+[dependencies]
+church-stm = { workspace = true }
+church-schedule = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

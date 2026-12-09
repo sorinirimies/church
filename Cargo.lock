@@ -169,6 +169,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-actor"
+version = "0.1.2"
+dependencies = [
+ "church-schedule",
+ "church-stm",
+ "proptest",
+ "tokio",
+]
+
+[[package]]
 name = "church-resilience"
 version = "0.1.2"
 dependencies = [

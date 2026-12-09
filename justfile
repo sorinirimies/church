@@ -212,7 +212,7 @@ validate-tag version:
 release-preview: _check-git-cliff
     @print $"Current version: (nu scripts/version.nu)\n"
     @git-cliff --unreleased
-    @echo "Ships: church-stm, church-schedule, church-resilience, church-saga (crates.io, in that order; docs on docs.rs)"
+    @echo "Ships: church-stm, church-schedule, church-resilience, church-saga, church-actor (crates.io, in that order; docs on docs.rs)"
 
 # The Redis store against a real server: starts one in Docker, runs tests/redis.rs, stops it
 test-redis:

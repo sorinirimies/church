@@ -91,3 +91,9 @@ transaction 1.9 µs; a bare `Mutex<Arc<u64>>` clone 0.76 µs; `arc_swap::ArcSwap
 commit takes no lock at all, so the transaction's extra cost is cache-line traffic on the shared `Arc`s (the variable, its value), which a lock-free pointer does not remove: the
 ceiling of the idea is about a quarter off one extreme benchmark. It would also add a dependency, and loom cannot model `arc-swap`, so the interleaving tests would no longer cover
 the read path. Not done. What does help a hot read-mostly value is not putting it in a transaction (`TVar::read_atomic`) or giving each reader its own copy.
+
+## Message passing between machines: church-actor
+
+STM is in-process. For "many nodes, message passing" the answer is not a distributed STM (that is consensus, a different problem) but `church-actor`: an actor has a transactional
+mailbox, and a `Remote` is an actor on another node, reached over a `Transport` with acknowledgements, resends on a schedule and de-duplication (at-least-once, effectively once while
+the dedupe window holds). Ordering under loss and survival of a sender restart are not promised; see the crate README.
