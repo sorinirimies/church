@@ -68,7 +68,7 @@ Left:
    other variables in one transaction; nothing needed it to.)
 2. ~~A growing `TMap`~~ Done: the bucket table doubles when a bucket fills and the map is crowded.
    (Since 0.1.1: `TChan`, `TMap::{keys, retain, clear, get_or_insert_with}`, `RateWindow::acquire_or_wait`, and a transaction that keeps losing runs alone, so a long read ends.)
-3. The Redis tests in CI (a service container), and a run against a Kotlin service on the same Redis.
+3. ~~The Redis tests in CI~~ Done on GitHub (a job that runs `scripts/test_redis.nu`). ~~A run against a Kotlin service on the same Redis~~ Done by hand: `just interop-kotlin` (not in CI).
 
 ## What this does not settle
 
@@ -82,4 +82,4 @@ Left:
 Every public piece of arrow-resilience-kit has a Rust counterpart except three, on purpose: `DispatcherBulkhead` (bounds a JVM dispatcher), `ResilienceConfig.fromProperties`
 (Java-style properties; the TOML reader replaces it, and refuses unknown keys where the Kotlin JSON reader ignored them), and the `Flow` operators (any `Stream` works with
 `through_policy` and `retry_stream`). Kotlin's `Chaos` is a wrapper around an operation here (`Chaos::run`), not a `Policy`, because its error type is its own. The
-distributed limiter and breaker write the same string formats as the Kotlin ones; that was checked against the Kotlin source, not against a running Kotlin service.
+distributed limiter and breaker write the same string formats as the Kotlin ones; that was checked against the Kotlin source and, for Redis, by `just interop-kotlin` against the published kit 0.11.7 (a Rust and a Kotlin process sharing one Redis).

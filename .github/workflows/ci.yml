@@ -38,6 +38,22 @@ jobs:
       - name: Quality gate
         run: nu scripts/ci/quality_gate.nu
 
+  # The Redis store against a real server (Docker is on the hosted runner): the same script `just test-redis` runs.
+  redis:
+    name: redis store
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install system packages
+        run: nu scripts/ci/apt.nu
+      - name: Redis tests
+        run: nu scripts/test_redis.nu
+
   # Users build on all three systems: paths and line endings differ there.
   test:
     name: test (${{ matrix.os }})

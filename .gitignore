@@ -6,3 +6,8 @@
 /fuzz/artifacts/
 .DS_Store
 .codegraph/
+
+# the Kotlin interop project
+interop/kotlin/build/
+interop/kotlin/.gradle/
+interop/kotlin/.kotlin/

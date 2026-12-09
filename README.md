@@ -151,8 +151,9 @@ Each crate's README has the full list of what it holds: [stm](crates/church-stm)
 - **Measured, a little:** the STM benchmark is one workload on one machine. The resilience benchmarks give the fixed cost of one uncontended call through each pattern (0.1 to
   0.5 µs, about 1 µs for a chain of four) and the cost with eight tasks on one instance, where the STM shows for the patterns every call writes to; the bulkhead is a plain
   semaphore with atomic counts and costs what `tokio::sync::Semaphore` does ([numbers](crates/church-resilience/README.md)). Right for calls that take milliseconds, wrong for a hot loop.
-- **Redis:** the Redis store is tested against a real server (`just test-redis` starts one in Docker), on a developer's machine and not in CI, where those tests skip
-  themselves. It uses the Kotlin kit's key prefix, values and compare-and-set script, and reads values written in the Kotlin format; it was not run against a Kotlin service.
+- **Redis:** the Redis store is tested against a real server: a CI job on GitHub starts one in Docker (`just test-redis` does the same on a developer's machine), and without a
+  server those tests skip themselves. It uses the Kotlin kit's key prefix, values and compare-and-set script, and reads values written in the Kotlin format; it was checked against the
+  Kotlin kit 0.11.7 by `just interop-kotlin`: a Rust and a Kotlin process take turns on one Redis and each reads the other's rate limiter budget and breaker state (10 checks; needs Docker, a JDK and Gradle, so it is run by hand, not in CI). The Gitea workflows do not run it (their runners are containers without Docker access, unchecked).
 
 Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
 

@@ -218,6 +218,10 @@ release-preview: _check-git-cliff
 test-redis:
     nu scripts/test_redis.nu
 
+# Rust and the Kotlin kit read each other's distributed limiter and breaker state through one Redis (needs Docker, a JDK and Gradle; not in CI)
+interop-kotlin:
+    nu scripts/interop_kotlin.nu
+
 # Everything in check-all plus a release build and the docs
 check-release: check-all build-release doc
     @echo "✅ Release gate passed"

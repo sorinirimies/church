@@ -9,6 +9,7 @@ use ../tools.nu [TOOLS TARGETS missing install_args]
 use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
 use ../test_redis.nu [run_args url_of test_args CONTAINER]
+use ../interop_kotlin.nu [plan]
 
 def "test remotes: all hosts, github first" [] {
     assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg"]
@@ -40,6 +41,16 @@ def "test redis: the address comes from the published port" [] {
 
 def "test redis: the tests run with the feature on" [] {
     assert equal (test_args) [test -p church-resilience --features redis --test redis]
+}
+
+def "test interop: every key is unique to the run and each side both writes and reads" [] {
+    let steps = (plan "42")
+    assert ($steps | all {|s| ($s.cmd | skip 1 | first) =~ "-42$" })
+    assert equal ($steps | where who == rust | length) 5
+    assert equal ($steps | where who == kotlin | length) 5
+    # what one side writes the other side reads back
+    assert equal ($steps | get 1.expect) "true,false"
+    assert equal ($steps | get 5.expect) "Open"
 }
 
 def "test tools: only the missing ones are installed" [] {
