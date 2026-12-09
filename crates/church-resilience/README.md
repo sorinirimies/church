@@ -154,6 +154,8 @@ Here the STM shows. A pattern that every call writes to (a bulkhead counts each 
 times a semaphore built for the job. A healthy breaker is as cheap as that semaphore because its calls only read. For calls to a network service this is noise; do not put
 a bulkhead around something that takes a microsecond.
 
+**No locks in the patterns:** every pattern's shared state is transactional variables, with two exceptions that say why: the cache (one structure that every lookup
+reorders; a lock around it is the honest tool, and it is never held across an await) and the per-call template of the `tower` adapter (never contended).
 **Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots; a bulkhead's active, waiting and counts) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain
 atomics; see [the benchmark in church-stm](../church-stm/README.md) for what a transaction costs. These patterns guard calls that take milliseconds, where that cost is invisible.

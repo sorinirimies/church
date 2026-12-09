@@ -11,7 +11,7 @@ use crate::clock::SharedClock;
 use crate::policy::Rejected;
 use church_stm::TVar;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What recording a call through a closed breaker did.
@@ -86,19 +86,20 @@ enum Admission {
 }
 
 /// The listeners of one breaker, shared by its clones.
-#[derive(Clone, Default)]
-struct Listeners(Arc<Mutex<Vec<StateListener>>>);
+#[derive(Clone)]
+struct Listeners(TVar<Arc<Vec<StateListener>>>);
+
+impl Default for Listeners {
+    fn default() -> Self {
+        Self(TVar::new(Arc::default()))
+    }
+}
 
 impl Listeners {
     /// Tell every listener about a change, each isolated from the others' panics.
     fn notify(&self, change: Option<(CircuitState, CircuitState)>) {
         let Some((old, new)) = change else { return };
-        let all: Vec<StateListener> = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for l in all {
+        for l in self.0.read_atomic().iter() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(old, new)));
         }
     }
@@ -141,11 +142,11 @@ impl<R: Rule> Machine<R> {
     }
 
     pub(crate) fn add_listener(&self, listener: StateListener) {
-        self.listeners
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(listener);
+        self.listeners.0.modify_atomic(|known| {
+            let mut all = Vec::clone(&known);
+            all.push(Arc::clone(&listener));
+            Arc::new(all)
+        });
     }
 
     /// The state now (an open breaker whose timeout has passed reads as half open only once a call arrives).

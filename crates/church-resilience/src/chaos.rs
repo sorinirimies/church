@@ -3,8 +3,9 @@
 //! Ported from the Kotlin `chaos`. (It is a wrapper, not a `Policy`, because its error type is its own.)
 
 use church_schedule::Rng;
+use church_stm::TVar;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The error of a simulated failure when no other error is configured.
@@ -44,7 +45,8 @@ impl Default for ChaosConfig {
 #[derive(Clone)]
 pub struct Chaos<E> {
     config: ChaosConfig,
-    rng: Arc<Mutex<Rng>>,
+    /// The generator, shared by the clones: each draw is one transaction, so two callers never get the same number.
+    rng: TVar<Rng>,
     error: Arc<dyn Fn() -> E + Send + Sync>,
 }
 
@@ -84,17 +86,18 @@ impl<E> Chaos<E> {
                 failure_rate: rate,
                 ..config
             },
-            rng: Arc::new(Mutex::new(rng)),
+            rng: TVar::new(rng),
             error: Arc::new(error),
         }
     }
 
     fn draw(&self) -> f64 {
-        // a panic while holding this lock cannot leave the generator half updated: take it back
-        self.rng
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .next_f64()
+        church_stm::atomically_blocking(|tx| {
+            let mut rng = tx.read(&self.rng)?;
+            let drawn = rng.next_f64();
+            tx.write(&self.rng, rng);
+            Ok(drawn)
+        })
     }
 }
 
