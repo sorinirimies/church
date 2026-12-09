@@ -1,6 +1,6 @@
 # church-resilience
 
-```
+```sh
 cargo add church-resilience
 ```
 
@@ -20,6 +20,8 @@ let reply: Result<String, Rejected<std::io::Error>> = policy.execute(|| async { 
 # async fn fetch() -> Result<String, std::io::Error> { Ok(String::new()) }
 ```
 
+`cargo run -p church-resilience --example policies` shows a flaky service behind this chain.
+
 `a.then(b)` runs the operation through `b`, which runs through `a`: the usual order, outermost first, is **retry, circuit breaker, rate limiter, bulkhead**, so a retry goes
 back through the breaker (which can refuse it) and the bulkhead bounds concurrency on the real resource. The operation is any closure returning a future; its error type is yours.
 A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `CircuitOpen`, `TimedOut`) next to `Failed(your error)`.
@@ -27,7 +29,7 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 | Pattern | What it does |
 |---|---|
 | `Bulkhead` | at most N calls at once, M waiting (a waiting call sleeps until a slot frees: an STM `retry`), the rest refused |
-| `AdaptiveLimiter` | the concurrency limit grows on success and is cut on failure or slowness (additive increase, multiplicative decrease) |
+| `AdaptiveLimiter` | the concurrency limit grows on success and is cut on failure or slowness (additive increase, multiplicative decrease); a call refused by another policy changes nothing |
 | `RateLimiter` | token bucket; `refusing` returns `RateLimited`, `waiting` sleeps for a token |
 | `CircuitBreaker` | opens after N failures in a row, lets a few trial calls through after a timeout, closes after enough successes |
 | `TimeLimiter` | drops a call that takes too long |
@@ -41,8 +43,62 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 
 Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` runs a fallback when the *policy* (not the operation) refuses.
 
-Features (off by default): `stream` (`through_policy`: a whole stream under a policy), `config` (`ResilienceConfig::from_toml`: named breakers, bulkheads and limiters in a TOML file,
-unknown keys refused; limiters built from a file are the refusing kind, and retry, hedge, the sliding-window breaker and the adaptive limiter are not configurable from a file yet).
+## Features
+
+All off by default.
+
+**`config`**: every pattern that has settings, by name, in a TOML file, so an operator tunes them without a rebuild. Every key is optional (the pattern's default), a
+misspelt key is an error, durations are `"250ms"`, `"1.5s"`, `"2m"`, `"1h"`.
+
+```toml
+[circuit_breakers.payments]
+failure_threshold = 3
+reset_timeout = "10s"
+
+[sliding_window_circuit_breakers.search]
+window_size = 50
+failure_rate_threshold = 0.4
+
+[bulkheads.db]
+max_concurrent = 8
+max_wait = "500ms"
+
+[adaptive_limiters.db]
+initial_limit = 10
+latency_threshold = "250ms"
+
+[rate_limiters.api]
+per_second = 50
+burst = 100
+wait = true              # sleep for a token instead of refusing
+
+[time_limiters.search]
+timeout = "2s"
+
+[retries.payments]
+retries = 4
+base = "100ms"
+
+[hedges.search]
+delay = "80ms"
+```
+
+```rust,ignore
+let patterns = ResilienceConfig::from_file("resilience.toml")?.build();
+let policy = patterns.retry("payments")?.clone().then(patterns.circuit_breaker("payments")?.clone());
+```
+
+**`tower`**: `PolicyLayer` puts any policy, or a chain of them, into a `tower` stack (`axum`, `tonic`, `hyper`). The service's error `E` becomes `Rejected<E>`; the
+service and the request must be `Clone`, because a retry or a hedge calls again.
+
+```rust,ignore
+let service = ServiceBuilder::new()
+    .layer(PolicyLayer::new(retry.then(breaker).then(bulkhead)))
+    .service(client);
+```
+
+**`stream`**: `through_policy` runs a whole stream under a policy (a breaker admits the subscription and counts an error as a failure; a bulkhead holds its slot until the
+stream ends).
 
 Retry and repeat use [`church-schedule`](../church-schedule) (`Retry::with_schedule`, jitter on by default).
 
@@ -58,7 +114,19 @@ Edges that are decided, and tested:
 - **Hedge:** the next attempt starts one `delay` after the previous one started; an attempt failing in between does not push it back (if none is left running it starts at once).
 - **Cache:** a load that is dropped hands over to the next caller waiting on the same key and leaves nothing behind when there is none; finding an expired entry is a look
   at the oldest one, not a walk over the cache.
+- **Adaptive limiter:** only what the dependency did moves the limit; a call turned away by a breaker or a bulkhead further in gives its slot back and leaves the limit alone.
 - **Distributed breaker and limiter:** a counter of any size in the store (another writer, a corrupt value) saturates instead of overflowing.
+
+**What a policy costs** (one call of an operation that answers at once, one thread, nobody else calling; `cargo bench -p church-resilience`, medians, one machine):
+
+| | per call |
+|---|---|
+| retry | 0.10 µs |
+| rate limiter, circuit breaker, time limiter | 0.2 µs |
+| adaptive limiter, sliding-window breaker, bulkhead | 0.4 to 0.5 µs |
+| retry + breaker + rate limiter + bulkhead | 1.1 µs |
+
+That is the fixed cost with no contention, next to calls that take milliseconds. It is not a measurement of many callers at once.
 
 **Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots; a bulkhead's active, waiting and counts) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain

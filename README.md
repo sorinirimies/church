@@ -12,7 +12,7 @@ compose. A workspace, one crate per idea, only where Rust does not already have 
 | Crate | What it is | State |
 |---|---|---|
 | [`church-stm`](crates/church-stm) | Software transactional memory: `TVar`, `atomically`, `retry`, `or_else`, for threads and for async code; a counter, gauge, state machine, semaphore and rate window built on it | usable, 0.1 |
-| [`church-resilience`](crates/church-resilience) | Bulkhead, adaptive limiter, rate limiter, circuit breaker (consecutive, sliding window, distributed), time limiter, retry with a budget, hedging, failover, cache, chaos, shared state across instances, streams and TOML configuration, composable as policies, on STM (the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit)) | usable, 0.1 |
+| [`church-resilience`](crates/church-resilience) | Bulkhead, adaptive limiter, rate limiter, circuit breaker (consecutive, sliding window, distributed), time limiter, retry with a budget, hedging, failover, cache, chaos, shared state across instances, streams, TOML configuration and a `tower` layer, composable as policies, on STM (the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit)) | usable, 0.1 |
 | [`church-schedule`](crates/church-schedule) | Schedules as values (constant, linear, exponential, fibonacci, jitter, caps, `and`/`or`, `take`, `within`) and the retry and repeat runners built on them, plus `retry_stream` | usable, 0.1 |
 | [`church-saga`](crates/church-saga) | Sagas: a typed chain of steps with compensations, undone newest first when a later step fails | usable, 0.1 |
 
@@ -25,8 +25,14 @@ cargo add church-schedule      # schedules, retry and repeat; tokio for the wait
 cargo add church-saga          # no dependencies
 ```
 
-`church-resilience` has two features, both off by default: `config` (named breakers, bulkheads and limiters from a TOML file) and `stream` (`through_policy`); `church-schedule`
-has `stream` (`retry_stream`).
+Features, all off by default:
+
+| Crate | Feature | Adds |
+|---|---|---|
+| `church-resilience` | `config` | every pattern that has settings, by name, from a TOML file (`ResilienceConfig`) |
+| `church-resilience` | `tower` | `PolicyLayer`: a policy or a chain of policies as a `tower::Layer` |
+| `church-resilience` | `stream` | `through_policy`: a whole stream under a policy |
+| `church-schedule` | `stream` | `retry_stream`: subscribe again when a stream yields an error |
 
 Rust **1.93** or newer (`church-resilience` composes generic async policies, which older compilers reject: rust-lang/rust#100013). `unsafe` is forbidden in every crate.
 Licensed MIT OR Apache-2.0.
@@ -59,14 +65,14 @@ breaking the wake-up makes loom report the deadlock.
 
 | | 1 thread | 4 threads | 8 threads |
 |---|---|---|---|
-| 2 accounts (everyone fights): `church-stm` | 0.49 ms | 1.11 ms | 3.62 ms |
-| same: [`async-stm`](https://crates.io/crates/async-stm) | 0.47 ms | 2.18 ms | 3.85 ms |
-| same: one `Mutex` | 0.06 ms | 0.11 ms | 0.17 ms |
-| 256 accounts (rarely collide): `church-stm` | 1.0 ms | 0.72 ms | 0.62 ms |
-| same: `async-stm` | 0.88 ms | 0.71 ms | 0.63 ms |
-| same: one `Mutex` | 0.07 ms | 0.19 ms | 0.20 ms |
+| 2 accounts (everyone fights): `church-stm` | 0.55 ms | 1.54 ms | 3.99 ms |
+| same: [`async-stm`](https://crates.io/crates/async-stm) | 0.50 ms | 2.49 ms | 4.40 ms |
+| same: one `Mutex` | 0.07 ms | 0.12 ms | 0.18 ms |
+| 256 accounts (rarely collide): `church-stm` | 1.01 ms | 0.81 ms | 0.65 ms |
+| same: `async-stm` | 0.91 ms | 0.73 ms | 1.11 ms |
+| same: one `Mutex` | 0.07 ms | 0.13 ms | 0.19 ms |
 
-An STM transaction costs **8 to 25 times** what a short critical section under a `Mutex` does, because it keeps logs and validates. It earns that back when you need what a lock cannot give:
+(One run on a machine that was doing other work: read the ratios, not the last digit.) An STM transaction costs **8 to 25 times** what a short critical section under a `Mutex` does, because it keeps logs and validates. It earns that back when you need what a lock cannot give:
 several variables changing together without ordering locks, waiting on a condition without polling (`retry`), and composing two operations into one (`or_else`). It is for the control
 state of a program (admission, queues, state machines), **not** for a hot inner loop. Commits lock only the variables they write, so transactions on different variables run in parallel;
 a commit never waits for a lock (it spins briefly, then runs again), so commits cannot deadlock. A transaction that stops waiting (woken, finished, or dropped by a cancelled
@@ -117,12 +123,21 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 // outcome.result, outcome.completed, outcome.compensated, outcome.compensation_failures
 ```
 
+Each has an example to run: `cargo run -p church-resilience --example policies`, `-p church-schedule --example backoff`, `-p church-saga --example checkout`
+(and `-p church-stm --example basic`). In a `tower` stack (`axum`, `tonic`, `hyper`) the same chain is one layer, with the `tower` feature:
+
+```rust
+let service = tower::ServiceBuilder::new()
+    .layer(church_resilience::PolicyLayer::new(policy))
+    .service(client);
+```
+
 Each crate's README has the full list of what it holds: [stm](crates/church-stm), [resilience](crates/church-resilience), [schedule](crates/church-schedule),
 [saga](crates/church-saga).
 
 ## How it is checked
 
-- **Tests:** unit, integration and doc tests for every crate; the patterns are driven with a hand-moved clock (`ManualClock`) or paused tokio time, so no test sleeps
+- **Tests:** unit, integration and doc tests for every crate (the examples in the crate READMEs are doc tests, so they compile and run); the patterns are driven with a hand-moved clock (`ManualClock`) or paused tokio time, so no test sleeps
   to make time pass and the timing assertions are exact.
 - **Coverage:** about **98 % of lines and 99 % of functions** (`cargo llvm-cov`); `just coverage-check` fails below 95 %. The few uncovered lines are branches that cannot be reached
   by construction (a variable of the wrong type under one id).
@@ -131,7 +146,9 @@ Each crate's README has the full list of what it holds: [stm](crates/church-stm)
   outlives its half-open round, a cancelled cache load) each have a test that fails on the code before the fix.
 - **Gate:** formatting, clippy with `-D warnings` and the `unwrap`/`missing_docs` lints, rustdoc with warnings as errors, unused dependencies, `cargo audit` and `cargo deny`, on GitHub
   and Gitea.
-- **Not measured:** the resilience patterns have no benchmark; the STM benchmark is one workload on one machine. The distributed limiter and breaker are tested against the
+- **Measured, a little:** the STM benchmark is one workload on one machine; the resilience benchmark is the fixed cost of one uncontended call through each pattern (0.1 to
+  0.5 µs, about 1 µs for a chain of four; [numbers](crates/church-resilience/README.md)), not behaviour under load.
+- **Not tested against the real thing:** the distributed limiter and breaker are tested against the
   in-memory store and against strings in the Kotlin format, not against Redis or a running Kotlin service.
 
 Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [`docs/arrow-map.md`](docs/arrow-map.md).
@@ -141,6 +158,11 @@ Design notes, including how this relates to Arrow's STM and to the Kotlin kit: [
 ```sh
 just              # list tasks
 just check-all    # the quality gate: fmt, clippy, tests, versions, nu tests
+just coverage-check   # line coverage, fails below 95 % (cargo-llvm-cov)
+just loom         # the STM core under every interleaving
+just features     # every feature on its own (cargo-hack)
+cargo bench -p church-stm            # transfers against a Mutex and async-stm
+cargo bench -p church-resilience     # the cost of one call through each pattern
 just fuzz-all     # every cargo-fuzz target (nightly)
 just audit deny   # supply chain
 just update-deps  # cargo update (+ fuzz/) → gate → commit → push

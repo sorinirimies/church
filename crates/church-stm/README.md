@@ -1,6 +1,6 @@
 # church-stm
 
-```
+```sh
 cargo add church-stm
 ```
 

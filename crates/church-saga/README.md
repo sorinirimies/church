@@ -1,6 +1,6 @@
 # church-saga
 
-```
+```sh
 cargo add church-saga
 ```
 
@@ -21,6 +21,8 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 # async fn reserve(_: u32) -> Result<u64, String> { Ok(1) } async fn release(_: u64) -> Result<(), String> { Ok(()) }
 # async fn charge(_: u64) -> Result<u64, String> { Ok(1) } async fn refund(_: u64) -> Result<(), String> { Ok(()) } async fn ship(_: u64) -> Result<(), String> { Ok(()) }
 ```
+
+`cargo run -p church-saga --example checkout` runs it both ways.
 
 **Typed:** each step receives the output of the one before it, and the saga returns the last step's output, so a mismatch is a compile error. (The Kotlin original passes results
 as `Any` and casts.) A compensation receives what its step produced, so the id to release is the one the step returned.

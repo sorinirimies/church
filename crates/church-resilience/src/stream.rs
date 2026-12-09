@@ -17,6 +17,9 @@ impl Drop for Guard {
 /// Run `make()`'s stream under `policy` and yield its items. If the policy turns the call away, or the stream yields an error (which the policy counts as the operation's failure),
 /// the stream yields that as its last item, `Err(Rejected::..)`, and ends. If the consumer drops the stream early, the upstream stops and that is not a failure.
 ///
+/// A policy that runs the operation again (a retry, a hedge) subscribes again with `make()`, and the items of every subscription are yielded: the consumer sees the
+/// first items twice. To continue a stream after an error use `church_schedule::retry_stream`; here, prefer breakers, limiters and bulkheads.
+///
 /// Items are passed one at a time (the producer waits for the consumer), so a slow consumer holds a bulkhead slot for as long as it takes. Needs a tokio runtime, and the policy
 /// must be `Clone` (every policy of this crate is, and clones share state).
 pub fn through_policy<P, T, E, S, M>(

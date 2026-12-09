@@ -43,7 +43,7 @@ are model-checked with loom.
 | Circuit breaker | yes | two more (sliding window, distributed) | `failsafe`, `tower-resilience` (no STM, not composable with each other) | **`church-resilience`** (done: consecutive, sliding window, distributed) |
 | Bulkhead, rate limiter, adaptive limiter, time limiter | no | yes | `tower` has some limits; no adaptive limiter | **`church-resilience`** (done) |
 | Hedging, failover, retry budget, cache | no | yes | scattered crates | **`church-resilience`** (done) |
-| `Policy` composition | no | yes | `tower::Layer` is the same idea | **`church-resilience`**'s own `Policy` trait (`a.then(b)`); a `tower::Layer` adapter is not written |
+| `Policy` composition | no | yes | `tower::Layer` is the same idea | **`church-resilience`**'s own `Policy` trait (`a.then(b)`), and `PolicyLayer` (feature `tower`) puts a policy into a `tower` stack |
 | Schedule (retry and repeat as an algebra) | yes | uses it | `backon`, `tokio-retry` (no algebra) | **`church-schedule`** (done) |
 | Saga | yes | yes | nothing mainstream | **`church-saga`** (done) |
 | Either, Option, Raise, NonEmptyList | yes | | `Result`, `Option`, `?`, `itertools` | **skip**: Rust has them |
@@ -57,16 +57,17 @@ are model-checked with loom.
 Built: `church-stm` (per-variable commit, the containers, the helpers), `church-resilience` (every pattern of the kit, on its own `Policy` trait), `church-schedule` and
 `church-saga`.
 
+Since then: a `tower::Layer` adapter (`PolicyLayer`), every pattern with settings in the TOML configuration, and a benchmark of the fixed cost of a call through each pattern.
+
 Left, in the order I would take them:
 
-1. A `tower::Layer` adapter for `Policy`, so the patterns compose with the ecosystem.
-2. `TMap` over a persistent map with one variable per key, and a two-list `TQueue`, if a user outgrows the buckets and the copy on write.
-3. Retry, hedge, the sliding-window breaker and the adaptive limiter in the TOML configuration (it reads consecutive breakers, bulkheads, rate and time limiters).
-4. A benchmark of the resilience patterns.
+1. `TMap` over a persistent map with one variable per key, and a two-list `TQueue`, if a user outgrows the buckets and the copy on write.
+2. A benchmark of the patterns under contention (many callers on one bulkhead or breaker), which is where the STM's retries would show.
+3. A `SharedStateStore` for Redis, tested against a server and against the Kotlin kit's values.
 
 ## What this does not settle
 
-- The STM has one benchmark (transfers between accounts, against `async-stm` and a `Mutex`, in the root README); the resilience patterns have none.
+- The STM has one benchmark (transfers between accounts, against `async-stm` and a `Mutex`, in the root README); the resilience patterns have one, of an uncontended call.
 - The Kotlin tests were not read in full; the Rust ports match the function lists and the code shown, and may differ in edge cases. Where the Rust side decides an edge on its
   own (a stale half-open trial, callers racing for the last bulkhead slot, a waiting rate limiter's statistics) the crate README says so.
 - Arrow's identity comparison is cheaper than a version check per read; whether that shows up in practice is a measurement to take.

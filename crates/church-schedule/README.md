@@ -1,6 +1,6 @@
 # church-schedule
 
-```
+```sh
 cargo add church-schedule
 ```
 
@@ -12,6 +12,7 @@ retry and repeat functions of [arrow-resilience-kit](https://github.com/soriniri
 use church_schedule::{Schedule, retry};
 use std::time::Duration;
 
+# async fn demo() {
 // exponential from 200 ms, each wait spread by 10 %, capped at 30 s, at most 5 retries
 let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
     .capped(Duration::from_secs(30))
@@ -19,7 +20,11 @@ let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
     .take(5);
 
 let reply = retry(&schedule, || async { fetch().await }).await;
+# }
+# async fn fetch() -> Result<String, std::io::Error> { Ok(String::new()) }
 ```
+
+`cargo run -p church-schedule --example backoff` prints what each schedule says.
 
 | Schedule | Delays |
 |---|---|
