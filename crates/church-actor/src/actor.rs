@@ -1,14 +1,18 @@
 //! Actors: a task that owns some state and handles one message at a time from a bounded mailbox, an [`Addr`] to send to it, `ask` for a reply, and supervision.
 //!
-//! The mailbox is a transactional bounded queue (`church_stm::TBQueue`): sending to a full mailbox waits for room (back-pressure) without a lock held across an await,
-//! and closing the mailbox and sending to it are decided in one transaction, so a message is either queued before the close or refused, never lost in between.
+//! The mailbox is a bounded channel (tokio's `mpsc`): sending to a full mailbox waits for room (back-pressure), and a message is either queued before the mailbox
+//! closes, and then handled, or handed back to its sender; never lost in between. A mailbox is a plain queue with one reader, which a channel does several times
+//! faster than transactional memory (measured: `benches/throughput.rs`); the transactions are where state must change together, in the node's books.
+//!
+//! An actor is **one task**: a crash is caught in place, so a thousand actors are a thousand tasks and a thousand mailboxes, nothing more.
 
-use church_stm::{TBQueue, TVar, atomically, atomically_blocking, check};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Something that handles messages one at a time and keeps state between them.
 pub trait Actor: Send + 'static {
@@ -47,19 +51,11 @@ impl<M: Send + 'static> Context<M> {
     }
 }
 
-/// A message that can be taken out exactly once: the queue holds clones of the `Arc`, the receiver takes the message.
-struct Cell<M>(Mutex<Option<M>>);
-
-impl<M> Cell<M> {
-    fn take(&self) -> Option<M> {
-        // a panic elsewhere cannot leave an Option half written
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
-    }
-}
-
-struct Shared<M> {
-    queue: TBQueue<Arc<Cell<M>>>,
-    closed: TVar<bool>,
+struct Shared {
+    /// Set by `close`; the actor's task then closes the channel, so what is queued is still handled.
+    closed: AtomicBool,
+    /// Wakes the actor's task when it is idle and the mailbox is closed.
+    closing: Notify,
     sent: AtomicU64,
     handled: AtomicU64,
     crashes: AtomicU64,
@@ -120,6 +116,12 @@ impl std::error::Error for AskError {}
 pub struct Reply<R>(oneshot::Sender<R>);
 
 impl<R> Reply<R> {
+    /// A reply and the place its answer arrives.
+    pub(crate) fn channel() -> (Self, oneshot::Receiver<R>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(tx), rx)
+    }
+
     /// Answer. `false` when the asker is no longer waiting.
     pub fn send(self, value: R) -> bool {
         self.0.send(value).is_ok()
@@ -128,12 +130,14 @@ impl<R> Reply<R> {
 
 /// The address of an actor. Cheap to clone; clones are the same mailbox.
 pub struct Addr<M> {
-    shared: Arc<Shared<M>>,
+    tx: mpsc::Sender<M>,
+    shared: Arc<Shared>,
 }
 
 impl<M> Clone for Addr<M> {
     fn clone(&self) -> Self {
         Self {
+            tx: self.tx.clone(),
             shared: Arc::clone(&self.shared),
         }
     }
@@ -149,16 +153,19 @@ impl<M> std::fmt::Debug for Addr<M> {
 }
 
 impl<M: Send + 'static> Addr<M> {
-    fn new(capacity: usize) -> Self {
-        Self {
+    fn new(capacity: usize) -> (Self, mpsc::Receiver<M>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let addr = Self {
+            tx,
             shared: Arc::new(Shared {
-                queue: TBQueue::new(capacity.max(1)),
-                closed: TVar::new(false),
+                closed: AtomicBool::new(false),
+                closing: Notify::new(),
                 sent: AtomicU64::new(0),
                 handled: AtomicU64::new(0),
                 crashes: AtomicU64::new(0),
             }),
-        }
+        };
+        (addr, rx)
     }
 
     /// Send, waiting for room if the mailbox is full.
@@ -167,90 +174,66 @@ impl<M: Send + 'static> Addr<M> {
     ///
     /// [`SendError::Closed`] with the message when the mailbox is closed.
     pub async fn send(&self, message: M) -> Result<(), SendError<M>> {
-        let cell = Arc::new(Cell(Mutex::new(Some(message))));
-        let s = &self.shared;
-        let accepted = atomically(|tx| {
-            if tx.read(&s.closed)? {
-                return Ok(false);
+        if self.is_closed() {
+            return Err(SendError::Closed(message));
+        }
+        // a close that comes now either finds this message queued (and it is handled) or makes the send fail with the message
+        match self.tx.send(message).await {
+            Ok(()) => {
+                self.shared.sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
             }
-            s.queue.push(tx, Arc::clone(&cell))?;
-            Ok(true)
-        })
-        .await;
-        if accepted {
-            s.sent.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        } else {
-            Err(SendError::Closed(Self::reclaim(&cell)))
+            Err(refused) => Err(SendError::Closed(refused.0)),
         }
     }
 
-    /// Send without waiting: refused when the mailbox is full or closed. Never blocks for longer than a transaction takes.
+    /// Send without waiting: refused when the mailbox is full or closed.
     ///
     /// # Errors
     ///
     /// [`SendError::Full`] or [`SendError::Closed`], with the message.
     pub fn try_send(&self, message: M) -> Result<(), SendError<M>> {
-        let cell = Arc::new(Cell(Mutex::new(Some(message))));
-        let s = &self.shared;
-        // 0 = queued, 1 = closed, 2 = full
-        let outcome = atomically_blocking(|tx| {
-            if tx.read(&s.closed)? {
-                return Ok(1u8);
-            }
-            Ok(if s.queue.try_push(tx, Arc::clone(&cell))? {
-                0
-            } else {
-                2
-            })
-        });
-        match outcome {
-            0 => {
-                s.sent.fetch_add(1, Ordering::Relaxed);
+        if self.is_closed() {
+            return Err(SendError::Closed(message));
+        }
+        match self.tx.try_send(message) {
+            Ok(()) => {
+                self.shared.sent.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            1 => Err(SendError::Closed(Self::reclaim(&cell))),
-            _ => Err(SendError::Full(Self::reclaim(&cell))),
+            Err(TrySendError::Full(m)) => Err(SendError::Full(m)),
+            Err(TrySendError::Closed(m)) => Err(SendError::Closed(m)),
         }
-    }
-
-    /// The message of a cell that was never queued. It always holds one: only the receiver takes it, and only from a queued cell.
-    fn reclaim(cell: &Cell<M>) -> M {
-        cell.take()
-            .expect("a message that was not queued is still in its cell")
     }
 
     /// Send a question made by `make` (which is given the [`Reply`] to put in the message) and wait for the answer.
     ///
     /// # Errors
     ///
-    /// [`AskError::Closed`] if it could not be sent or the actor ended, [`AskError::NoReply`] if the actor dropped the reply.
+    /// [`AskError::Closed`] if it could not be sent, [`AskError::NoReply`] if the actor dropped the reply, crashed on the question, or ended for good with the
+    /// question still in its mailbox.
     pub async fn ask<R>(&self, make: impl FnOnce(Reply<R>) -> M) -> Result<R, AskError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(make(Reply(tx)))
-            .await
-            .map_err(|_| AskError::Closed)?;
+        let (reply, rx) = Reply::channel();
+        self.send(make(reply)).await.map_err(|_| AskError::Closed)?;
         rx.await.map_err(|_| AskError::NoReply)
     }
 
     /// Stop accepting messages. The ones already queued are still handled, then the actor stops.
     pub fn close(&self) {
-        atomically_blocking(|tx| {
-            tx.write(&self.shared.closed, true);
-            Ok(())
-        });
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.closing.notify_one();
     }
 
     /// Whether the mailbox is closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.shared.closed.read_atomic()
+        self.shared.closed.load(Ordering::Acquire) || self.tx.is_closed()
     }
 
     /// How many messages wait in the mailbox.
     #[must_use]
     pub fn len(&self) -> usize {
-        atomically_blocking(|tx| self.shared.queue.len(tx))
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
     /// Whether no message waits.
@@ -276,32 +259,60 @@ impl<M: Send + 'static> Addr<M> {
     pub fn crashes(&self) -> u64 {
         self.shared.crashes.load(Ordering::Relaxed)
     }
+}
 
-    /// The next message, waiting for one; `None` once the mailbox is closed and empty. The queue is read before the flag, so a message sent before the close is always seen.
-    async fn recv(&self) -> Option<M> {
-        let s = &self.shared;
-        loop {
-            let cell = atomically(|tx| {
-                let first = s.queue.try_pop(tx)?;
-                if first.is_some() {
-                    return Ok(first);
-                }
-                // empty: done if closed, otherwise sleep until a push or the close
-                let closed = tx.read(&s.closed)?;
-                check(closed)?;
-                Ok(None)
-            })
-            .await;
-            match cell {
-                None => return None,
-                Some(c) => {
-                    if let Some(m) = c.take() {
-                        return Some(m);
-                    }
-                }
+/// The reading end of a mailbox, owned by the actor's task.
+struct Mailbox<M> {
+    rx: mpsc::Receiver<M>,
+    shared: Arc<Shared>,
+    /// The channel was told to take no more.
+    shut: bool,
+}
+
+impl<M> Mailbox<M> {
+    fn shut(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.rx.close();
+        self.shut = true;
+    }
+
+    /// The next message, waiting for one; `None` once the mailbox is closed and empty. What was queued before the close is still handed out.
+    async fn recv(&mut self) -> Option<M> {
+        if !self.shut && self.shared.closed.load(Ordering::Acquire) {
+            self.shut();
+        }
+        if self.shut {
+            return self.rx.recv().await;
+        }
+        tokio::select! {
+            biased;
+            m = self.rx.recv() => m,
+            () = self.shared.closing.notified() => {
+                self.shut();
+                self.rx.recv().await
             }
         }
     }
+
+    /// Close and throw away what is queued: the actor is gone for good and will handle none of it. Dropping the messages drops the [`Reply`] in each, so whoever
+    /// asked is told ([`AskError::NoReply`]) instead of waiting for ever.
+    fn abandon(&mut self) {
+        self.shut();
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+/// Run `future`, turning a panic inside it into `Err`: an actor's crash is caught in its own task, with no second task to watch it.
+async fn caught<F: Future>(future: F) -> Result<F::Output, ()> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(_) => Poll::Ready(Err(())),
+        }
+    })
+    .await
 }
 
 /// How an actor ended.
@@ -311,7 +322,7 @@ pub enum Exit {
     Stopped,
     /// It crashed more often than it was allowed to restart; the mailbox is closed.
     GaveUp,
-    /// Its task was cancelled from outside (the runtime shut down); the mailbox is closed.
+    /// Its task was cancelled from outside (the runtime shut down); the mailbox is closed and what was queued is dropped.
     Cancelled,
 }
 
@@ -359,13 +370,15 @@ impl<M: Send + 'static> ActorHandle<M> {
 }
 
 /// Start an actor with a mailbox of `capacity` messages. A crash (a panic in `handle`) ends it.
+///
+/// The actor runs until its mailbox is closed ([`ActorHandle::stop`], [`Addr::close`], [`Context::stop`]); dropping the handle or every address does not stop it.
 pub fn spawn<A: Actor>(actor: A, capacity: usize) -> ActorHandle<A::Message> {
     let mut actor = Some(actor);
     spawn_supervised(move || actor.take(), capacity, Supervision::default())
 }
 
 /// Start an actor made by `factory`, and make a new one with `factory` after each crash (up to `supervision.max_restarts`), after the restart delay. The message being
-/// handled when it crashed is lost; the others stay in the mailbox. `factory` returns `None` when it has no actor to give (then the actor ends as [`Exit::GaveUp`]).
+/// handled when it crashed is lost; the others stay in the mailbox, and are thrown away (their askers told) if the actor is given up on. `factory` returns `None` when it has no actor to give (then the actor ends as [`Exit::GaveUp`]).
 pub fn spawn_supervised<A, F>(
     mut factory: F,
     capacity: usize,
@@ -375,42 +388,43 @@ where
     A: Actor,
     F: FnMut() -> Option<A> + Send + 'static,
 {
-    let addr = Addr::<A::Message>::new(capacity);
-    let own = addr.clone();
+    let (addr, rx) = Addr::<A::Message>::new(capacity);
+    let ctx = Context {
+        myself: addr.clone(),
+    };
+    let shared = Arc::clone(&addr.shared);
     let task = tokio::spawn(async move {
+        let mut mailbox = Mailbox {
+            rx,
+            shared,
+            shut: false,
+        };
         let mut restarts = 0u32;
         loop {
             let Some(mut actor) = factory() else {
-                own.close();
+                mailbox.abandon();
                 return Exit::GaveUp;
             };
-            let ctx = Context {
-                myself: own.clone(),
-            };
-            let mailbox = own.clone();
-            let worker = tokio::spawn(async move {
+            let life = caught(async {
                 while let Some(m) = mailbox.recv().await {
                     actor.handle(m, &ctx).await;
                     mailbox.shared.handled.fetch_add(1, Ordering::Relaxed);
                 }
                 actor.stopped().await;
-            });
-            match worker.await {
-                Ok(()) => return Exit::Stopped,
-                Err(e) if e.is_panic() => {
-                    own.shared.crashes.fetch_add(1, Ordering::Relaxed);
-                    if restarts >= supervision.max_restarts {
-                        own.close();
-                        return Exit::GaveUp;
-                    }
-                    restarts += 1;
-                    tokio::time::sleep(supervision.restart_delay).await;
-                }
-                Err(_) => {
-                    own.close();
-                    return Exit::Cancelled;
-                }
+            })
+            .await;
+            if life.is_ok() {
+                return Exit::Stopped;
             }
+            // the actor's state is whatever the panic left: it is dropped, never used again
+            drop(actor);
+            mailbox.shared.crashes.fetch_add(1, Ordering::Relaxed);
+            if restarts >= supervision.max_restarts {
+                mailbox.abandon();
+                return Exit::GaveUp;
+            }
+            restarts += 1;
+            tokio::time::sleep(supervision.restart_delay).await;
         }
     });
     ActorHandle { addr, task }

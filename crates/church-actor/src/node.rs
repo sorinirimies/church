@@ -15,14 +15,14 @@
 //! whose clock went back across a restart is ignored by receivers that remember its earlier session, until its clock passes it. It is not a distributed transaction: nothing here
 //! makes two nodes agree.
 
-use crate::actor::{Addr, SendError};
+use crate::actor::{Addr, Reply, SendError};
 use crate::transport::Transport;
-use crate::wire::{Codec, Frame, Kind, NodeId};
+use crate::wire::{Codec, CodecError, Frame, Kind, NodeId};
 use church_schedule::Schedule;
 use church_stm::{TMap, atomically_blocking};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 
@@ -77,6 +77,14 @@ pub struct NodeConfig {
     pub dedupe_window: usize,
     /// Called for every message the sender gave up on.
     pub on_undelivered: Option<UndeliveredHook>,
+    /// Frames larger than this are dropped unread: a bound on what one frame can make this node allocate. Default 1 MiB.
+    pub max_frame_bytes: usize,
+    /// How many senders this node remembers (for de-duplication). A frame from a sender beyond that is refused, so a flood of made-up sender names cannot grow
+    /// the node's memory without bound. Default 4 096.
+    pub max_senders: usize,
+    /// When set, frames from any other node are dropped. A name on the wire proves nothing by itself: on a network you do not fully trust, wrap the transport in
+    /// `Authenticated` (feature `auth`) as well.
+    pub accept_from: Option<Arc<HashSet<NodeId>>>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -84,6 +92,9 @@ impl std::fmt::Debug for NodeConfig {
         f.debug_struct("NodeConfig")
             .field("max_outstanding", &self.max_outstanding)
             .field("dedupe_window", &self.dedupe_window)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_senders", &self.max_senders)
+            .field("accept_from", &self.accept_from)
             .finish_non_exhaustive()
     }
 }
@@ -97,6 +108,9 @@ impl Default for NodeConfig {
             max_outstanding: 1024,
             dedupe_window: 4096,
             on_undelivered: None,
+            max_frame_bytes: 1 << 20,
+            max_senders: 4096,
+            accept_from: None,
         }
     }
 }
@@ -122,6 +136,8 @@ pub struct NodeStats {
     pub backpressure: u64,
     /// Frames of a session older than the one already seen from that sender (ignored).
     pub stale: u64,
+    /// Frames dropped by a limit: too large, from a node not in [`NodeConfig::accept_from`], or from one sender more than [`NodeConfig::max_senders`].
+    pub refused: u64,
     /// Messages that arrived but did not decode (acknowledged and dropped).
     pub undecodable: u64,
     /// Bytes received that were not a frame.
@@ -141,6 +157,7 @@ struct Counters {
     unrouted: AtomicU64,
     backpressure: AtomicU64,
     stale: AtomicU64,
+    refused: AtomicU64,
     undecodable: AtomicU64,
     bad_frames: AtomicU64,
     transport_errors: AtomicU64,
@@ -158,7 +175,20 @@ enum Delivery {
     Undecodable,
 }
 
-type Route = Arc<dyn Fn(&[u8]) -> Delivery + Send + Sync>;
+/// What an exposed name does with a message: who sent it, and its bytes.
+type Route = Arc<dyn Fn(&NodeId, &[u8]) -> Delivery + Send + Sync>;
+
+/// The name answers to remote questions are sent to. Not a name an actor can be exposed under by accident.
+const REPLY_ROUTE: &str = "\u{0}reply";
+
+/// Where a remote question stands.
+#[derive(Clone)]
+enum Answered {
+    Waiting,
+    Reply(Arc<[u8]>),
+    /// The actor took the question and dropped the reply.
+    NoReply,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -177,14 +207,22 @@ struct Pending {
 struct Outgoing {
     /// The number of the next message to that node.
     next: u64,
-    /// The numbers still being delivered.
-    open: BTreeSet<u64>,
+    /// The numbers that are finished (acknowledged or given up on): a run from 1, and the few beyond it. Acknowledgements mostly come in order, so this
+    /// stays a number and a nearly empty set however many messages are in flight.
+    done: Seen,
 }
 
 impl Outgoing {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            done: Seen::new(0),
+        }
+    }
+
     /// The lowest number still being delivered: every lower one is finished.
     fn low(&self) -> u64 {
-        self.open.first().copied().unwrap_or(self.next)
+        self.done.floor + 1
     }
 }
 
@@ -249,6 +287,9 @@ struct Inner<T> {
     outbox: TMap<(NodeId, u64), Pending>,
     routes: TMap<String, Route>,
     seen: TMap<NodeId, Seen>,
+    /// The remote questions waiting for their answer, by the number each was sent with.
+    asks: TMap<u64, Arc<watch::Sender<Answered>>>,
+    next_ask: AtomicU64,
     counters: Counters,
 }
 
@@ -300,6 +341,8 @@ impl<T: Transport> Node<T> {
                 outbox: TMap::new(),
                 routes: TMap::new(),
                 seen: TMap::new(),
+                asks: TMap::new(),
+                next_ask: AtomicU64::new(1),
                 counters: Counters::default(),
             }),
         }
@@ -326,6 +369,7 @@ impl<T: Transport> Node<T> {
             unrouted: get(&c.unrouted),
             backpressure: get(&c.backpressure),
             stale: get(&c.stale),
+            refused: get(&c.refused),
             undecodable: get(&c.undecodable),
             bad_frames: get(&c.bad_frames),
             transport_errors: get(&c.transport_errors),
@@ -345,7 +389,7 @@ impl<T: Transport> Node<T> {
         C: Codec<M>,
     {
         let addr = addr.clone();
-        let route: Route = Arc::new(move |bytes: &[u8]| match codec.decode(bytes) {
+        let route: Route = Arc::new(move |_: &NodeId, bytes: &[u8]| match codec.decode(bytes) {
             Err(_) => Delivery::Undecodable,
             Ok(m) => match addr.try_send(m) {
                 Ok(()) => Delivery::Delivered,
@@ -358,6 +402,138 @@ impl<T: Transport> Node<T> {
                 .routes
                 .insert(tx, name.to_string(), Arc::clone(&route))
         });
+    }
+
+    /// Make `addr` answer questions from other nodes as `name`. A question arrives as a `Q` (decoded with `question`); `make` turns it and a [`Reply`] into the actor's
+    /// message; what the actor answers is encoded with `answer` and sent back, with the same delivery guarantees as any message. A question that was sent twice is
+    /// asked once. Replaces what was exposed under that name.
+    pub fn expose_ask<M, Q, R>(
+        &self,
+        name: &str,
+        addr: &Addr<M>,
+        question: impl Codec<Q>,
+        answer: impl Codec<R>,
+        make: impl Fn(Q, Reply<R>) -> M + Send + Sync + 'static,
+    ) where
+        M: Send + 'static,
+        Q: Send + 'static,
+        R: Send + 'static,
+    {
+        let addr = addr.clone();
+        let answer = Arc::new(answer);
+        // weak: the route lives inside the node, and must not keep it alive
+        let node: Weak<Inner<T>> = Arc::downgrade(&self.inner);
+        let route: Route = Arc::new(move |from: &NodeId, bytes: &[u8]| {
+            let Some((id, body)) = bytes.split_first_chunk::<8>() else {
+                return Delivery::Undecodable;
+            };
+            let Ok(q) = question.decode(body) else {
+                return Delivery::Undecodable;
+            };
+            let (reply, answered) = Reply::channel();
+            match addr.try_send(make(q, reply)) {
+                Ok(()) => {}
+                Err(SendError::Full(_)) => return Delivery::Full,
+                Err(SendError::Closed(_)) => return Delivery::Closed,
+            }
+            let (node, answer, from, id) = (node.clone(), Arc::clone(&answer), from.clone(), *id);
+            tokio::spawn(async move {
+                let mut payload = id.to_vec();
+                match answered.await {
+                    Ok(r) => {
+                        payload.push(1);
+                        payload.extend(answer.encode(&r));
+                    }
+                    // the actor dropped the reply (or crashed): say so, the asker need not wait out its time
+                    Err(_) => payload.push(0),
+                }
+                if let Some(inner) = node.upgrade() {
+                    let _ = Node { inner }.post(&from, REPLY_ROUTE, payload).await;
+                }
+            });
+            Delivery::Delivered
+        });
+        atomically_blocking(|tx| {
+            self.inner
+                .routes
+                .insert(tx, name.to_string(), Arc::clone(&route))
+        });
+    }
+
+    /// A way to ask actor `actor` of node `peer` (exposed there with [`expose_ask`](Self::expose_ask)): questions are encoded with `question`, answers decoded with `answer`.
+    #[must_use]
+    pub fn remote_ask<Q, R>(
+        &self,
+        peer: &NodeId,
+        actor: &str,
+        question: impl Codec<Q>,
+        answer: impl Codec<R>,
+    ) -> Asker<T, Q, R>
+    where
+        Q: 'static,
+        R: 'static,
+    {
+        Asker {
+            node: self.clone(),
+            peer: peer.clone(),
+            actor: actor.to_string(),
+            question: Arc::new(question),
+            answer: Arc::new(answer),
+        }
+    }
+
+    /// Number `payload` for `actor` of `peer`, put it in the outbox and start delivering it. Waits first if too many messages are outstanding.
+    async fn post(
+        &self,
+        peer: &NodeId,
+        actor: &str,
+        payload: Vec<u8>,
+    ) -> Result<watch::Receiver<Status>, RemoteError> {
+        let inner = &self.inner;
+        let permit = Arc::clone(&inner.room)
+            .acquire_owned()
+            .await
+            .map_err(|_| RemoteError::Closed)?;
+        let (status_tx, status_rx) = watch::channel(Status::InFlight);
+        let pending = Pending {
+            status: Arc::new(status_tx),
+        };
+        let peer = peer.clone();
+        // the number is taken and the message put in the outbox in one step: the numbers towards a node have no holes
+        let seq = atomically_blocking(|tx| {
+            let mut out = inner.peers.get(tx, &peer)?.unwrap_or_else(Outgoing::new);
+            let seq = out.next;
+            out.next += 1;
+            inner.peers.insert(tx, peer.clone(), out)?;
+            inner
+                .outbox
+                .insert(tx, (peer.clone(), seq), pending.clone())?;
+            Ok(seq)
+        });
+        let frame = Frame::data(inner.session, seq, actor, payload);
+        bump(&inner.counters.sent);
+        let node = self.clone();
+        tokio::spawn(async move {
+            node.deliver(peer, frame, pending).await;
+            drop(permit);
+        });
+        Ok(status_rx)
+    }
+
+    /// An answer to a question this node asked.
+    fn on_reply(&self, bytes: &[u8]) {
+        let Some((id, rest)) = bytes.split_first_chunk::<8>() else {
+            return;
+        };
+        let answer = match rest.split_first() {
+            Some((1, body)) => Answered::Reply(Arc::from(body)),
+            _ => Answered::NoReply,
+        };
+        let id = u64::from_le_bytes(*id);
+        // not there: the asker stopped waiting
+        if let Some(waiting) = atomically_blocking(|tx| self.inner.asks.remove(tx, &id)) {
+            waiting.send_replace(answer);
+        }
     }
 
     /// An address for actor `actor` of node `peer`, encoding with `codec`.
@@ -397,6 +573,16 @@ impl<T: Transport> Node<T> {
 
     async fn on_frame(&self, from: &NodeId, bytes: &[u8]) {
         let inner = &self.inner;
+        if bytes.len() > inner.config.max_frame_bytes
+            || inner
+                .config
+                .accept_from
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(from))
+        {
+            bump(&inner.counters.refused);
+            return;
+        }
         let Ok(frame) = Frame::decode(bytes) else {
             bump(&inner.counters.bad_frames);
             return;
@@ -415,7 +601,7 @@ impl<T: Transport> Node<T> {
                 return Ok(None);
             };
             inner.peers.update(tx, &key.0, |mut out| {
-                out.open.remove(&key.1);
+                out.done.mark(key.1);
                 out
             })?;
             Ok(Some(pending))
@@ -440,10 +626,19 @@ impl<T: Transport> Node<T> {
 
     async fn on_data(&self, from: &NodeId, frame: Frame) {
         let inner = &self.inner;
-        let route = atomically_blocking(|tx| inner.routes.get(tx, &frame.actor));
-        let Some(route) = route else {
-            bump(&inner.counters.unrouted);
-            return;
+        let route: Route = if frame.actor == REPLY_ROUTE {
+            let node = self.clone();
+            Arc::new(move |_: &NodeId, bytes: &[u8]| {
+                node.on_reply(bytes);
+                Delivery::Delivered
+            })
+        } else {
+            let exposed = atomically_blocking(|tx| inner.routes.get(tx, &frame.actor));
+            let Some(route) = exposed else {
+                bump(&inner.counters.unrouted);
+                return;
+            };
+            route
         };
         // frames are handled one at a time (by the receiving task), so reading and writing what was seen in two steps is safe
         let known = atomically_blocking(|tx| inner.seen.get(tx, from));
@@ -454,7 +649,15 @@ impl<T: Transport> Node<T> {
                 bump(&inner.counters.stale);
                 return;
             }
-            _ => Seen::new(frame.session),
+            Some(_) => Seen::new(frame.session),
+            None => {
+                // one sender more to remember: only while there is room
+                if atomically_blocking(|tx| inner.seen.len(tx)) >= inner.config.max_senders {
+                    bump(&inner.counters.refused);
+                    return;
+                }
+                Seen::new(frame.session)
+            }
         };
         seen.finished_below(frame.low);
         let remember = |seen: &Seen| {
@@ -472,7 +675,7 @@ impl<T: Transport> Node<T> {
             bump(&inner.counters.backpressure);
             return;
         }
-        match route(&frame.payload) {
+        match route(from, &frame.payload) {
             Delivery::Delivered => bump(&inner.counters.received),
             Delivery::Undecodable => bump(&inner.counters.undecodable),
             Delivery::Full | Delivery::Closed => {
@@ -495,7 +698,7 @@ impl<T: Transport> Node<T> {
     }
 
     /// Keep sending one message until it is acknowledged or the schedule ends.
-    async fn deliver(&self, peer: NodeId, frame: Frame, pending: Pending) {
+    async fn deliver(&self, peer: NodeId, mut frame: Frame, pending: Pending) {
         let inner = &self.inner;
         let mut step = inner.config.resend.start();
         let mut status = pending.status.subscribe();
@@ -507,7 +710,8 @@ impl<T: Transport> Node<T> {
             }
             first = false;
             // each send says anew how far the sender has got, so the receiver's memory follows
-            let bytes = frame.clone().with_low(self.low(&peer)).encode();
+            frame.low = self.low(&peer);
+            let bytes = frame.encode();
             if inner.transport.send(&peer, bytes).await.is_err() {
                 bump(&inner.counters.transport_errors);
             }
@@ -632,47 +836,144 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
     }
 
     async fn send_inner(&self, message: &M) -> Result<watch::Receiver<Status>, RemoteError> {
-        let inner = &self.node.inner;
-        let permit = Arc::clone(&inner.room)
-            .acquire_owned()
+        self.node
+            .post(&self.peer, &self.actor, self.codec.encode(message))
             .await
-            .map_err(|_| RemoteError::Closed)?;
-        let payload = self.codec.encode(message);
-        let (status_tx, status_rx) = watch::channel(Status::InFlight);
-        let pending = Pending {
-            status: Arc::new(status_tx),
+    }
+}
+
+/// Why a remote question got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAskError {
+    /// This node is shut down.
+    Closed,
+    /// The question was given up on: no acknowledgement within the schedule.
+    Undelivered,
+    /// The actor took the question and dropped the reply without answering (or crashed on it).
+    NoReply,
+    /// No answer within the time allowed. The question may still be answered later; that answer is dropped.
+    TimedOut,
+    /// An answer came and did not decode.
+    Undecodable(CodecError),
+}
+
+impl std::fmt::Display for RemoteAskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the node is shut down"),
+            Self::Undelivered => f.write_str("the question was not delivered"),
+            Self::NoReply => f.write_str("the actor did not answer"),
+            Self::TimedOut => f.write_str("no answer in time"),
+            Self::Undecodable(e) => write!(f, "the answer: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteAskError {}
+
+/// A way to ask an actor on another node. Made by [`Node::remote_ask`].
+pub struct Asker<T: Transport, Q, R> {
+    node: Node<T>,
+    peer: NodeId,
+    actor: String,
+    question: Arc<dyn Codec<Q>>,
+    answer: Arc<dyn Codec<R>>,
+}
+
+impl<T: Transport, Q, R> Clone for Asker<T, Q, R> {
+    fn clone(&self) -> Self {
+        Self {
+            node: self.node.clone(),
+            peer: self.peer.clone(),
+            actor: self.actor.clone(),
+            question: Arc::clone(&self.question),
+            answer: Arc::clone(&self.answer),
+        }
+    }
+}
+
+impl<T: Transport, Q, R> std::fmt::Debug for Asker<T, Q, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Asker")
+            .field("peer", &self.peer)
+            .field("actor", &self.actor)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Takes a question out of the node's books when the asker is done with it, however that came about (an answer, an error, a drop).
+struct Forget<'a, T: Transport> {
+    node: &'a Node<T>,
+    id: u64,
+}
+
+impl<T: Transport> Drop for Forget<'_, T> {
+    fn drop(&mut self) {
+        atomically_blocking(|tx| self.node.inner.asks.remove(tx, &self.id));
+    }
+}
+
+impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
+    /// Ask `question` and wait up to `wait` for the answer. The question is delivered like any message (resent until acknowledged, asked once); so is the answer.
+    ///
+    /// # Errors
+    ///
+    /// A [`RemoteAskError`]: see its variants.
+    pub async fn ask(&self, question: &Q, wait: Duration) -> Result<R, RemoteAskError> {
+        let inner = &self.node.inner;
+        let id = inner.next_ask.fetch_add(1, Ordering::Relaxed);
+        let (answer_tx, mut answer_rx) = watch::channel(Answered::Waiting);
+        let answer_tx = Arc::new(answer_tx);
+        atomically_blocking(|tx| inner.asks.insert(tx, id, Arc::clone(&answer_tx)));
+        let _forget = Forget {
+            node: &self.node,
+            id,
         };
-        let peer = self.peer.clone();
-        // the number is taken and the message put in the outbox in one step: the numbers towards a node have no holes
-        let seq = atomically_blocking(|tx| {
-            let mut out = inner.peers.get(tx, &peer)?.unwrap_or(Outgoing {
-                next: 1,
-                open: BTreeSet::new(),
-            });
-            let seq = out.next;
-            out.next += 1;
-            out.open.insert(seq);
-            inner.peers.insert(tx, peer.clone(), out)?;
-            inner
-                .outbox
-                .insert(tx, (peer.clone(), seq), pending.clone())?;
-            Ok(seq)
-        });
-        let frame = Frame::data(inner.session, seq, &self.actor, payload);
-        bump(&inner.counters.sent);
-        let node = self.node.clone();
-        tokio::spawn(async move {
-            node.deliver(peer, frame, pending).await;
-            drop(permit);
-        });
-        Ok(status_rx)
+        let mut payload = id.to_le_bytes().to_vec();
+        payload.extend(self.question.encode(question));
+        let answered = async {
+            let mut delivery = self
+                .node
+                .post(&self.peer, &self.actor, payload)
+                .await
+                .map_err(|_| RemoteAskError::Closed)?;
+            let mut delivering = true;
+            loop {
+                let now = answer_rx.borrow_and_update().clone();
+                match now {
+                    Answered::Reply(bytes) => return Ok(bytes),
+                    Answered::NoReply => return Err(RemoteAskError::NoReply),
+                    Answered::Waiting => {}
+                }
+                tokio::select! {
+                    changed = answer_rx.changed() => {
+                        if changed.is_err() {
+                            return Err(RemoteAskError::NoReply);
+                        }
+                    }
+                    changed = delivery.changed(), if delivering => {
+                        match (changed.is_ok(), *delivery.borrow()) {
+                            (true, Status::Undelivered) => return Err(RemoteAskError::Undelivered),
+                            (true, Status::InFlight) => {}
+                            // acknowledged (or nothing more to hear): only the answer is awaited now
+                            _ => delivering = false,
+                        }
+                    }
+                }
+            }
+        };
+        let bytes = tokio::time::timeout(wait, answered)
+            .await
+            .map_err(|_| RemoteAskError::TimedOut)??;
+        self.answer
+            .decode(&bytes)
+            .map_err(RemoteAskError::Undecodable)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Outgoing, Seen};
-    use std::collections::BTreeSet;
 
     #[test]
     fn the_contiguous_run_collapses_into_the_floor() {
@@ -750,16 +1051,18 @@ mod tests {
     }
 
     #[test]
-    fn the_lowest_open_number_is_what_a_sender_reports_and_the_next_one_when_none_is_open() {
-        let mut out = Outgoing {
-            next: 1,
-            open: BTreeSet::new(),
-        };
+    fn a_sender_reports_the_first_number_that_is_not_finished() {
+        let mut out = Outgoing::new();
         assert_eq!(out.low(), 1);
-        out.open.extend([3, 5]);
         out.next = 6;
-        assert_eq!(out.low(), 3);
-        out.open.clear();
-        assert_eq!(out.low(), 6);
+        // 2 and 3 are acknowledged, 1 is still being sent
+        out.done.mark(2);
+        out.done.mark(3);
+        assert_eq!(out.low(), 1);
+        out.done.mark(1);
+        assert_eq!(out.low(), 4);
+        out.done.mark(5);
+        out.done.mark(4);
+        assert_eq!((out.low(), out.done.above.len()), (6, 0));
     }
 }

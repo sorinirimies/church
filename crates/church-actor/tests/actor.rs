@@ -311,3 +311,34 @@ fn a_send_error_prints_which_refusal_it_is_without_needing_the_message_to_be_deb
     let boxed: Box<dyn std::error::Error> = Box::new(SendError::Full(1));
     assert!(boxed.to_string().contains("full"));
 }
+
+#[tokio::test]
+async fn questions_queued_behind_a_fatal_crash_are_answered_with_an_error_not_left_waiting() {
+    // the actor is held up, then crashes for good with two questions behind the crash in its mailbox. They used to stay there for ever (the asker
+    // holds the address, the address holds the mailbox), so the askers never heard
+    let gate = Arc::new(Notify::new());
+    let h = spawn(Counter::default(), 8);
+    let a = h.addr();
+    a.send(Msg::Wait(Arc::clone(&gate))).await.unwrap();
+    a.send(Msg::Crash).await.unwrap();
+    let asks: Vec<_> = (0..2)
+        .map(|_| {
+            let a = a.clone();
+            tokio::spawn(async move { a.ask(Msg::Get).await })
+        })
+        .collect();
+    while a.len() < 3 {
+        tokio::task::yield_now().await;
+    }
+    gate.notify_one();
+    assert_eq!(h.join().await, Exit::GaveUp);
+    for ask in asks {
+        let answer = tokio::time::timeout(Duration::from_secs(5), ask)
+            .await
+            .expect("the asker hears")
+            .unwrap();
+        assert_eq!(answer, Err(AskError::NoReply));
+    }
+    assert!(a.is_empty() && a.is_closed());
+    assert_eq!(a.ask(Msg::Get).await, Err(AskError::Closed));
+}

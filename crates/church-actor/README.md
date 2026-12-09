@@ -1,6 +1,6 @@
 # church-actor
 
-Actors on software transactional memory, and message passing between nodes.
+Actors, and message passing between nodes: reliable, bounded, and authenticated when you ask for it.
 
 ```toml
 [dependencies]
@@ -10,8 +10,8 @@ church-actor = "0.1"
 ## Actors on one machine
 
 An actor owns its state and handles **one message at a time** from a bounded mailbox, so its state needs no lock. Sending to a full mailbox waits for room (back-pressure);
-closing the mailbox lets what is queued finish. The mailbox is a transactional queue ([`church-stm`](../church-stm)), so closing and sending are decided together and a message is
-either queued before the close or handed back, never lost in between.
+closing the mailbox lets what is queued finish, and a message is either queued before the close (and handled) or handed back, never lost in between. An actor is **one task**
+and its mailbox a channel; the transactional memory ([`church-stm`](../church-stm)) is in the node's books, where several things must change together.
 
 ```rust
 use church_actor::{Actor, Context, Reply, spawn};
@@ -41,7 +41,8 @@ assert_eq!(addr.ask(Msg::Total).await, Ok(5));
 ```
 
 `try_send` refuses instead of waiting and hands the message back. `spawn_supervised` starts a new actor (from a factory) after a crash, up to a limit, after a delay; the message
-that was being handled is lost, the others stay queued.
+that was being handled is lost, the others stay queued. When an actor is given up on, what is still queued is dropped and whoever asked is told (`AskError::NoReply`)
+instead of waiting for ever.
 
 ## Actors on other machines
 
@@ -62,6 +63,31 @@ transport is one `impl Transport`.
   message is slow and `dedupe_window` later ones are already held, the receiver takes no more from that sender (unacknowledged, so they are resent) until the slow one arrives or
   is given up on. It never guesses that a number it has not seen was seen.
 - A full mailbox is **not acknowledged**: the sender backs off and retries, so back-pressure crosses the network. `max_outstanding` bounds what a sender keeps in flight.
+
+**Questions across nodes.** `node.expose_ask("square", &addr, question_codec, answer_codec, Msg::Square)` on one side, `node.remote_ask(&peer, "square", ..)` and
+`asker.ask(&7, Duration::from_secs(2)).await` on the other. The question and the answer both travel with the guarantees above: resent until acknowledged, asked once. Every way
+it can fail has its own error: `Undelivered`, `NoReply` (the actor dropped the reply or crashed on it; told at once), `TimedOut`, `Undecodable`.
+
+**What a peer can make a node hold is bounded.** A frame larger than `max_frame_bytes` (1 MiB) is dropped unread; at most `max_senders` (4 096) senders are remembered, so made-up
+sender names cannot grow memory; per sender at most `dedupe_window` numbers; `accept_from` drops frames from any node not on a list.
+
+**Who is speaking.** A name on the wire proves nothing by itself. With the `auth` feature, `Authenticated::new(transport, &me, key)` wraps any transport: every frame carries an
+HMAC-SHA256 tag over sender, receiver and content, and a frame without a valid one is dropped and counted. That stops forged messages, forged acknowledgements, altered frames and
+frames redirected to another node. It is one key for the fleet (any holder can speak in any name), it does not encrypt (use TLS on the transport), and a receiver that has
+restarted cannot tell a replayed old frame from a new one.
+
+**What it costs** (`cargo bench -p church-actor`, medians, one machine under other load):
+
+| 10 000 messages | time | per message |
+|---|---|---|
+| into one actor, 1 sender | 1.2 ms | 0.12 µs |
+| the same through a bare tokio `mpsc` | 0.73 ms | 0.07 µs |
+| into one actor, 8 senders | 2.1 ms | 0.21 µs |
+| the same through a bare tokio `mpsc` | 1.5 ms | 0.15 µs |
+| between two nodes, in-memory network (numbered, acknowledged, de-duplicated) | 63 ms | 6.3 µs |
+
+A local `ask` round trip is about 9 µs (a task wake-up each way). The mailbox was a transactional queue at first: 5 times slower with one sender and 18 times with eight,
+which is why it is a channel now. Between nodes the cost is the bookkeeping (a task and four small transactions per message); a real network costs more than that.
 
 **What is not promised:** ordering while frames are lost (a message can overtake one that is being resent); survival of a *sender* restart (the outbox is in memory); that a message reported
 undelivered did not arrive (only that no acknowledgement did); and it is

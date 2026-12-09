@@ -1,10 +1,14 @@
 //! Actors on software transactional memory, and message passing between nodes.
 //!
 //! - **Actors** ([`spawn`], [`Actor`], [`Addr`]): state owned by one task, a bounded mailbox, [`Addr::ask`], and supervision that restarts a crashed actor. Nothing you write holds a
-//!   lock: an actor handles one message at a time, and the mailbox is transactional memory (`church-stm`).
+//!   lock: an actor handles one message at a time from a channel, and is one task.
+//! - **Questions across nodes** ([`Node::expose_ask`], [`Asker`]): ask an actor on another machine and get its answer, with the same delivery guarantees.
 //! - **Nodes** ([`Node`], [`Remote`], [`Transport`]): an actor on another machine is a [`Remote`] you `send` to. Delivery is **at-least-once with de-duplication** (acknowledgements,
 //!   resends on a [schedule](church_schedule::Schedule), the receiver remembers what it has seen), so a lost or repeated frame still reaches the actor once. It is not a distributed
 //!   transaction and does not order messages while frames are lost; see [`node`] for exactly what is and is not promised.
+//! - **Limits and trust**: a node bounds what a peer can make it hold ([`NodeConfig::max_frame_bytes`], [`NodeConfig::max_senders`], [`NodeConfig::dedupe_window`]) and can
+//!   refuse nodes it does not know ([`NodeConfig::accept_from`]). A name on the wire proves nothing: behind the `auth` feature, `Authenticated` wraps any transport so that
+//!   only holders of a shared key can make a frame this node will read.
 //! - **Transports**: [`MemoryNetwork`] (in one process, with injectable loss, duplication and partitions) and, behind the `mqtt` feature, MQTT.
 
 // `Actor::handle` and `Transport` return `impl Future + Send` so an implementor's `async fn` must be `Send`: that is the point, and clippy would prefer `async fn` in the trait.
@@ -14,6 +18,8 @@
 )]
 
 mod actor;
+#[cfg(feature = "auth")]
+mod auth;
 #[cfg(feature = "mqtt")]
 mod mqtt;
 pub mod node;
@@ -24,11 +30,13 @@ pub use actor::{
     Actor, ActorHandle, Addr, AskError, Context, Exit, Reply, SendError, Supervision, spawn,
     spawn_supervised,
 };
+#[cfg(feature = "auth")]
+pub use auth::Authenticated;
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};
 pub use node::{
-    Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteError, Undelivered,
-    UndeliveredHook,
+    Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteAskError,
+    RemoteError, Undelivered, UndeliveredHook,
 };
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};

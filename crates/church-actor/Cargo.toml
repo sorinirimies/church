@@ -1,6 +1,6 @@
 [package]
 name = "church-actor"
-description = "Actors on software transactional memory: a bounded mailbox, ask, supervision, and message passing between nodes with at-least-once delivery, acknowledgements and de-duplication over any transport"
+description = "Actors and message passing between nodes: a bounded mailbox, ask (local and remote), supervision, at-least-once delivery with acknowledgements and de-duplication over any transport, bounded memory per peer and authenticated frames"
 readme = "README.md"
 documentation = "https://docs.rs/church-actor"
 keywords = ["actor", "mailbox", "stm", "messaging", "async"]
@@ -21,14 +21,23 @@ church-stm = { workspace = true }
 church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 rumqttc = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [features]
 # `MqttTransport`: nodes talk through an MQTT broker (rumqttc, plain TCP).
 mqtt = ["dep:rumqttc"]
+# `Authenticated`: every frame carries an HMAC-SHA256 tag under a shared key; frames without a valid one are dropped.
+auth = ["dep:hmac", "dep:sha2"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }
+
+[[bench]]
+name = "throughput"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true
