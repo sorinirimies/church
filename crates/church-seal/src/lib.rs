@@ -1,6 +1,6 @@
 //! A secure channel between named peers: you give it bytes for a peer and get sealed bytes to send; you give it bytes that arrived and get the message
-//! back, or a handshake reply to send. It does no input or output and reads no clock, so it works over anything that moves bytes: MQTT, UDP, a socket,
-//! a file.
+//! back, or a handshake reply to send. It does no input or output, reads no clock and draws its random numbers from a generator you can give it, so it
+//! works over anything that moves bytes (MQTT, UDP, a socket, a file) and in a simulation.
 //!
 //! ```
 //! use church_seal::{Channel, Identity};
@@ -36,20 +36,26 @@
 //!
 //! # What it gives
 //!
-//! - **Secrecy and integrity** of every message (XChaCha20-Poly1305).
+//! - **Secrecy and integrity** of every message (ChaCha20-Poly1305, a key per message).
 //! - **Identities.** A peer speaks only in its own name, and only to peers that trust its public identity.
-//! - **Post-quantum, hybrid.** An [`Identity`] is an X25519 key and an ML-KEM-768 key (FIPS 203). The key of a pair of peers needs both: breaking X25519 (a
+//! - **Post-quantum, hybrid.** An [`Identity`] is an X25519 key and an ML-KEM-768 key (FIPS 203). The keys of a pair need both: breaking X25519 (a
 //!   quantum computer, also a future one fed traffic recorded today) is not enough, and neither is a flaw in ML-KEM.
 //! - **Forward secrecy, per message.** Every message has a key of its own, derived from the one before and then forgotten, and the secrets of the handshake are
 //!   thrown away once it has done its work. Someone who takes over a running peer, identities and memory and all, cannot read what was sent before.
 //! - **No replays.** A message is opened once. A message recorded earlier is useless, also against a peer that has restarted.
-//! - **Loss, repeats and reordering are expected.** A message that arrives late is opened if it is among the last [`SKIPPED`] that were jumped over; a peer that
-//!   restarts is reached again without anyone doing anything.
+//! - **Loss, repeats and reordering are expected.** A message that arrives late is opened if it is among the last [`Settings::max_skipped`] that were jumped
+//!   over; a peer that restarts is reached again without anyone doing anything.
+//! - **Cheap to refuse.** A frame says which keys and which number it is under, with a tag of its own: junk is refused with one hash before any key is derived.
+//! - **Proof of possession.** [`PublicIdentity::challenge`] and [`Identity::prove`]: a question only the holder of both secret keys can answer, for a server
+//!   that must know who it is talking to before it keeps any state.
 //!
 //! # What it does not
 //!
 //! - **Recovery after a break-in.** Someone who copies a peer's memory can read what that peer receives from then on, until the pair makes new keys
-//!   ([`Channel::trust`] again, or a restart).
+//!   ([`Channel::rekey`], [`Channel::expire`], or a restart). Call `rekey` on a timer ([`Channel::key_age_ms`]) to bound how long that lasts.
+//! - **Post-quantum hellos without a pre-shared key.** A hello carries a tag keyed from the X25519 agreement of the two identities. Someone who can break X25519
+//!   could forge hellos: not read or forge messages (the keys need the ML-KEM secrets too), but make a peer do a handshake for nothing. With a key the two share
+//!   ([`Channel::trust_with_psk`]) the hellos are safe from that too.
 //! - **Delivery.** A message that could not be sealed yet, or was refused on arrival, is yours to send again.
 //! - **Hiding who talks to whom, or how much.**
 //! - **Groups.** It is between two peers; one message for many readers needs a key per reader.
@@ -57,16 +63,25 @@
 //!
 //! # On the wire
 //!
-//! Three hellos (about 9 kB together) the first time two peers talk; after that [`OVERHEAD`] bytes on top of each message.
+//! Three hellos and a short confirmation (about 9 kB together) the first time two peers talk, and again on a [`Channel::rekey`]; after that [`OVERHEAD`] bytes
+//! on top of each message.
 
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload, rand_core::RngCore};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
+use rand_core::{CryptoRng, CryptoRngCore, OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
+
+/// The random-number traits a generator for [`Channel::with`] and [`Identity::generate_with`] implements (`rand_core` 0.6), so you need not match the
+/// version yourself.
+pub use rand_core;
 
 type Dk = <MlKem768 as KemCore>::DecapsulationKey;
 type Ek = <MlKem768 as KemCore>::EncapsulationKey;
@@ -78,26 +93,52 @@ const CT_LEN: usize = 1088;
 const OFFER: usize = CT_LEN + 32 + EK_LEN;
 const HELLO: u8 = 1;
 const DATA: u8 = 2;
-const KID: usize = 16;
-const NONCE: usize = 24;
+/// "I have the keys you made with me": sent once a handshake is done on this side, so the other side starts using them.
+const CONFIRM: u8 = 3;
+/// The bytes of a hash that names an offer.
+const HASH: usize = 16;
+/// The bytes that name a pair's keys on the wire.
+const KEY_ID: usize = 8;
 const TAG: usize = 16;
+/// A data frame's header: its kind, the keys it is under, its number.
+const HEADER: usize = 1 + KEY_ID + 8;
 /// Offers of a peer kept at a time (the one in use, and newer ones not yet proven by a message).
 const OFFERS: usize = 4;
-/// A frame that cannot be opened is answered with a hello at most this often per peer (milliseconds): a restarted peer gets its answer, a flood of junk
-/// gets one.
-const HELLO_AGAIN_MS: u64 = 250;
 
-/// The bytes a sealed message is longer than the message: a kind, the key's name, the message's number, a nonce, a tag over those, and the tag of the
-/// message.
-pub const OVERHEAD: usize = 1 + KID + 8 + NONCE + TAG + TAG;
+/// The bytes a sealed message is longer than the message: a header (kind, keys, number), a tag over the header, and the tag of the message.
+pub const OVERHEAD: usize = HEADER + TAG + TAG;
 
-/// How many message keys are kept for messages that were jumped over (lost, or still on their way), per peer. A message older than that cannot be
-/// opened any more: send it again.
-pub const SKIPPED: usize = 256;
+/// The length of a challenge made by [`PublicIdentity::challenge`].
+pub const CHALLENGE_LEN: usize = 32 + CT_LEN;
 
-/// The furthest a message may be ahead of the last one opened. Beyond it the two peers make new keys instead of deriving that many (which would let
-/// one frame cost a second of work).
-pub const MAX_JUMP: u64 = 1 << 16;
+/// How a [`Channel`] behaves where there is a choice to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// How many message keys are kept, per peer, for messages that were jumped over (lost, or still on their way). A message older than that cannot be
+    /// opened any more. 32 bytes each. Default 256; a VPN whose traffic moves between a direct path and a relay wants a few thousand.
+    pub max_skipped: usize,
+    /// The furthest a message may be ahead of the last one opened. Beyond it the two peers make new keys instead of deriving that many (which would let one
+    /// frame cost a lot of work). Default 65 536.
+    pub max_jump: u64,
+    /// Whether a data frame under keys this peer does not have is answered with a hello (about 3.4 kB). That is how a peer that restarted is reached again
+    /// without anyone doing anything. **Turn it off on a network where the sender's address can be forged** (UDP): there a small frame with a forged source
+    /// makes this peer send a large reply to whoever was named. Then make new keys another way: [`Channel::rekey`] when the transport says the peer is back.
+    /// Default on.
+    pub answer_unknown_keys: bool,
+    /// The least time between two hellos sent in answer to unreadable frames from one peer. Default 250 ms.
+    pub hello_again_ms: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_skipped: 256,
+            max_jump: 1 << 16,
+            answer_unknown_keys: true,
+            hello_again_ms: 250,
+        }
+    }
+}
 
 /// A peer's secret identity: an X25519 key and an ML-KEM-768 key, both made from 96 secret bytes. Keep those bytes like a private key.
 pub struct Identity {
@@ -117,9 +158,9 @@ impl std::fmt::Debug for Identity {
 }
 
 impl Drop for Identity {
-    /// Overwrite the seed (best effort: the compiler may keep copies it made).
+    /// Overwrite the seed (the keys made from it are overwritten by their own types).
     fn drop(&mut self) {
-        self.seed.fill(0);
+        self.seed.zeroize();
     }
 }
 
@@ -127,9 +168,16 @@ impl Identity {
     /// A new identity from the system's random numbers.
     #[must_use]
     pub fn generate() -> Self {
+        Self::generate_with(&mut OsRng)
+    }
+
+    /// A new identity from `rng`: a seeded generator gives the same identity every time, for tests and simulations.
+    pub fn generate_with(rng: &mut impl CryptoRngCore) -> Self {
         let mut seed = [0u8; 96];
-        OsRng.fill_bytes(&mut seed);
-        Self::from_secret_bytes(&seed)
+        rng.fill_bytes(&mut seed);
+        let identity = Self::from_secret_bytes(&seed);
+        seed.zeroize();
+        identity
     }
 
     /// The identity these 96 secret bytes stand for (as given by [`secret_bytes`](Self::secret_bytes)): the same bytes, the same identity.
@@ -164,6 +212,65 @@ impl Identity {
     #[must_use]
     pub fn public(&self) -> PublicIdentity {
         self.public.clone()
+    }
+
+    /// The answer to a `challenge` made by [`PublicIdentity::challenge`] for this identity, with the same `context`. `None` for bytes that are not a
+    /// challenge. Answering needs both secret keys.
+    #[must_use]
+    pub fn prove(&self, challenge: &[u8], context: &[u8]) -> Option<[u8; 32]> {
+        let (eph, ct) = challenge.split_first_chunk::<32>()?;
+        let dh = self.x.diffie_hellman(&PublicKey::from(*eph));
+        if !dh.was_contributory() {
+            return None;
+        }
+        let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
+        let mut kem: [u8; 32] = self.dk.decapsulate(&ct).ok()?.into();
+        let answer = possession(dh.as_bytes(), &kem, &self.public, challenge, context);
+        kem.zeroize();
+        answer
+    }
+}
+
+/// The answer to a challenge, from both secrets, bound to the identity, the challenge and the context.
+fn possession(
+    dh: &[u8; 32],
+    kem: &[u8; 32],
+    who: &PublicIdentity,
+    challenge: &[u8],
+    context: &[u8],
+) -> Option<[u8; 32]> {
+    let mut secrets = [*dh, *kem].concat();
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2 possession"), &secrets);
+    secrets.zeroize();
+    let mut out = [0u8; 32];
+    kdf.expand_multi_info(
+        &[&who.fingerprint(), &Sha256::digest(challenge), context],
+        &mut out,
+    )
+    .ok()?;
+    Some(out)
+}
+
+/// What the maker of a challenge keeps, to check the answer against. Never shown.
+pub struct Expected([u8; 32]);
+
+impl std::fmt::Debug for Expected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Expected(..)")
+    }
+}
+
+impl Drop for Expected {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Expected {
+    /// Whether `answer` is the right one (compared in constant time).
+    #[must_use]
+    pub fn verify(&self, answer: &[u8; 32]) -> bool {
+        self.0.ct_eq(answer).into()
     }
 }
 
@@ -207,14 +314,64 @@ impl PublicIdentity {
     pub fn fingerprint(&self) -> [u8; 32] {
         Sha256::digest(self.to_bytes()).into()
     }
+
+    /// A question ([`CHALLENGE_LEN`] bytes, to send) that only the holder of this identity's two secret keys can answer, and what to check the answer
+    /// against. `context` binds the answer to its use (a server's name, a nonce, the time): an answer for one context is no good for another. `None` for an
+    /// identity whose keys are not usable.
+    #[must_use]
+    pub fn challenge(&self, context: &[u8]) -> Option<(Vec<u8>, Expected)> {
+        self.challenge_with(context, &mut OsRng)
+    }
+
+    /// [`challenge`](Self::challenge) with random numbers from `rng`.
+    pub fn challenge_with(
+        &self,
+        context: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Option<(Vec<u8>, Expected)> {
+        let mut eph_bytes = [0u8; 32];
+        rng.fill_bytes(&mut eph_bytes);
+        let eph = StaticSecret::from(eph_bytes);
+        eph_bytes.zeroize();
+        let dh = eph.diffie_hellman(&PublicKey::from(self.x));
+        if !dh.was_contributory() {
+            return None;
+        }
+        let ek = Encoded::<Ek>::try_from(self.kem.as_slice()).ok()?;
+        let (ct, kem) = Ek::from_bytes(&ek).encapsulate(rng).ok()?;
+        let challenge = [PublicKey::from(&eph).as_bytes().as_slice(), ct.as_slice()].concat();
+        let mut kem: [u8; 32] = kem.into();
+        let expected = possession(dh.as_bytes(), &kem, self, &challenge, context);
+        kem.zeroize();
+        Some((challenge, Expected(expected?)))
+    }
+}
+
+/// HMAC-SHA256 over the parts, under `key`.
+fn mac(key: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    mac
+}
+
+/// The first [`TAG`] bytes of the HMAC.
+fn tag(key: &[u8], parts: &[&[u8]]) -> [u8; TAG] {
+    let full = mac(key, parts).finalize().into_bytes();
+    let mut out = [0u8; TAG];
+    out.copy_from_slice(&full[..TAG]);
+    out
+}
+
+/// Whether `tag` is right (compared in constant time).
+fn tag_is_right(key: &[u8], parts: &[&[u8]], tag: &[u8; TAG]) -> bool {
+    mac(key, parts).verify_truncated_left(tag).is_ok()
 }
 
 /// One step of a key chain: a key for `label`, from `key`. HMAC-SHA256, so the key before cannot be worked out from the key after.
 fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
-    use hkdf::hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(label);
-    mac.finalize().into_bytes().into()
+    mac(key, &[label]).finalize().into_bytes().into()
 }
 
 /// The sending half of a ratchet: every message takes a key and moves the chain on.
@@ -222,6 +379,12 @@ fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
 struct Chain {
     key: [u8; 32],
     next: u64,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl Chain {
@@ -241,6 +404,14 @@ struct Receiving {
     skipped: BTreeMap<u64, [u8; 32]>,
 }
 
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        for key in self.skipped.values_mut() {
+            key.zeroize();
+        }
+    }
+}
+
 /// What there is for a message's number.
 enum Key {
     Use([u8; 32]),
@@ -251,23 +422,25 @@ enum Key {
 }
 
 impl Receiving {
-    /// The key for message `n`, moving the chain past it; the keys of the messages jumped over are kept (the newest [`SKIPPED`] of them).
-    fn key_for(&mut self, n: u64) -> Key {
+    /// The key for message `n`, moving the chain past it; the keys of the messages jumped over are kept (the newest `max_skipped` of them).
+    fn key_for(&mut self, n: u64, settings: &Settings) -> Key {
         if n < self.chain.next {
             return self.skipped.remove(&n).map_or(Key::Gone, Key::Use);
         }
-        if n - self.chain.next > MAX_JUMP {
+        if n - self.chain.next > settings.max_jump {
             return Key::TooFar;
         }
         loop {
             let (i, key) = self.chain.step();
             if i == n {
-                while self.skipped.len() > SKIPPED {
-                    self.skipped.pop_first();
+                while self.skipped.len() > settings.max_skipped {
+                    if let Some((_, mut old)) = self.skipped.pop_first() {
+                        old.zeroize();
+                    }
                 }
                 return Key::Use(key);
             }
-            if n - i <= SKIPPED as u64 {
+            if n - i <= settings.max_skipped as u64 {
                 self.skipped.insert(i, key);
             }
         }
@@ -277,12 +450,25 @@ impl Receiving {
 /// The keys of one pair of peers, for one offer of each.
 #[derive(Clone)]
 struct Link {
-    /// Names the key on the wire.
-    kid: [u8; KID],
-    /// Authenticates a frame's header (which key, which number) before any message key is derived for it.
+    /// Names the keys on the wire.
+    kid: [u8; KEY_ID],
+    /// Authenticates a frame's header (which keys, which number) before any message key is derived for it.
     header: [u8; 32],
     send: Chain,
     recv: Receiving,
+    /// When the keys were made (the caller's clock).
+    made_ms: u64,
+    /// Which of the pair's keys came first: a frame under older keys never makes them the ones in use again.
+    order: u64,
+    /// Whether the peer is known to have these keys (it said so, or a frame under them came from it). Only then are messages sealed under them, so the
+    /// peer never gets one message under two sets of keys.
+    send_ok: bool,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.header.zeroize();
+    }
 }
 
 /// What this peer offers another, and the secrets behind it. The one-time keys exist only in memory, and only until the keys they led to are in use.
@@ -290,19 +476,28 @@ struct Link {
 struct Mine {
     /// The offer as sent: the ciphertext, the one-time X25519 public key, the one-time ML-KEM public key.
     offer: Vec<u8>,
-    hash: [u8; KID],
+    hash: [u8; HASH],
     /// The secret inside the ciphertext to the peer's identity.
     secret: [u8; 32],
     once_x: StaticSecret,
     once_dk: Dk,
 }
 
+impl Drop for Mine {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 impl Mine {
-    fn new(to: &PublicIdentity) -> Option<Self> {
+    fn new(to: &PublicIdentity, rng: &mut Rng) -> Option<Self> {
         let encoded = Encoded::<Ek>::try_from(to.kem.as_slice()).ok()?;
-        let (ciphertext, secret) = Ek::from_bytes(&encoded).encapsulate(&mut OsRng).ok()?;
-        let once_x = StaticSecret::from(random32());
-        let (once_dk, once_ek) = MlKem768::generate(&mut OsRng);
+        let (ciphertext, secret) = Ek::from_bytes(&encoded).encapsulate(rng).ok()?;
+        let mut once = [0u8; 32];
+        rng.fill_bytes(&mut once);
+        let once_x = StaticSecret::from(once);
+        once.zeroize();
+        let (once_dk, once_ek) = MlKem768::generate(rng);
         let offer = [
             ciphertext.as_slice(),
             PublicKey::from(&once_x).as_bytes(),
@@ -323,12 +518,22 @@ impl Mine {
 #[derive(Clone)]
 struct Theirs {
     offer: Vec<u8>,
-    hash: [u8; KID],
+    hash: [u8; HASH],
     /// This peer's ciphertext to the offer's one-time ML-KEM key, and the secret in it.
     answer: Vec<u8>,
     answer_secret: [u8; 32],
+    /// Whether `answer_secret` is still held (it is wiped once the keys it went into are in use; an answer without it is never sent again).
+    live: bool,
     /// The name of the keys it led to, once the peer's answer to this peer's offer has come.
-    link: Option<[u8; KID]>,
+    link: Option<[u8; KEY_ID]>,
+    /// Which of this peer's offers those keys were made with: after a rekey this peer has a new offer, and needs new keys with this one.
+    link_mine: Option<[u8; HASH]>,
+}
+
+impl Drop for Theirs {
+    fn drop(&mut self) {
+        self.answer_secret.zeroize();
+    }
 }
 
 /// What is known of one trusted peer.
@@ -337,25 +542,30 @@ struct Peer {
     public: PublicIdentity,
     /// The X25519 agreement of the two identities.
     agreed: [u8; 32],
+    /// A key the two share by other means (all zeros when there is none).
+    psk: [u8; 32],
     mine: Mine,
     /// The peer's offers, newest last.
     theirs: Vec<Theirs>,
     /// The keys shared with the peer: normally one set; for a moment after a restart or a change of keys, the old and the new.
     links: Vec<Link>,
     /// The keys a message from the peer has proven.
-    confirmed: Option<[u8; KID]>,
+    confirmed: Option<[u8; KEY_ID]>,
     hello_again_at: Option<u64>,
+    /// The `order` of the next keys made with the peer.
+    next_order: u64,
 }
 
-fn short(hash: &[u8]) -> [u8; KID] {
-    let mut out = [0u8; KID];
-    out.copy_from_slice(&hash[..KID]);
-    out
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.agreed.zeroize();
+        self.psk.zeroize();
+    }
 }
 
-fn random32() -> [u8; 32] {
-    let mut out = [0u8; 32];
-    OsRng.fill_bytes(&mut out);
+fn short<const N: usize>(hash: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&hash[..N]);
     out
 }
 
@@ -369,64 +579,61 @@ fn names(a: &str, b: &str) -> Vec<u8> {
     out
 }
 
-/// The key that authenticates hellos from `sender` to `receiver`: from the X25519 agreement of the two identities, so only they can make one.
-fn hello_key(peer: &Peer, sender: &str, receiver: &str) -> Option<XChaCha20Poly1305> {
+/// The key of the tags on hellos from `sender` to `receiver`: from the X25519 agreement of the two identities and the key they share, so only they can make one.
+fn hello_key(peer: &Peer, sender: &str, receiver: &str) -> [u8; 32] {
+    let mut ikm = [peer.agreed, peer.psk].concat();
     let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(b"church-seal v1 hello"), &peer.agreed)
+    Hkdf::<Sha256>::new(Some(b"church-seal v2 hello"), &ikm)
         .expand(&names(sender, receiver), &mut key)
-        .ok()?;
-    Some(XChaCha20Poly1305::new(&key.into()))
+        .expect("32 bytes is a valid HKDF output");
+    ikm.zeroize();
+    key
 }
 
-/// A tag over `data` and nothing else, under `key`.
-fn tag(key: &XChaCha20Poly1305, nonce: &XNonce, data: &[u8]) -> Option<Vec<u8>> {
-    key.encrypt(
-        nonce,
-        Payload {
-            msg: &[],
-            aad: data,
-        },
-    )
-    .ok()
-}
-
-fn tag_is_right(key: &XChaCha20Poly1305, nonce: &[u8], data: &[u8], tag: &[u8]) -> bool {
-    key.decrypt(
-        XNonce::from_slice(nonce),
-        Payload {
-            msg: tag,
-            aad: data,
-        },
-    )
-    .is_ok()
-}
-
-/// `me`'s hello for a peer: its offer, its answer to the peer's newest offer (if it has one), and whether it has the peer's answer to its own.
-fn hello(me: &str, node: &str, peer: &Peer) -> Option<Vec<u8>> {
+/// `me`'s hello for a peer: its offer, its answer to the peer's newest offer (if it has one), whether it has the peer's answer to its own, and a tag.
+fn hello(me: &str, node: &str, peer: &Peer) -> Vec<u8> {
     let mut body = [&[HELLO][..], &peer.mine.offer].concat();
     match peer.theirs.last() {
         Some(theirs) => {
             body.extend(theirs.hash);
-            body.push(u8::from(theirs.link.is_some()));
-            body.extend(&theirs.answer);
+            // "I have keys for your offer", made with the offer in this hello
+            body.push(u8::from(theirs.link_mine == Some(peer.mine.hash)));
+            // an answer is sent only while its secret is held: keys made from it would be keys this peer cannot make
+            if theirs.live {
+                body.extend(&theirs.answer);
+            }
         }
-        None => body.extend([0u8; KID + 1]),
+        None => body.extend([0u8; HASH + 1]),
     }
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let tag = tag(&hello_key(peer, me, node)?, &nonce, &body)?;
-    Some([body.as_slice(), &nonce, &tag].concat())
+    let mut key = hello_key(peer, me, node);
+    let tag = tag(&key, &[&body]);
+    key.zeroize();
+    [body.as_slice(), &tag].concat()
+}
+
+/// Whether `frame` is a hello `from` could have made for `me`.
+fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
+    let Some((body, tag)) = frame.split_last_chunk::<TAG>() else {
+        return false;
+    };
+    let mut key = hello_key(peer, from, me);
+    let right = tag_is_right(&key, &[body], tag);
+    key.zeroize();
+    right
 }
 
 /// An answer to `offer`: a secret encapsulated to its one-time ML-KEM key.
-fn answer(offer: &[u8]) -> Option<Theirs> {
+fn answer(offer: &[u8], rng: &mut Rng) -> Option<Theirs> {
     let ek = Encoded::<Ek>::try_from(&offer[CT_LEN + 32..]).ok()?;
-    let (ciphertext, secret) = Ek::from_bytes(&ek).encapsulate(&mut OsRng).ok()?;
+    let (ciphertext, secret) = Ek::from_bytes(&ek).encapsulate(rng).ok()?;
     Some(Theirs {
         offer: offer.to_vec(),
         hash: short(&Sha256::digest(offer)),
         answer: ciphertext.to_vec(),
         answer_secret: secret.into(),
+        live: true,
         link: None,
+        link_mine: None,
     })
 }
 
@@ -438,6 +645,7 @@ fn make_link(
     peer: &Peer,
     theirs: &Theirs,
     their_answer: &[u8],
+    now_ms: u64,
 ) -> Option<Link> {
     let (their_ct, rest) = theirs.offer.split_at(CT_LEN);
     let their_once_x: [u8; 32] = rest[..32].try_into().ok()?;
@@ -446,8 +654,8 @@ fn make_link(
         let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
         Some(dk.decapsulate(&ct).ok()?.into())
     };
-    let to_my_identity = decapsulate(&identity.dk, their_ct)?;
-    let to_my_once = decapsulate(&peer.mine.once_dk, their_answer)?;
+    let mut to_my_identity = decapsulate(&identity.dk, their_ct)?;
+    let mut to_my_once = decapsulate(&peer.mine.once_dk, their_answer)?;
     let once = peer
         .mine
         .once_x
@@ -464,13 +672,16 @@ fn make_link(
             [theirs, mine].concat()
         }
     };
-    let secrets = [
+    let mut secrets = [
         peer.agreed.as_slice(),
+        &peer.psk,
         &pick(&peer.mine.secret, &to_my_identity),
         once.as_bytes(),
         &pick(&theirs.answer_secret, &to_my_once),
     ]
     .concat();
+    to_my_identity.zeroize();
+    to_my_once.zeroize();
     // the keys are bound to who the two are (names and identities) and to everything they exchanged
     let (first, second) = if i_am_first { (me, node) } else { (node, me) };
     let exchanged = [
@@ -484,7 +695,8 @@ fn make_link(
         Sha256::digest(&exchanged).to_vec(),
     ]
     .concat();
-    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v1"), &secrets);
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2"), &secrets);
+    secrets.zeroize();
     let key = |label: &[u8]| -> Option<[u8; 32]> {
         let mut out = [0u8; 32];
         kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
@@ -504,8 +716,38 @@ fn make_link(
             chain: Chain { key: recv, next: 0 },
             skipped: BTreeMap::new(),
         },
+        made_ms: now_ms,
+        order: 0,
+        send_ok: false,
     })
 }
+
+/// "I have these keys": the kind, the keys' name, and a tag only someone with the keys can make.
+fn confirm(link: &Link) -> Vec<u8> {
+    let body = [&[CONFIRM][..], &link.kid].concat();
+    let tag = tag(&link.header, &[&body]);
+    [body.as_slice(), &tag].concat()
+}
+
+/// The channel's random numbers: the system's, or a generator given to it.
+struct Rng(Box<dyn CryptoRngCore + Send>);
+
+impl RngCore for Rng {
+    fn next_u32(&mut self) -> u32 {
+        self.0.next_u32()
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0.next_u64()
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.fill_bytes(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.0.try_fill_bytes(dest)
+    }
+}
+
+impl CryptoRng for Rng {}
 
 /// What [`Channel::seal`] made.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -535,7 +777,11 @@ pub struct Opened {
 pub struct Channel {
     me: String,
     identity: Identity,
+    settings: Settings,
+    rng: Rng,
     peers: HashMap<String, Peer>,
+    /// Which peer each set of keys belongs to, for [`identify`](Self::identify).
+    by_key: HashMap<[u8; KEY_ID], String>,
     rejected: u64,
     not_sent: u64,
 }
@@ -546,6 +792,7 @@ impl std::fmt::Debug for Channel {
         f.debug_struct("Channel")
             .field("name", &self.me)
             .field("identity", &self.identity.public)
+            .field("settings", &self.settings)
             .field("peers", &self.peers.len())
             .field("rejected", &self.rejected)
             .finish_non_exhaustive()
@@ -553,13 +800,35 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    /// The channels of the peer called `me` with `identity`, trusting nobody yet: see [`trust`](Self::trust).
+    /// The channels of the peer called `me` with `identity`, trusting nobody yet ([`trust`](Self::trust)), with the default [`Settings`] and the
+    /// system's random numbers.
     #[must_use]
     pub fn new(me: &str, identity: Identity) -> Self {
+        Self::with(me, identity, Settings::default(), OsRng)
+    }
+
+    /// [`new`](Self::new) with `settings`.
+    #[must_use]
+    pub fn with_settings(me: &str, identity: Identity, settings: Settings) -> Self {
+        Self::with(me, identity, settings, OsRng)
+    }
+
+    /// [`new`](Self::new) with `settings`, and random numbers from `rng` (a seeded generator makes a channel that behaves the same every run, for
+    /// simulations and fuzzing; anywhere else use the system's).
+    #[must_use]
+    pub fn with(
+        me: &str,
+        identity: Identity,
+        settings: Settings,
+        rng: impl CryptoRngCore + Send + 'static,
+    ) -> Self {
         Self {
             me: me.to_string(),
             identity,
+            settings,
+            rng: Rng(Box::new(rng)),
             peers: HashMap::new(),
+            by_key: HashMap::new(),
             rejected: 0,
             not_sent: 0,
         }
@@ -571,10 +840,22 @@ impl Channel {
         self.identity.public()
     }
 
+    /// This channel's settings.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
     /// Talk to `peer`, which must hold the secret half of `public`. Calling it again for a peer replaces what was trusted and makes the pair agree on
-    /// new keys (so it is also how to change keys while running). Returns whether `public` is usable: a malformed one, or this peer's own name, is
-    /// refused.
+    /// new keys. Returns whether `public` is usable: a malformed one, or this peer's own name, is refused.
     pub fn trust(&mut self, peer: &str, public: &PublicIdentity) -> bool {
+        self.trust_with_psk(peer, public, [0; 32])
+    }
+
+    /// [`trust`](Self::trust), with a key the two peers share by other means (the same 32 random bytes on both sides). It goes into every key the two
+    /// make and into the tags on their hellos: someone who breaks X25519 can then not even forge a hello. Without it that is the one thing such an
+    /// attacker can do (make a peer do a handshake for nothing).
+    pub fn trust_with_psk(&mut self, peer: &str, public: &PublicIdentity, psk: [u8; 32]) -> bool {
         if peer == self.me {
             return false;
         }
@@ -583,7 +864,7 @@ impl Channel {
         if !shared.was_contributory() {
             return false;
         }
-        let Some(mine) = Mine::new(public) else {
+        let Some(mine) = Mine::new(public, &mut self.rng) else {
             return false;
         };
         self.peers.insert(
@@ -591,19 +872,24 @@ impl Channel {
             Peer {
                 public: public.clone(),
                 agreed: shared.to_bytes(),
+                psk,
                 mine,
                 theirs: Vec::new(),
                 links: Vec::new(),
                 confirmed: None,
                 hello_again_at: None,
+                next_order: 0,
             },
         );
+        self.index();
         true
     }
 
-    /// Stop talking to `peer`: its frames are refused from now on. Whether it was trusted.
+    /// Stop talking to `peer`: its frames are refused from now on, and every key shared with it is dropped. Whether it was trusted.
     pub fn distrust(&mut self, peer: &str) -> bool {
-        self.peers.remove(peer).is_some()
+        let was = self.peers.remove(peer).is_some();
+        self.index();
+        was
     }
 
     /// Whether `peer` is trusted.
@@ -618,6 +904,66 @@ impl Channel {
         self.peers.get(peer).is_some_and(|p| !p.links.is_empty())
     }
 
+    /// How long ago (by the clock given to [`open`](Self::open)) the keys in use with `peer` were made; `None` when there are none. For a timer that calls
+    /// [`rekey`](Self::rekey) after a while and [`expire`](Self::expire) after longer.
+    #[must_use]
+    pub fn key_age_ms(&self, peer: &str, now_ms: u64) -> Option<u64> {
+        let p = self.peers.get(peer)?;
+        let link = p
+            .confirmed
+            .and_then(|kid| p.links.iter().find(|l| l.kid == kid))
+            .or_else(|| p.links.last())?;
+        Some(now_ms.saturating_sub(link.made_ms))
+    }
+
+    /// Start making new keys with `peer`: a hello to send. The keys in use go on working until the new ones are proven by a message, so nothing is lost on
+    /// the way. Empty when the peer is not trusted.
+    pub fn rekey(&mut self, peer: &str) -> Vec<Vec<u8>> {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        let Some(mine) = Mine::new(&p.public.clone(), &mut self.rng) else {
+            return Vec::new();
+        };
+        p.mine = mine;
+        vec![hello(&self.me, peer, p)]
+    }
+
+    /// Drop every key shared with `peer` now: nothing more is sealed or opened with them, and the next message starts a new handshake. For keys that
+    /// are too old to be kept, or a peer that is believed to be compromised. Whether the peer is trusted.
+    pub fn expire(&mut self, peer: &str) -> bool {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return false;
+        };
+        if let Some(mine) = Mine::new(&p.public.clone(), &mut self.rng) {
+            p.mine = mine;
+        }
+        p.theirs.clear();
+        p.links.clear();
+        p.confirmed = None;
+        self.index();
+        true
+    }
+
+    /// Which trusted peer `frame` comes from, read from the frame itself: for a transport that does not know the sender (an address that changed, a
+    /// relay). A data frame names its keys, which is one lookup. A hello is checked against each trusted peer in turn, which is a hash per peer. `None`:
+    /// none of them (pass it to [`open`](Self::open) under any name and it is refused).
+    #[must_use]
+    pub fn identify(&self, frame: &[u8]) -> Option<&str> {
+        match frame.first() {
+            Some(&DATA | &CONFIRM) => {
+                let kid: [u8; KEY_ID] = frame.get(1..=KEY_ID)?.try_into().ok()?;
+                self.by_key.get(&kid).map(String::as_str)
+            }
+            Some(&HELLO) => self
+                .peers
+                .iter()
+                .find(|(name, peer)| hello_is_from(peer, name, &self.me, frame))
+                .map(|(name, _)| name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Frames refused on arrival so far.
     #[must_use]
     pub fn rejected(&self) -> u64 {
@@ -630,6 +976,15 @@ impl Channel {
         self.not_sent
     }
 
+    /// Build the index from keys to peers again (after keys came or went: rare).
+    fn index(&mut self) {
+        self.by_key = self
+            .peers
+            .iter()
+            .flat_map(|(name, p)| p.links.iter().map(move |l| (l.kid, name.clone())))
+            .collect();
+    }
+
     /// Seal `message` for `peer`. See [`Sealing`] for what comes back; each call uses a fresh key, so a message that has to go again is sealed again.
     pub fn seal(&mut self, peer: &str, message: &[u8]) -> Sealing {
         let Some(state) = self.peers.get_mut(peer) else {
@@ -640,34 +995,34 @@ impl Channel {
             // no key yet: say hello
             self.not_sent += 1;
             return Sealing {
-                frames: hello(&self.me, peer, state).into_iter().collect(),
+                frames: vec![hello(&self.me, peer, state)],
                 sealed: false,
             };
         }
-        // normally one set of keys. After a peer's restart there are two for a moment, and which one the peer has shows only when it answers: until
-        // then, under each
+        // under the newest keys the peer is known to have. When it is known to have none yet (the first handshake, still going on), under each: the
+        // peer has at most one of them
+        let known = state.links.iter().rposition(|l| l.send_ok);
         let frames: Vec<Vec<u8>> = state
             .links
             .iter_mut()
-            .filter_map(|link| {
-                let (n, key) = link.send.step();
+            .enumerate()
+            .filter(|(i, _)| known.is_none_or(|k| k == *i))
+            .filter_map(|(_, link)| {
+                let (n, mut key) = link.send.step();
                 let header = [&[DATA][..], &link.kid, &n.to_le_bytes()].concat();
-                let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-                let header_tag = tag(
-                    &XChaCha20Poly1305::new(&link.header.into()),
-                    &nonce,
-                    &header,
-                )?;
-                let sealed = XChaCha20Poly1305::new(&key.into())
+                let header_tag = tag(&link.header, &[&header]);
+                // every message has a key of its own, so one nonce serves them all
+                let sealed = ChaCha20Poly1305::new(&key.into())
                     .encrypt(
-                        &nonce,
+                        &Nonce::default(),
                         Payload {
                             msg: message,
                             aad: &header,
                         },
                     )
-                    .ok()?;
-                Some([header.as_slice(), &nonce, &header_tag, &sealed].concat())
+                    .ok();
+                key.zeroize();
+                Some([header.as_slice(), &header_tag, &sealed?].concat())
             })
             .collect();
         Sealing {
@@ -676,15 +1031,16 @@ impl Channel {
         }
     }
 
-    /// Take a frame that arrived in `peer`'s name. `now_ms` is any clock that does not go back (it only spaces out the hellos sent in answer to
-    /// frames that cannot be opened). See [`Opened`] for what comes back.
+    /// Take a frame that arrived in `peer`'s name. `now_ms` is any clock that does not go back: it spaces out the hellos sent in answer to frames that
+    /// cannot be opened, and dates new keys for [`key_age_ms`](Self::key_age_ms). See [`Opened`] for what comes back.
     pub fn open(&mut self, peer: &str, frame: &[u8], now_ms: u64) -> Opened {
         let opened = match frame.first() {
-            Some(&HELLO) => self.take_hello(peer, frame).map(|reply| Opened {
+            Some(&HELLO) => self.take_hello(peer, frame, now_ms).map(|reply| Opened {
                 reply: reply.into_iter().collect(),
                 ..Opened::default()
             }),
             Some(&DATA) => Some(self.take_data(peer, frame, now_ms)),
+            Some(&CONFIRM) => self.take_confirm(peer, frame).then(Opened::default),
             _ => None,
         }
         .unwrap_or(Opened {
@@ -699,38 +1055,53 @@ impl Channel {
 
     /// Take a hello. `None` when it is not one the two identities could have made; otherwise the hello to answer with, if the peer still lacks
     /// something from this peer.
-    fn take_hello(&mut self, from: &str, hello_frame: &[u8]) -> Option<Option<Vec<u8>>> {
+    fn take_hello(&mut self, from: &str, frame: &[u8], now_ms: u64) -> Option<Option<Vec<u8>>> {
         let peer = self.peers.get_mut(from)?;
-        let (body, end) = hello_frame.split_last_chunk::<{ NONCE + TAG }>()?;
-        let (nonce, tag) = end.split_at(NONCE);
-        if !tag_is_right(&hello_key(peer, from, &self.me)?, nonce, body, tag) {
+        if !hello_is_from(peer, from, &self.me, frame) {
             return None;
         }
-        let rest = body.get(1..)?;
+        let rest = frame.get(1..frame.len() - TAG)?;
         let (offer, rest) = rest.split_at_checked(OFFER)?;
-        let (answers, rest) = rest.split_first_chunk::<KID>()?;
+        let (answers, rest) = rest.split_first_chunk::<HASH>()?;
         let (has_my_answer, their_answer) = rest.split_first()?;
-        let hash = short(&Sha256::digest(offer));
+        let hash: [u8; HASH] = short(&Sha256::digest(offer));
         let known = peer.theirs.iter().position(|t| t.hash == hash);
         if let Some(i) = known
             && peer.theirs[i].link.is_some()
             && peer.theirs[i].link == peer.confirmed
+            && *answers != peer.mine.hash
         {
-            // a late copy of a hello whose keys are in use: nothing to do, and nothing to answer
+            // a late copy of a hello whose keys are in use (it answers an offer this peer no longer makes): nothing to do, and nothing to answer
             return Some(None);
         }
-        let mut theirs = match known {
-            Some(i) => peer.theirs.remove(i),
-            None => answer(offer)?,
+        let mut theirs = match known.map(|i| peer.theirs.remove(i)) {
+            Some(theirs) if theirs.live => theirs,
+            // known, but its answer's secret is gone: answer it anew
+            _ => answer(offer, &mut self.rng)?,
         };
         let answers_mine = *answers == peer.mine.hash;
-        if theirs.link.is_none()
+        let peer_has_it = answers_mine && *has_my_answer == 1;
+        let mut made = None;
+        if theirs.link_mine != Some(peer.mine.hash)
             && answers_mine
             && their_answer.len() == CT_LEN
-            && let Some(link) =
-                make_link(&self.me, &self.identity, from, peer, &theirs, their_answer)
+            && let Some(mut link) = make_link(
+                &self.me,
+                &self.identity,
+                from,
+                peer,
+                &theirs,
+                their_answer,
+                now_ms,
+            )
         {
+            link.order = peer.next_order;
+            peer.next_order += 1;
+            // the peer made these keys before this hello: it has them
+            link.send_ok = peer_has_it;
             theirs.link = Some(link.kid);
+            theirs.link_mine = Some(peer.mine.hash);
+            made = Some(confirm(&link));
             peer.links.push(link);
         }
         if peer.theirs.len() >= OFFERS {
@@ -740,12 +1111,35 @@ impl Channel {
             }
         }
         peer.theirs.push(theirs);
-        // the peer lacks this peer's offer, or its answer to the offer just taken: say it
-        Some(if answers_mine && *has_my_answer == 1 {
-            None
+        // the peer lacks this peer's offer, or its answer to the offer just taken: say it. When it lacks nothing, and keys were made here just now, say so
+        let reply = if peer_has_it {
+            made
         } else {
-            hello(&self.me, from, peer)
-        })
+            Some(hello(&self.me, from, peer))
+        };
+        self.index();
+        Some(reply)
+    }
+
+    /// Take a confirmation: the peer has these keys, so messages may now be sealed under them. Whether it was genuine.
+    fn take_confirm(&mut self, from: &str, frame: &[u8]) -> bool {
+        let Some(peer) = self.peers.get_mut(from) else {
+            return false;
+        };
+        let Some((body, tag)) = frame.split_last_chunk::<TAG>() else {
+            return false;
+        };
+        let Some(kid) = body.get(1..).and_then(|k| <[u8; KEY_ID]>::try_from(k).ok()) else {
+            return false;
+        };
+        let Some(link) = peer.links.iter_mut().find(|l| l.kid == kid) else {
+            return false;
+        };
+        if !tag_is_right(&link.header, &[body], tag) {
+            return false;
+        }
+        link.send_ok = true;
+        true
     }
 
     fn take_data(&mut self, from: &str, frame: &[u8], now_ms: u64) -> Opened {
@@ -753,81 +1147,100 @@ impl Channel {
             rejected: true,
             ..Opened::default()
         };
+        let settings = self.settings;
         let Some(peer) = self.peers.get_mut(from) else {
             return refused;
         };
         let parsed = (|| {
-            let (header, rest) = frame.split_first_chunk::<{ 1 + KID + 8 }>()?;
-            let (nonce, rest) = rest.split_first_chunk::<NONCE>()?;
+            let (header, rest) = frame.split_first_chunk::<HEADER>()?;
             let (header_tag, sealed) = rest.split_first_chunk::<TAG>()?;
-            let kid: [u8; KID] = header[1..=KID].try_into().ok()?;
-            let n = u64::from_le_bytes(header[1 + KID..].try_into().ok()?);
-            Some((header, nonce, header_tag, sealed, kid, n))
+            let kid: [u8; KEY_ID] = header[1..=KEY_ID].try_into().ok()?;
+            let n = u64::from_le_bytes(header[1 + KEY_ID..].try_into().ok()?);
+            Some((header, header_tag, sealed, kid, n))
         })();
-        let Some((header, nonce, header_tag, sealed, kid, n)) = parsed else {
+        let Some((header, header_tag, sealed, kid, n)) = parsed else {
             return refused;
         };
         let Some(link) = peer.links.iter_mut().find(|l| l.kid == kid) else {
-            // sealed with keys this peer does not have: it, or the other, has restarted. Say hello (not for every such frame: they may be junk)
-            let due = peer
-                .hello_again_at
-                .is_none_or(|t| now_ms.saturating_sub(t) >= HELLO_AGAIN_MS);
+            // sealed with keys this peer does not have: it, or the other, has restarted. Say hello, if allowed (not for every such frame: they may be junk)
+            let due = settings.answer_unknown_keys
+                && peer
+                    .hello_again_at
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= settings.hello_again_ms);
             let mut out = refused;
             if due {
                 peer.hello_again_at = Some(now_ms);
-                out.reply = hello(&self.me, from, peer).into_iter().collect();
+                out.reply = vec![hello(&self.me, from, peer)];
             }
             return out;
         };
-        // which key and which number, said by the peer and nobody else: only then is anything derived
-        if !tag_is_right(
-            &XChaCha20Poly1305::new(&link.header.into()),
-            nonce,
-            header,
-            header_tag,
-        ) {
+        // which keys and which number, said by the peer and nobody else: only then is anything derived
+        if !tag_is_right(&link.header, &[header], header_tag) {
             return refused;
         }
         // on a copy: the chain moves only for a message that opens
         let mut receiving = link.recv.clone();
-        let key = match receiving.key_for(n) {
+        let mut key = match receiving.key_for(n, &settings) {
             Key::Use(key) => key,
             Key::Gone => return refused,
             Key::TooFar => {
                 // more was lost in a row than is derived for one frame: new keys instead
                 let mut out = refused;
-                if let Some(mine) = Mine::new(&peer.public) {
+                if let Some(mine) = Mine::new(&peer.public.clone(), &mut self.rng) {
                     peer.mine = mine;
                     peer.theirs.clear();
                     peer.links.clear();
                     peer.confirmed = None;
-                    out.reply = hello(&self.me, from, peer).into_iter().collect();
+                    out.reply = vec![hello(&self.me, from, peer)];
                 }
+                self.index();
                 return out;
             }
         };
-        let Ok(message) = XChaCha20Poly1305::new(&key.into()).decrypt(
-            XNonce::from_slice(nonce),
+        let opened = ChaCha20Poly1305::new(&key.into()).decrypt(
+            &Nonce::default(),
             Payload {
                 msg: sealed,
                 aad: header,
             },
-        ) else {
+        );
+        key.zeroize();
+        let Ok(message) = opened else {
             return refused;
         };
         link.recv = receiving;
-        // only the peer could have sealed it: these are the keys in use. Older ones are done with, and so is everything that could make these again:
-        // the one-time secrets behind this peer's offer (a new offer takes its place, for the next handshake) and the secret in its answer
-        if peer.confirmed != Some(kid) {
+        link.send_ok = true;
+        let order = link.order;
+        // only the peer could have sealed it: if these keys are newer than the ones in use, they are the ones in use now. The keys they replace are
+        // kept for receiving (frames under them may still be on their way) until newer ones again are proven; anything older goes. So does everything
+        // that could make these keys again: the one-time secrets behind this peer's offer (a new offer takes its place, for the next handshake) and the
+        // secret in its answer
+        let in_use = peer
+            .confirmed
+            .and_then(|c| peer.links.iter().find(|l| l.kid == c))
+            .map(|l| l.order);
+        if in_use.is_none_or(|o| order > o) {
             peer.confirmed = Some(kid);
-            peer.links.retain(|l| l.kid == kid);
+            // with nothing proven before, the keys just older than these may still have frames on their way under them: keep them too
+            let keep_from = in_use
+                .or_else(|| {
+                    peer.links
+                        .iter()
+                        .map(|l| l.order)
+                        .filter(|&o| o < order)
+                        .max()
+                })
+                .unwrap_or(order);
+            peer.links.retain(|l| l.order >= keep_from);
             peer.theirs.retain(|t| t.link == Some(kid));
             for theirs in &mut peer.theirs {
-                theirs.answer_secret = [0; 32];
+                theirs.answer_secret.zeroize();
+                theirs.live = false;
             }
-            if let Some(mine) = Mine::new(&peer.public) {
+            if let Some(mine) = Mine::new(&peer.public.clone(), &mut self.rng) {
                 peer.mine = mine;
             }
+            self.index();
         }
         Opened {
             message: Some(message),

@@ -66,6 +66,9 @@ fn stolen(c: &Channel) -> Channel {
         me: c.me.clone(),
         identity: Identity::from_secret_bytes(&c.identity.seed),
         peers: c.peers.clone(),
+        by_key: c.by_key.clone(),
+        settings: c.settings,
+        rng: Rng(Box::new(OsRng)),
         rejected: 0,
         not_sent: 0,
     }
@@ -73,12 +76,11 @@ fn stolen(c: &Channel) -> Channel {
 
 /// Whether `key` opens the sealed `frame`.
 fn opens(frame: &[u8], key: &[u8; 32]) -> bool {
-    let header = &frame[..1 + KID + 8];
-    let nonce = &frame[1 + KID + 8..1 + KID + 8 + NONCE];
-    let sealed = &frame[1 + KID + 8 + NONCE + TAG..];
-    XChaCha20Poly1305::new(&(*key).into())
+    let header = &frame[..HEADER];
+    let sealed = &frame[HEADER + TAG..];
+    ChaCha20Poly1305::new(&(*key).into())
         .decrypt(
-            XNonce::from_slice(nonce),
+            &Nonce::default(),
             Payload {
                 msg: sealed,
                 aad: header,
@@ -108,34 +110,40 @@ fn two_peers_agree_in_three_hellos_and_then_talk_both_ways() {
     );
     let third = a.open("b", &second.reply[0], 0);
     assert_eq!(third.reply.len(), 1);
+    // the third hello finishes the handshake at b, which says so in a small frame
     let done = b.open("a", &third.reply[0], 0);
     assert!(
-        done.reply.is_empty() && !done.rejected,
+        !done.rejected && done.reply.len() == 1,
         "three hellos are enough"
     );
+    let confirm = &done.reply[0];
+    assert_eq!((confirm[0], confirm.len()), (CONFIRM, 1 + KEY_ID + TAG));
+    let taken = a.open("b", confirm, 0);
+    assert!(!taken.rejected && taken.reply.is_empty() && taken.message.is_none());
     assert!(a.is_ready("b") && b.is_ready("a"));
     for hello in [&first.frames[0], &second.reply[0], &third.reply[0]] {
         assert!(hello[0] == HELLO && hello.len() < 4_000);
     }
 
+    talk_both_ways(&mut a, &mut b);
+}
+
+fn talk_both_ways(a: &mut Channel, b: &mut Channel) {
     for n in 0..20u8 {
         let message = format!("the launch code is {n:04}");
         let sealing = a.seal("b", message.as_bytes());
         assert_eq!(sealing.frames.len(), 1);
         let wire = &sealing.frames[0];
         assert_eq!(wire.len(), message.len() + OVERHEAD);
-        assert_eq!(OVERHEAD, 81);
+        assert_eq!(OVERHEAD, 49);
         assert!(!String::from_utf8_lossy(wire).contains("launch"));
-        assert_eq!(
-            carry(&mut a, "a", &mut b, "b", sealing.frames),
-            [message.as_bytes()]
-        );
-        assert_eq!(answer_back(&mut b, &mut a, &[n]), [vec![n]]);
+        assert_eq!(carry(a, "a", b, "b", sealing.frames), [message.as_bytes()]);
+        assert_eq!(answer_back(b, a, &[n]), [vec![n]]);
     }
     assert_eq!((a.rejected(), b.rejected()), (0, 0));
     assert!(format!("{a:?}").contains("PublicIdentity(") && a.trusts("b"));
     // an empty message is a message
-    assert_eq!(send(&mut a, &mut b, b""), [Vec::<u8>::new()]);
+    assert_eq!(send(a, b, b""), [Vec::<u8>::new()]);
 }
 
 #[test]
@@ -184,7 +192,7 @@ fn messages_that_arrive_late_or_never_do_not_stop_the_others() {
         assert_eq!(open(n), Some((n as u32).to_le_bytes().to_vec()));
     }
     assert_eq!(open(5), None, "a repeat");
-    // a jump far ahead: the keys of the last SKIPPED before it are kept, older ones are not
+    // a jump far ahead: the keys of the last 256 (the default) before it are kept, older ones are not
     assert!(open(299).is_some());
     assert!(open(100).is_some(), "199 behind: kept");
     assert_eq!(open(2), None, "297 behind: too old, to be sent again");
@@ -207,19 +215,20 @@ fn when_too_much_was_lost_in_a_row_the_pair_makes_new_keys_by_itself() {
         }
     };
     // the furthest jump that is still derived
-    lose(&mut a, MAX_JUMP);
+    let max_jump = Settings::default().max_jump;
+    lose(&mut a, max_jump);
     let last = frame(&mut a, b"far");
-    assert!(b.open("a", &last, 0).message.is_some(), "MAX_JUMP ahead");
+    assert!(b.open("a", &last, 0).message.is_some(), "max_jump ahead");
     // one further than that
-    lose(&mut a, MAX_JUMP + 1);
+    lose(&mut a, max_jump + 1);
     let last = frame(&mut a, b"too far");
     let opened = b.open("a", &last, 0);
     assert!(opened.rejected && opened.reply.len() == 1 && !b.is_ready("a"));
     carry(&mut b, "b", &mut a, "a", opened.reply);
     assert!(b.is_ready("a"));
-    // sealed under the old keys and the new until b's first message shows which it has; b opens it once
+    // a knows b has only the new keys: sealed under those alone
     let sealing = a.seal("b", b"after");
-    assert_eq!(sealing.frames.len(), 2);
+    assert_eq!(sealing.frames.len(), 1);
     assert_eq!(
         carry(&mut a, "a", &mut b, "b", sealing.frames),
         [b"after".to_vec()]
@@ -235,7 +244,8 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     let first = a.seal("b", b"").frames.remove(0);
     let second = b.open("a", &first, 0).reply.remove(0);
     let third = a.open("b", &second, 0).reply.remove(0);
-    assert!(b.open("a", &third, 0).reply.is_empty());
+    let confirm = b.open("a", &third, 0).reply;
+    assert!(a.open("b", &confirm[0], 0).reply.is_empty());
     let used = a.peers["b"].links[0].kid;
     // a message, recorded
     let recorded = frame(&mut a, b"the secret");
@@ -277,8 +287,8 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     //    were replaced when the keys came into use
     let part = |hello: &[u8], at: usize, len: usize| hello[at..at + len].to_vec();
     let b_offer = part(&second, 1, OFFER);
-    let b_answer = part(&second, 1 + OFFER + KID + 1, CT_LEN);
-    let a_answer = part(&third, 1 + OFFER + KID + 1, CT_LEN);
+    let b_answer = part(&second, 1 + OFFER + HASH + 1, CT_LEN);
+    let a_answer = part(&third, 1 + OFFER + HASH + 1, CT_LEN);
     let open_with = |dk: &Dk, ct: &[u8]| -> [u8; 32] {
         let ct = Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext");
         dk.decapsulate(&ct).expect("decapsulated").into()
@@ -296,10 +306,12 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
         // a's answer went to b's one-time key: opened with whatever b has in memory now
         answer_secret: open_with(&stolen(&b).peers["a"].mine.once_dk, &a_answer),
         answer: a_answer,
+        live: true,
         link: None,
+        link_mine: None,
     };
     let rebuilt =
-        make_link("a", &as_a.identity, "b", &peer, &theirs, &b_answer).expect("some keys");
+        make_link("a", &as_a.identity, "b", &peer, &theirs, &b_answer, 0).expect("some keys");
     assert_ne!(
         rebuilt.kid, used,
         "the recording and both memories gave the old keys back"
@@ -431,7 +443,7 @@ fn frames_that_cannot_be_opened_are_answered_with_a_hello_now_and_then_not_each_
     // a hello nobody with the identities made, of the right size
     let mut forged = a.seal("b", b"").frames;
     assert!(forged.is_empty() || forged[0][0] == DATA);
-    forged = vec![[vec![HELLO], vec![7; OFFER + KID + 1 + CT_LEN + NONCE + TAG]].concat()];
+    forged = vec![[vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG]].concat()];
     assert!(b.open("a", &forged[0], 0).rejected);
     assert!(b.open("a", &[HELLO, 1, 2], 0).rejected);
     // none of it disturbed the channel
@@ -468,8 +480,15 @@ fn trusting_a_peer_again_changes_the_keys_and_a_late_hello_changes_nothing() {
         [b"3".to_vec()]
     );
     assert_eq!(answer_back(&mut b, &mut a, b"4").len(), 1);
+    assert_eq!(
+        a.peers["b"].links.len(),
+        1,
+        "a forgot the old keys when it trusted b again"
+    );
     assert_ne!(a.peers["b"].links[0].kid, before);
-    assert_eq!((a.peers["b"].links.len(), b.peers["a"].links.len()), (1, 1));
+    // b keeps the old keys for receiving until newer ones still are proven, but seals under one set
+    assert_eq!(b.peers["a"].links.len(), 2);
+    assert_eq!(b.seal("a", b"5").frames.len(), 1);
 }
 
 #[test]
@@ -521,7 +540,8 @@ fn the_receiving_chain_gives_the_keys_the_sending_chain_made_whatever_the_order(
         chain: start,
         skipped: BTreeMap::new(),
     };
-    let mut key = |n: u64| match receiving.key_for(n) {
+    let settings = Settings::default();
+    let mut key = |n: u64| match receiving.key_for(n, &settings) {
         Key::Use(k) => Some(k),
         Key::Gone | Key::TooFar => None,
     };
@@ -529,8 +549,8 @@ fn the_receiving_chain_gives_the_keys_the_sending_chain_made_whatever_the_order(
         assert_eq!(key(n), Some(made[n as usize]), "{n}");
     }
     assert_eq!(key(3), None, "used");
-    assert_eq!(key(342), None, "more than SKIPPED behind the furthest");
-    assert_eq!(key(600 + MAX_JUMP + 1), None, "too far ahead");
+    assert_eq!(key(342), None, "more than max_skipped behind the furthest");
+    assert_eq!(key(600 + settings.max_jump + 1), None, "too far ahead");
     // every key differs from every other, and from the chain keys
     let mut all = made;
     all.sort_unstable();
@@ -545,11 +565,11 @@ fn the_agreement_of_the_two_identities_is_part_of_the_keys_themselves() {
     let first = a.seal("b", b"").frames.remove(0);
     let second = b.open("a", &first, 0).reply.remove(0);
     a.open("b", &second, 0);
-    let their_answer = &second[1 + OFFER + KID + 1..1 + OFFER + KID + 1 + CT_LEN];
+    let their_answer = &second[1 + OFFER + HASH + 1..1 + OFFER + HASH + 1 + CT_LEN];
     let mut peer = a.peers["b"].clone();
     let theirs = peer.theirs[0].clone();
     let rebuild = |peer: &Peer| {
-        make_link("a", &a.identity, "b", peer, &theirs, their_answer)
+        make_link("a", &a.identity, "b", peer, &theirs, their_answer, 0)
             .expect("keys")
             .kid
     };
@@ -570,18 +590,439 @@ fn a_frame_with_a_genuine_header_and_a_forged_body_does_not_move_the_chain() {
     let frames: Vec<Vec<u8>> = (0..6u8).map(|n| frame(&mut a, &[n])).collect();
     let link = &a.peers["b"].links[0];
     let header = [&[DATA][..], &link.kid, &200u64.to_le_bytes()].concat();
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let header_tag = tag(
-        &XChaCha20Poly1305::new(&link.header.into()),
-        &nonce,
-        &header,
-    )
-    .expect("a tag");
-    let forged = [header.as_slice(), &nonce, &header_tag, &[0u8; 40]].concat();
+    let header_tag = tag(&link.header, &[&header]);
+    let forged = [header.as_slice(), &header_tag, &[0u8; 40]].concat();
     assert!(b.open("a", &forged, 0).rejected);
     let state = &b.peers["a"].links[0].recv;
     assert_eq!((state.chain.next, state.skipped.len()), (0, 0));
     for (n, f) in frames.iter().enumerate() {
         assert_eq!(b.open("a", f, 0).message, Some(vec![n as u8]));
     }
+}
+
+/// A generator that gives the same numbers every run.
+struct Seeded(u64);
+
+impl RngCore for Seeded {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let n = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&n[..chunk.len()]);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Seeded {}
+
+#[test]
+fn a_seeded_generator_makes_a_channel_that_does_the_same_every_run() {
+    let run = || {
+        let mut ids = Seeded(7);
+        let (ia, ib) = (
+            Identity::generate_with(&mut ids),
+            Identity::generate_with(&mut ids),
+        );
+        let (pa, pb) = (ia.public(), ib.public());
+        let mut a = Channel::with("a", ia, Settings::default(), Seeded(1));
+        let mut b = Channel::with("b", ib, Settings::default(), Seeded(2));
+        assert!(a.trust("b", &pb) && b.trust("a", &pa));
+        let mut wire = Vec::new();
+        let first = a.seal("b", b"").frames;
+        wire.extend(first.clone());
+        let second = b.open("a", &first[0], 0).reply;
+        wire.extend(second.clone());
+        let third = a.open("b", &second[0], 0).reply;
+        wire.extend(third.clone());
+        b.open("a", &third[0], 0);
+        wire.extend(a.seal("b", b"same every time").frames);
+        wire
+    };
+    assert_eq!(run(), run(), "every byte on the wire is the same");
+    let mut other = Seeded(8);
+    assert_ne!(
+        Identity::generate_with(&mut Seeded(7)).public(),
+        Identity::generate_with(&mut other).public()
+    );
+}
+
+#[test]
+fn the_sender_of_a_frame_is_read_from_the_frame_itself() {
+    let (mut a, mut b) = pair();
+    let mut c = channel("c");
+    assert!(c.trust("b", &b.public()) && b.trust("c", &c.public()));
+    // hellos: found by trying each trusted peer
+    let hello_a = a.seal("b", b"").frames.remove(0);
+    let hello_c = c.seal("b", b"").frames.remove(0);
+    assert_eq!(b.identify(&hello_a), Some("a"));
+    assert_eq!(b.identify(&hello_c), Some("c"));
+    carry(&mut a, "a", &mut b, "b", vec![hello_a]);
+    carry(&mut c, "c", &mut b, "b", vec![hello_c]);
+    // data: one lookup by the keys it names
+    let from_a = frame(&mut a, b"x");
+    let mut sealing = c.seal("b", b"y");
+    let from_c = sealing.frames.remove(0);
+    assert_eq!(
+        (b.identify(&from_a), b.identify(&from_c)),
+        (Some("a"), Some("c"))
+    );
+    let name = b.identify(&from_c).expect("known").to_string();
+    assert_eq!(
+        b.open(&name, &from_c, 0).message.as_deref(),
+        Some(&b"y"[..])
+    );
+    // junk, a hello from a stranger, a frame under keys nobody has: nobody's
+    let stranger = channel("a");
+    let mut stranger = stranger;
+    assert!(stranger.trust("b", &b.public()));
+    assert_eq!(b.identify(&stranger.seal("b", b"").frames[0]), None);
+    let mut unknown = from_a.clone();
+    unknown[2] ^= 0xFF;
+    for junk in [&unknown[..], &[][..], &[DATA, 1][..], &[9; 40][..]] {
+        assert_eq!(b.identify(junk), None);
+    }
+    // a peer no longer trusted is no longer found
+    assert!(b.distrust("a"));
+    assert_eq!(b.identify(&from_a), None);
+}
+
+#[test]
+fn with_unknown_keys_left_unanswered_a_small_frame_never_draws_a_large_reply() {
+    let quiet = Settings {
+        answer_unknown_keys: false,
+        ..Settings::default()
+    };
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let mut a = Channel::new("a", ia);
+    let mut b = Channel::with("b", ib, quiet, OsRng);
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    assert_eq!(b.settings(), quiet);
+    connect(&mut a, &mut b);
+    let sealed = frame(&mut a, b"x");
+    let mut unknown = sealed;
+    unknown[3] ^= 0xFF;
+    for t in [0, 1_000, 10_000] {
+        let opened = b.open("a", &unknown, t);
+        assert!(opened.rejected && opened.reply.is_empty());
+    }
+    // after a restart of a, the pair makes new keys when told to: a rekey from the side that knows
+    let mut a = Channel::new("a", Identity::from_secret_bytes(&a.identity.seed));
+    assert!(a.trust("b", &pb));
+    let lost = a.seal("b", b"to the old keys");
+    assert!(!lost.sealed);
+    carry(&mut a, "a", &mut b, "b", lost.frames);
+    assert_eq!(send(&mut a, &mut b, b"again").len(), 1);
+}
+
+#[test]
+fn a_rekey_makes_new_keys_while_the_old_ones_keep_working_and_nothing_is_lost() {
+    let (mut a, mut b) = pair();
+    let first = a.seal("b", b"").frames;
+    let reply = b.open("a", &first[0], 1_000).reply;
+    let third = a.open("b", &reply[0], 1_000).reply;
+    b.open("a", &third[0], 1_000);
+    assert_eq!(send(&mut a, &mut b, b"before").len(), 1);
+    assert_eq!(answer_back(&mut b, &mut a, b"ack").len(), 1);
+    assert_eq!(a.key_age_ms("b", 61_000), Some(60_000));
+    assert_eq!(a.key_age_ms("nobody", 0), None);
+    let old = a.peers["b"].links[0].kid;
+
+    // a starts a rekey; messages sent meanwhile still arrive under the old keys
+    let hello = a.rekey("b");
+    assert_eq!(hello.len(), 1);
+    assert_eq!(send(&mut a, &mut b, b"during").len(), 1);
+    // the hellos go back and forth (at a later time)
+    let mut frames = hello;
+    let mut at_b = true;
+    while !frames.is_empty() {
+        let mut next = Vec::new();
+        for f in frames {
+            let opened = if at_b {
+                b.open("a", &f, 90_000)
+            } else {
+                a.open("b", &f, 90_000)
+            };
+            assert!(!opened.rejected);
+            next.extend(opened.reply);
+        }
+        frames = next;
+        at_b = !at_b;
+    }
+    // under the new keys alone (b said it has them), opened once
+    let sealing = a.seal("b", b"after");
+    assert_eq!(sealing.frames.len(), 1);
+    assert_eq!(
+        carry(&mut a, "a", &mut b, "b", sealing.frames),
+        [b"after".to_vec()]
+    );
+    assert_eq!(answer_back(&mut b, &mut a, b"ack").len(), 1);
+    // the old keys are kept for receiving (late frames under them), not for sending
+    let newest = a.peers["b"].links.last().expect("keys").kid;
+    assert_ne!(newest, old);
+    assert_eq!(a.peers["b"].confirmed, Some(newest));
+    assert_eq!(a.seal("b", b"x").frames.len(), 1);
+    assert_eq!(a.key_age_ms("b", 91_000), Some(1_000));
+    assert!(a.rekey("nobody").is_empty());
+}
+
+#[test]
+fn expired_keys_are_gone_at_once_and_the_next_message_starts_over() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let sealed = frame(&mut a, b"sent before the expiry");
+    assert!(b.expire("a") && !b.expire("nobody"));
+    assert!(!b.is_ready("a"));
+    let opened = b.open("a", &sealed, 0);
+    assert!(
+        opened.rejected && opened.message.is_none(),
+        "the old keys open nothing"
+    );
+    // and the pair gets back together by itself
+    carry(&mut b, "b", &mut a, "a", opened.reply);
+    assert_eq!(send(&mut a, &mut b, b"new").len(), 1);
+}
+
+#[test]
+fn only_the_holder_of_both_secrets_answers_a_challenge() {
+    let (real, other) = (Identity::generate(), Identity::generate());
+    let public = real.public();
+    let (challenge, expected) = public
+        .challenge(b"relay-1 2026-12-09")
+        .expect("a challenge");
+    assert_eq!(challenge.len(), CHALLENGE_LEN);
+    let answer = real
+        .prove(&challenge, b"relay-1 2026-12-09")
+        .expect("an answer");
+    assert!(expected.verify(&answer));
+    // another context, another identity, half of the real one, a changed challenge, junk: no
+    assert!(
+        !expected.verify(
+            &real
+                .prove(&challenge, b"relay-2 2026-12-09")
+                .expect("an answer")
+        )
+    );
+    assert!(
+        !expected.verify(
+            &other
+                .prove(&challenge, b"relay-1 2026-12-09")
+                .expect("an answer")
+        )
+    );
+    let half = |x: &Identity, kem: &Identity| Identity {
+        seed: [0; 96],
+        x: Identity::from_secret_bytes(&x.seed).x.clone(),
+        dk: Identity::from_secret_bytes(&kem.seed).dk.clone(),
+        public: public.clone(),
+    };
+    for impostor in [half(&real, &other), half(&other, &real)] {
+        assert!(
+            !expected.verify(
+                &impostor
+                    .prove(&challenge, b"relay-1 2026-12-09")
+                    .expect("an answer")
+            )
+        );
+    }
+    let mut changed = challenge.clone();
+    changed[100] ^= 1;
+    assert!(
+        !expected.verify(
+            &real
+                .prove(&changed, b"relay-1 2026-12-09")
+                .expect("an answer")
+        )
+    );
+    assert_eq!(real.prove(&challenge[..20], b"x"), None);
+    assert_eq!(
+        real.prove(&[vec![0; 32], challenge[32..].to_vec()].concat(), b"x"),
+        None,
+        "a low-order key"
+    );
+    assert!(format!("{expected:?}") == "Expected(..)");
+    // the same question twice is two different questions
+    let (again, _) = public
+        .challenge_with(b"relay-1 2026-12-09", &mut Seeded(3))
+        .expect("a challenge");
+    assert_ne!(again, challenge);
+}
+
+#[test]
+fn a_pre_shared_key_is_part_of_the_keys_and_of_the_hellos() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (mut a, mut b) = (Channel::new("a", ia), Channel::new("b", ib));
+    let psk = [42u8; 32];
+    assert!(a.trust_with_psk("b", &pb, psk) && b.trust_with_psk("a", &pa, psk));
+    connect(&mut a, &mut b);
+    assert_eq!(
+        send(&mut a, &mut b, b"with a psk"),
+        [b"with a psk".to_vec()]
+    );
+
+    // someone who has broken X25519 has the agreement of the two identities, but not the psk: their hello is refused
+    let mut forger = Channel::new("a", Identity::generate());
+    assert!(forger.trust("b", &pb));
+    let mut forged_peer = forger.peers["b"].clone();
+    forged_peer.agreed = a.peers["b"].agreed;
+    forger.peers.insert("b".to_string(), forged_peer);
+    let forged = forger.seal("b", b"").frames.remove(0);
+    assert!(b.open("a", &forged, 0).rejected);
+    assert_eq!(b.identify(&forged), None);
+
+    // one side without the psk, or with another: no hello is taken, so no keys
+    let (ic, id) = (Identity::generate(), Identity::generate());
+    let (pc, pd) = (ic.public(), id.public());
+    let (mut c, mut d) = (Channel::new("a", ic), Channel::new("b", id));
+    assert!(c.trust_with_psk("b", &pd, psk) && d.trust_with_psk("a", &pc, [7; 32]));
+    let hello = c.seal("b", b"").frames.remove(0);
+    assert!(d.open("a", &hello, 0).rejected);
+}
+
+#[test]
+fn a_bigger_window_keeps_more_late_messages() {
+    let wide = Settings {
+        max_skipped: 2_048,
+        ..Settings::default()
+    };
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let mut a = Channel::new("a", ia);
+    let mut b = Channel::with("b", ib, wide, OsRng);
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    connect(&mut a, &mut b);
+    let frames: Vec<Vec<u8>> = (0..2_100u32)
+        .map(|n| frame(&mut a, &n.to_le_bytes()))
+        .collect();
+    assert!(b.open("a", &frames[2_099], 0).message.is_some());
+    assert!(
+        b.open("a", &frames[60], 0).message.is_some(),
+        "2 039 behind: kept with a window of 2 048"
+    );
+    assert!(
+        b.open("a", &frames[40], 0).rejected,
+        "2 059 behind: not kept"
+    );
+}
+
+/// Run a rekey started by `a` to the end (every reply carried back and forth).
+fn finish_rekey(a: &mut Channel, b: &mut Channel) {
+    let mut frames = a.rekey("b");
+    let mut at_b = true;
+    while !frames.is_empty() {
+        let mut next = Vec::new();
+        for f in frames {
+            let opened = if at_b {
+                b.open("a", &f, 0)
+            } else {
+                a.open("b", &f, 0)
+            };
+            assert!(!opened.rejected);
+            next.extend(opened.reply);
+        }
+        frames = next;
+        at_b = !at_b;
+    }
+}
+
+#[test]
+fn a_late_frame_under_the_old_keys_is_opened_but_never_brings_them_back() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let late = frame(&mut a, b"sealed before the rekey");
+    let before = a.peers["b"].links[0].kid;
+    finish_rekey(&mut a, &mut b);
+    assert_eq!(
+        send(&mut a, &mut b, b"new").len(),
+        1,
+        "b now uses the new keys"
+    );
+    let in_use = b.peers["a"].confirmed;
+    assert!(in_use.is_some_and(|k| k != before), "the rekey happened");
+    // the old frame arrives now: it opens (the old keys are kept for receiving), and changes nothing
+    assert_eq!(
+        b.open("a", &late, 0).message.as_deref(),
+        Some(&b"sealed before the rekey"[..])
+    );
+    assert_eq!(b.peers["a"].confirmed, in_use);
+    assert_eq!(answer_back(&mut b, &mut a, b"still new").len(), 1);
+    assert_eq!(b.seal("a", b"one frame").frames.len(), 1);
+}
+
+#[test]
+fn a_confirmation_counts_only_from_someone_with_the_keys() {
+    let (mut a, mut b) = pair();
+    let first = a.seal("b", b"").frames.remove(0);
+    let second = b.open("a", &first, 0).reply.remove(0);
+    let third = a.open("b", &second, 0).reply.remove(0);
+    let confirm = b.open("a", &third, 0).reply.remove(0);
+    assert!(!a.peers["b"].links[0].send_ok, "not before b says so");
+    let mut forged = confirm.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    assert!(a.open("b", &forged, 0).rejected);
+    assert!(a.open("b", &confirm[..10], 0).rejected);
+    assert!(!a.peers["b"].links[0].send_ok);
+    assert!(!a.open("b", &confirm, 0).rejected);
+    assert!(a.peers["b"].links[0].send_ok);
+    assert_eq!(a.identify(&confirm), Some("b"));
+}
+
+#[test]
+fn the_pre_shared_key_is_part_of_the_keys_themselves() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (mut a, mut b) = (Channel::new("a", ia), Channel::new("b", ib));
+    assert!(a.trust_with_psk("b", &pb, [5; 32]) && b.trust_with_psk("a", &pa, [5; 32]));
+    let first = a.seal("b", b"").frames.remove(0);
+    let second = b.open("a", &first, 0).reply.remove(0);
+    a.open("b", &second, 0);
+    let their_answer = &second[1 + OFFER + HASH + 1..1 + OFFER + HASH + 1 + CT_LEN];
+    let mut peer = a.peers["b"].clone();
+    let theirs = peer.theirs[0].clone();
+    let rebuild = |peer: &Peer| {
+        make_link("a", &a.identity, "b", peer, &theirs, their_answer, 0)
+            .expect("keys")
+            .kid
+    };
+    assert_eq!(rebuild(&peer), a.peers["b"].links[0].kid);
+    peer.psk = [0; 32];
+    assert_ne!(rebuild(&peer), a.peers["b"].links[0].kid);
+}
+
+#[test]
+fn a_rekey_works_when_only_one_side_has_heard_from_the_other() {
+    // a has had a message from b (so a has wiped the secret of its answer to b's offer); b has had nothing from a (so b still offers the same)
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    assert_eq!(answer_back(&mut b, &mut a, b"b speaks first").len(), 1);
+    assert!(a.peers["b"].confirmed.is_some() && b.peers["a"].confirmed.is_none());
+    let old = a.peers["b"].confirmed;
+    finish_rekey(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"after"), [b"after".to_vec()]);
+    assert_eq!(
+        answer_back(&mut b, &mut a, b"and back"),
+        [b"and back".to_vec()]
+    );
+    assert_ne!(a.peers["b"].confirmed, old, "the rekey happened");
+    assert_eq!(
+        a.peers["b"].confirmed, b.peers["a"].confirmed,
+        "and both use the same new keys"
+    );
+    assert_eq!((a.rejected(), b.rejected()), (0, 0));
 }

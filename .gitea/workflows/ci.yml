@@ -69,4 +69,4 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --locked
       - name: cargo check (the crates that promise 1.90)
-        run: rustup toolchain install 1.90 --profile minimal && cargo +1.90 check --locked --all-features -p church-stm -p church-schedule -p church-saga
+        run: rustup toolchain install 1.90 --profile minimal && cargo +1.90 check --locked --all-features -p church-stm -p church-schedule -p church-saga -p church-seal && cargo +1.90 check --locked --no-default-features -p church-schedule

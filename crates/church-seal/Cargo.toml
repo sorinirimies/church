@@ -1,13 +1,14 @@
 [package]
 name = "church-seal"
-description = "A secure channel between named peers with no I/O of its own: identities, hybrid post-quantum key agreement (X25519 + ML-KEM-768), a key per message (forward secrecy), replay protection. Bytes in, bytes out, over any transport"
+description = "A secure channel between named peers with no I/O of its own: identities, hybrid post-quantum key agreement (X25519 + ML-KEM-768), a key per message (forward secrecy), replay protection, proof of possession. Bytes in, bytes out, over any transport"
 readme = "README.md"
 documentation = "https://docs.rs/church-seal"
 keywords = ["post-quantum", "encryption", "ratchet", "sans-io", "ml-kem"]
 categories = ["cryptography", "network-programming"]
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Lower than the workspace: the channel needs nothing newer, and Noren builds on 1.90. Checked by the MSRV job.
+rust-version = "1.90"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -22,9 +23,20 @@ x25519-dalek = { workspace = true }
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "seal"
+harness = false

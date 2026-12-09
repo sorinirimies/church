@@ -27,7 +27,10 @@ stem-mqtt-client = "0.10"
 stem-mqtt-broker = "0.10"
 hmac = "0.12"
 # church-seal: hybrid key agreement (X25519 and ML-KEM-768, FIPS 203) and an AEAD.
-ml-kem = { version = "0.2", features = ["deterministic"] }
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+subtle = "2"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"

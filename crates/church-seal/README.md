@@ -6,7 +6,7 @@ A secure channel between named peers, with no input or output of its own: bytes 
 cargo add church-seal
 ```
 
-Rust 1.93 or newer. No async runtime, no network code, no clock. `unsafe` is forbidden.
+Rust 1.90 or newer. No async runtime, no network code, no clock, and random numbers from a generator you can give it. `unsafe` is forbidden.
 
 ## What it is for
 
@@ -68,16 +68,34 @@ Three calls carry everything:
 
 | Call | Gives back |
 |---|---|
-| `channel.trust(peer, &public)` | whether that identity is usable. Call it again to make the pair agree on new keys |
+| `channel.trust(peer, &public)` | whether that identity is usable |
 | `channel.seal(peer, message)` | `frames` to send, and `sealed`: whether the message is in them (`false`: no keys yet, a hello is; send again later) |
 | `channel.open(peer, frame, now_ms)` | `message` if the frame carried a genuine new one, `reply` frames to send back, `rejected` if it was refused |
+
+And for a long-running system:
+
+| Call | For |
+|---|---|
+| `channel.identify(frame)` | which peer a frame is from, read from the frame (a roaming peer, a relay): one lookup for a message, a hash per peer for a hello |
+| `channel.key_age_ms(peer, now)`, `channel.rekey(peer)` | change keys on a timer; the old ones keep working until the new ones are proven, so nothing is lost |
+| `channel.expire(peer)` | drop every key with a peer now |
+| `channel.trust_with_psk(peer, &public, psk)` | a key the two share by other means, in every key and in the hellos' tags |
+| `Channel::with(me, identity, settings, rng)` | `Settings` (below), and a seeded generator for simulations and fuzzing |
+| `public.challenge(context)`, `identity.prove(..)`, `expected.verify(..)` | proof that someone holds an identity (both secret keys), before keeping any state for them |
+
+| Setting | Default | |
+|---|---|---|
+| `max_skipped` | 256 | message keys kept for late messages, per peer (32 bytes each); a VPN that switches paths wants a few thousand |
+| `max_jump` | 65 536 | how far ahead a message may be before the pair makes new keys instead |
+| `answer_unknown_keys` | on | answer a frame under unknown keys with a hello (how a restarted peer is reached again). **Turn it off where the sender's address can be forged (UDP)**: a 49-byte frame would draw a 3.4 kB reply to a victim. Then call `rekey` when your transport says the peer is back |
+| `hello_again_ms` | 250 | the least time between two such hellos to one peer |
 
 A `Channel` is a plain value with `&mut self` methods. Put it behind a lock or in an actor to share it. It never sends, receives, sleeps or reads
 the time: `now_ms` is any counter that does not go backwards.
 
 ## What it gives
 
-- **Secrecy and integrity.** Every message is sealed with XChaCha20-Poly1305.
+- **Secrecy and integrity.** Every message is sealed with ChaCha20-Poly1305 under a key of its own.
 - **Identities.** A peer speaks only in its own name, and only to peers that trust its public identity. A stranger's hello is dropped unread.
 - **Post-quantum, hybrid.** An identity is an X25519 key and an ML-KEM-768 key (FIPS 203). The keys of a pair need both: breaking X25519 is not
   enough (a quantum computer, also a future one fed traffic recorded today), and neither is a flaw found in ML-KEM.
@@ -89,8 +107,11 @@ the time: `now_ms` is any counter that does not go backwards.
 
 ## What it does not
 
-- **Recovery after a break-in.** Someone who copies a peer's memory can read what that peer receives from then on, until the pair makes new keys
-  (`trust` again, or a restart). The keys move forward with every message; they are not renewed from fresh secrets on the way.
+- **Recovery after a break-in, by itself.** Someone who copies a peer's memory can read what that peer receives from then on, until the pair makes new
+  keys. Call `rekey` on a timer (`key_age_ms`) to bound how long that is.
+- **Post-quantum hellos without a pre-shared key.** A hello's tag is keyed from the X25519 agreement of the two identities. Someone who breaks X25519 can
+  forge hellos: not read or forge messages (the keys need the ML-KEM secrets too), but make a peer do a handshake for nothing. `trust_with_psk` closes
+  that as well.
 - **Delivery.** A message that could not be sealed yet, or a frame that was refused, is yours to send again. (`church-actor` does that.)
 - **Hiding who talks to whom**, or how much.
 - **Groups.** A channel is between two peers. One message for many readers needs a key per reader.
@@ -101,10 +122,24 @@ the time: `now_ms` is any counter that does not go backwards.
 
 | | Size |
 |---|---|
-| The handshake, once per pair of peers (and after a restart) | three hellos, about 9 kB together |
-| Every message after that | 81 bytes more than the message |
+| The handshake, once per pair of peers (and after a restart or a rekey) | three hellos and a 41-byte confirmation, about 9 kB together |
+| Every message after that | 49 bytes more than the message: a header (kind, keys, number; 17), a tag over the header (16), the message's tag (16) |
 | A public identity | 1 216 bytes |
 | A secret identity | 96 bytes |
+
+## What it costs
+
+`cargo bench -p church-seal`, medians, one machine under some load; read the ratios.
+
+| | Time | Next to |
+|---|---|---|
+| Seal a message of 64 bytes | 1.8 µs | 1.2 µs for a bare ChaCha20-Poly1305 encryption of it |
+| Seal a message of 1 400 bytes | 2.7 µs | 1.9 µs bare |
+| Seal and open, 1 400 bytes | 5.5 µs | |
+| A handshake, both sides | 0.67 ms | once per pair of peers |
+| A proof of possession (challenge, prove, verify) | 0.18 ms | |
+
+Per message it is one AEAD and three HMACs (the two steps of the key chain and the header's tag): about one and a half times a bare AEAD.
 
 ## How it works, briefly
 
@@ -114,9 +149,10 @@ the time: `now_ms` is any counter that does not go backwards.
 2. **Keys.** HKDF-SHA256 over five secrets (the agreement of the identities, the two secrets to the identities, the agreement of the one-time keys,
    the two secrets to the one-time keys), bound to both names, both identities and everything exchanged. One chain of keys per direction.
 3. **Messages.** Each takes the next key of its chain (HMAC-SHA256 steps: the key before cannot be worked out from the key after) and carries its
-   number. The header (which keys, which number) has a tag of its own, checked before anything is derived for it.
-4. **Forgetting.** A message key is dropped when used. When the first message under new keys opens, the one-time secrets behind them are replaced
-   and older keys are dropped.
+   number. The header (which keys, which number) has a tag of its own, checked before anything is derived for it. A message is sealed only under keys
+   the peer is known to have (it confirmed them, or sent under them), so it never arrives twice during a change of keys.
+4. **Forgetting.** A message key is dropped when used, and every secret is overwritten when it goes (`zeroize`). When the first message under new keys
+   opens, the one-time secrets behind them are replaced; the keys they replace are kept for receiving only, until newer ones again are proven.
 
 ## How it is checked
 
@@ -125,7 +161,12 @@ the time: `now_ms` is any counter that does not go backwards.
 - Each half of the hybrid is removed in turn (an attacker with only the X25519 secret, or only the ML-KEM secret): neither is heard.
 - Every byte of a sealed frame is flipped, one at a time: each is refused, and none costs the real frame its place.
 - Loss, reordering, repeats, a peer restarted three times, recordings replayed to it, forged hellos, forged frames with a genuine header.
-- Each safeguard was switched off in the code to see a test fail: the chain step, forgetting the one-time secrets, both tags, each secret in the
-  key derivation, and deriving before a message opens.
+- Changes of keys while messages are in flight: during a rekey, after one, when only one side has heard from the other, with a frame from before the
+  rekey arriving late.
+- Each safeguard was switched off in the code to see a test fail: the chain step, forgetting the one-time secrets, every tag, each secret in the key
+  derivation and the proof of possession, the pre-shared key, deriving before a message opens, sealing only under confirmed keys, never going back to
+  older keys, the window size, and answering unknown keys.
+- Two bugs that the rekey tests found before release: a message sealed under two sets of keys arrived twice, and a rekey stopped silently when only
+  one side had heard from the other.
 
 MIT OR Apache-2.0.

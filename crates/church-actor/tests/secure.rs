@@ -124,7 +124,7 @@ async fn two_nodes_that_trust_each_other_talk_and_the_wire_shows_nothing() {
         let shown = String::from_utf8_lossy(frame);
         assert!(!shown.contains("launch") && !shown.contains("sink"));
     }
-    // three hellos (the offer, the answer with an offer, the answer), then 81 bytes on top of each frame
+    // three hellos (the offer, the answer with an offer, the answer), then 49 bytes on top of each frame
     let hellos = sent.iter().filter(|(_, f)| f[0] == 1).count();
     assert_eq!(hellos, 3);
     // the first frame went before there was a key, and was sent again
@@ -398,7 +398,7 @@ async fn a_changed_byte_is_refused_and_an_identity_survives_being_stored() {
 
     // the same frame with one byte changed, anywhere: refused
     let sealed = wire.lock().unwrap().last().unwrap().1.clone();
-    assert_eq!(sealed.len(), b"hello b".len() + 81);
+    assert_eq!(sealed.len(), b"hello b".len() + 49);
     let before = b.rejected();
     for at in [1, 10, 20, 40, sealed.len() - 1] {
         let mut changed = sealed.clone();
@@ -424,4 +424,71 @@ async fn a_changed_byte_is_refused_and_an_identity_survives_being_stored() {
     assert_ne!(public, Identity::generate().public());
     let shown = format!("{id:?} {public:?}");
     assert!(shown.contains("PublicIdentity(") && shown.len() < 120);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nodes_can_change_keys_while_talking_and_use_a_pre_shared_key() {
+    use church_actor::{Channel, SealSettings};
+    let net = MemoryNetwork::new();
+    let wire = Wire::default();
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let psk = [9u8; 32];
+    // b on its own channel: no hellos in answer to unreadable frames (as on UDP), and a pre-shared key
+    let quiet = SealSettings {
+        answer_unknown_keys: false,
+        ..SealSettings::default()
+    };
+    let ida = NodeId::new("a");
+    let sealed_b = Arc::new(Sealed::with_channel(
+        Tap {
+            inner: net.endpoint(&idb()),
+            wire: Arc::clone(&wire),
+        },
+        Channel::with_settings("b", ib, quiet),
+    ));
+    assert!(sealed_b.trust_with_psk(&ida, &pa, psk));
+    let b = Node::new(idb(), Arc::clone(&sealed_b), quick());
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 64);
+    b.expose("sink", &actor.addr(), text());
+    let _b_running = b.start();
+
+    let sealed_a = Arc::new(Sealed::new(
+        Tap {
+            inner: net.endpoint(&ida),
+            wire: Arc::clone(&wire),
+        },
+        &ida,
+        ia,
+    ));
+    assert!(sealed_a.trust_with_psk(&idb(), &pb, psk));
+    let a = Node::new(ida.clone(), Arc::clone(&sealed_a), quick());
+    let _a_running = a.start();
+    let to_b = a.remote(&idb(), "sink", text());
+
+    assert_eq!(
+        to_b.send_confirmed(&"one".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let age = sealed_a.key_age(&idb()).expect("keys");
+    assert!(age >= Duration::from_secs(60), "{age:?}");
+
+    // new keys, while messages keep flowing
+    sealed_a.rekey(&idb()).await.expect("sent");
+    for n in 0..5 {
+        let m = format!("during {n}");
+        assert_eq!(to_b.send_confirmed(&m).await, Ok(Confirmation::Delivered));
+    }
+    let mut got = Vec::new();
+    while let Ok(m) = out.try_recv() {
+        got.push(m);
+    }
+    assert_eq!(got.len(), 6, "each once: {got:?}");
+    assert!(
+        sealed_a.key_age(&idb()).expect("keys") < Duration::from_secs(60),
+        "the new keys are in use"
+    );
+    assert_eq!(sealed_a.key_age(&NodeId::new("nobody")), None);
 }

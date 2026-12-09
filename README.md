@@ -56,7 +56,7 @@ cargo add church-saga          # no dependencies
 
 </details>
 
-**Rust:** 1.90 or newer for `church-stm`, `church-schedule` and `church-saga`; 1.93 for the others.
+**Rust:** 1.90 or newer for `church-stm`, `church-schedule`, `church-saga` and `church-seal`; 1.93 for `church-resilience` and `church-actor`.
 
 ## A taste of each
 
@@ -190,7 +190,7 @@ Measured on one machine, release builds, medians. Read the ratios, not the last 
 | An STM transaction | 0.14 µs | 0.017 µs for a short `Mutex` section: **8 to 25 times** |
 | A message into an actor | 0.12 µs | 0.07 µs through a bare tokio `mpsc` |
 | A message between two nodes (numbered, acknowledged, de-duplicated) | 6 µs | an in-memory network; a real one costs more |
-| Sealing a message | 81 bytes on the wire | plus about 9 kB once per pair of peers; time not measured |
+| Sealing and opening a message of 1 400 bytes | 5.5 µs, 49 bytes on the wire | 1.9 µs for a bare ChaCha20-Poly1305 encryption; a handshake (once per pair of peers) is 0.7 ms and about 9 kB |
 | One call through a policy | 0.1 to 0.5 µs | 1.1 µs for a chain of four |
 | A bulkhead with eight callers at once | about a tokio `Semaphore` | which is what it is built on |
 

@@ -3,6 +3,7 @@
 use crate::transport::Transport;
 use crate::wire::NodeId;
 use church_seal::{Channel, Identity, PublicIdentity};
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::time::Instant;
 
@@ -11,7 +12,7 @@ use tokio::time::Instant;
 ///
 /// The work is done by [`church-seal`](church_seal), which says exactly what is and is not given. In short: keys agreed by X25519 **and** ML-KEM-768
 /// together (post-quantum), a key per frame that is forgotten after use (forward secrecy), a node speaks only in its own name, and a frame is opened once
-/// (no replays, also not against a node that has restarted). It costs three hellos (about 9 kB) per pair of nodes and 81 bytes per frame. The cryptography has
+/// (no replays, also not against a node that has restarted). It costs a handshake (about 9 kB) per pair of nodes and 49 bytes per frame. The cryptography has
 /// not been reviewed by a cryptographer.
 ///
 /// A frame that goes out before the two nodes have keys is replaced by a hello, and a frame refused on arrival is dropped: the node sends again either way,
@@ -41,6 +42,43 @@ impl<T> Sealed<T> {
             channel: Mutex::new(Channel::new(me.as_str(), identity)),
             started: Instant::now(),
         }
+    }
+
+    /// `inner`, with a channel set up as you need it: [`church_seal::Settings`] (on UDP, turn `answer_unknown_keys` off), your own random numbers, and
+    /// peers trusted with a pre-shared key ([`Channel::trust_with_psk`]). Its name must be the node's.
+    #[must_use]
+    pub fn with_channel(inner: T, channel: Channel) -> Self {
+        Self {
+            inner,
+            channel: Mutex::new(channel),
+            started: Instant::now(),
+        }
+    }
+
+    /// [`trust`](Self::trust), with a key the two nodes share by other means: see [`Channel::trust_with_psk`].
+    pub fn trust_with_psk(&self, node: &NodeId, public: &PublicIdentity, psk: [u8; 32]) -> bool {
+        self.channel().trust_with_psk(node.as_str(), public, psk)
+    }
+
+    /// Start making new keys with `node` (the keys in use go on working until the new ones are proven). For a timer: see [`Channel::key_age_ms`].
+    pub async fn rekey(&self, node: &NodeId) -> Result<(), T::Error>
+    where
+        T: Transport,
+    {
+        let hellos = self.channel().rekey(node.as_str());
+        for hello in hellos {
+            self.inner.send(node, hello).await?;
+        }
+        Ok(())
+    }
+
+    /// How long ago the keys in use with `node` were made; `None` when there are none.
+    #[must_use]
+    pub fn key_age(&self, node: &NodeId) -> Option<std::time::Duration> {
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.channel()
+            .key_age_ms(node.as_str(), now_ms)
+            .map(std::time::Duration::from_millis)
     }
 
     fn channel(&self) -> MutexGuard<'_, Channel> {

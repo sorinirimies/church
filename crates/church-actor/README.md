@@ -100,7 +100,9 @@ on; the next life of the node sends what is left.
 - keys agreed by X25519 **and** ML-KEM-768 together (post-quantum, hybrid);
 - a key per frame, forgotten after use: someone who takes over a running node cannot read what was sent before;
 - a node speaks only in its own name, a frame is opened once, and a restarted node is reached again by itself;
-- three hellos (about 9 kB) per pair of nodes, 81 bytes per frame.
+- a handshake (about 9 kB) per pair of nodes, 49 bytes per frame;
+- keys changed while talking (`sealed.rekey(&node)`, with `sealed.key_age(&node)` for a timer), settings and a pre-shared key through
+  `Sealed::with_channel`.
 
 What it does not give, and that it has not been reviewed by a cryptographer, is said in [its README](../church-seal).
 

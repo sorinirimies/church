@@ -39,7 +39,7 @@ pub use actor::{
 #[cfg(feature = "auth")]
 pub use auth::Authenticated;
 #[cfg(feature = "secure")]
-pub use church_seal::{Identity, PublicIdentity};
+pub use church_seal::{Channel, Identity, PublicIdentity, Settings as SealSettings};
 pub use journal::{Entry, FileJournal, Journal};
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};
