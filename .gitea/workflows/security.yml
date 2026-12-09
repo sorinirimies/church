@@ -68,7 +68,8 @@ jobs:
       - name: Install cargo-udeps
         run: cargo install cargo-udeps --locked
       - name: Unused dependencies (compiled graph, catches what machete misses)
-        run: cargo +nightly udeps --workspace --all-targets
+        # with every feature on: the tests of a feature are where its dev-dependencies are used
+        run: cargo +nightly udeps --workspace --all-targets --all-features
 
   features:
     name: cargo hack --each-feature

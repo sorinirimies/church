@@ -5,9 +5,19 @@ use proptest::prelude::*;
 
 #[test]
 fn a_frame_survives_the_wire_and_has_a_fixed_header() {
-    let f = Frame::data(7, 9, "billing", b"hello".to_vec());
+    let f = Frame::data(7, 9, "billing", b"hello".to_vec()).with_low(4);
     let bytes = f.encode();
-    assert_eq!(&bytes[..3], &[0xC4, 1, 0], "magic, version 1, data");
+    assert_eq!(&bytes[..3], &[0xC4, 2, 0], "magic, version 2, data");
+    assert_eq!(
+        bytes.len(),
+        29 + "billing".len() + 5,
+        "a header of 29 bytes"
+    );
+    assert_eq!(
+        &bytes[19..27],
+        &4u64.to_le_bytes(),
+        "the lowest open number"
+    );
     assert_eq!(Frame::decode(&bytes), Ok(f));
     let ack = Frame::ack(7, 9);
     assert_eq!(Frame::decode(&ack.encode()), Ok(ack.clone()));
@@ -17,7 +27,7 @@ fn a_frame_survives_the_wire_and_has_a_fixed_header() {
 #[test]
 fn bytes_that_are_not_a_frame_are_errors_not_panics() {
     let good = Frame::data(1, 2, "a", vec![1, 2, 3]).encode();
-    for cut in 0..21 {
+    for cut in 0..29 {
         assert_eq!(
             Frame::decode(&good[..cut]),
             Err(FrameError::Truncated),
@@ -35,7 +45,7 @@ fn bytes_that_are_not_a_frame_are_errors_not_panics() {
     bad_magic[0] = 0;
     assert_eq!(Frame::decode(&bad_magic), Err(FrameError::BadHeader));
     let mut bad_version = good.clone();
-    bad_version[1] = 2;
+    bad_version[1] = 1;
     assert_eq!(Frame::decode(&bad_version), Err(FrameError::BadHeader));
     let mut bad_kind = good;
     bad_kind[2] = 9;
@@ -68,7 +78,7 @@ fn an_actor_name_longer_than_a_u16_is_cut_not_corrupting() {
 proptest! {
     #[test]
     fn any_frame_round_trips(session: u64, seq: u64, actor in "[a-zA-Z0-9_./-]{0,40}", payload in proptest::collection::vec(any::<u8>(), 0..200)) {
-        let f = Frame::data(session, seq, &actor, payload);
+        let f = Frame::data(session, seq, &actor, payload).with_low(seq / 2);
         prop_assert_eq!(Frame::decode(&f.encode()), Ok(f));
     }
 

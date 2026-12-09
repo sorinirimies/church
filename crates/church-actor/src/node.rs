@@ -1,12 +1,19 @@
 //! A node: the runtime that makes an actor on one machine reachable from another, over any [`Transport`].
 //!
-//! **Delivery is at-least-once with de-duplication.** A sender numbers each message (per receiving node, within a session of its own), keeps it until the receiver acknowledges it,
-//! and sends it again on a schedule meanwhile. The receiver acknowledges a message once it is in the actor's mailbox, and remembers which numbers it has seen, so a message that was
-//! sent twice (the ack was lost, the network duplicated it) reaches the actor once. A full mailbox is not acknowledged, so the sender backs off and tries again: back-pressure
-//! crosses the network. A message the sender gives up on (its schedule ran out) is counted and handed to [`NodeConfig::on_undelivered`].
+//! **Delivery is at-least-once with de-duplication.** A sender numbers each message (per receiving node: 1, 2, 3, ... within a session of its own), keeps it until the receiver
+//! acknowledges it, and sends it again on a schedule meanwhile. The receiver acknowledges a message once it is in the actor's mailbox, and remembers which numbers it has seen, so
+//! a message that was sent twice (the ack was lost, the network duplicated it) reaches the actor once. A full mailbox is not acknowledged, so the sender backs off and tries
+//! again: back-pressure crosses the network. A message the sender gives up on (its schedule ran out) is counted and handed to [`NodeConfig::on_undelivered`].
 //!
-//! What it does **not** promise: ordering while frames are lost (a message may overtake an earlier one that is being resent), and survival of a restart of the sender (the outbox
-//! is in memory). It is not a distributed transaction: nothing here makes two nodes agree.
+//! **What the receiver remembers is bounded, and never at the price of a message.** Every data frame carries the lowest number its sender is still trying to deliver; the receiver
+//! forgets everything below it (those are acknowledged or given up on, and will not come again). If one message is slow and more than [`NodeConfig::dedupe_window`] later ones have
+//! arrived meanwhile, the receiver stops taking new ones from that sender (it does not acknowledge them, so they are sent again) until the slow one arrives or is given up on. It
+//! never guesses that a number it has not seen was seen.
+//!
+//! What it does **not** promise: ordering while frames are lost (a message may overtake an earlier one that is being resent), survival of a restart of the sender (the outbox is
+//! in memory), or that a message reported [`Confirmation::Undelivered`] did not arrive (only that no acknowledgement did). Sessions are ordered by the sender's clock: a sender
+//! whose clock went back across a restart is ignored by receivers that remember its earlier session, until its clock passes it. It is not a distributed transaction: nothing here
+//! makes two nodes agree.
 
 use crate::actor::{Addr, SendError};
 use crate::transport::Transport;
@@ -60,11 +67,13 @@ pub type UndeliveredHook = Arc<dyn Fn(&Undelivered) + Send + Sync>;
 /// Settings of a [`Node`].
 #[derive(Clone)]
 pub struct NodeConfig {
-    /// When to send a message again while it is not acknowledged: one delay per resend; when the schedule ends the message is given up on. Default: 50 ms doubling to 2 s, 30 resends.
+    /// When to send a message again while it is not acknowledged: one delay per resend; when the schedule ends the last resend gets the last delay once more for its
+    /// acknowledgement, then the message is given up on. Default: 50 ms doubling to 2 s, 30 resends.
     pub resend: Schedule<()>,
     /// How many sent messages may wait for their acknowledgement; a further send waits for one to finish. Default 1 024.
     pub max_outstanding: usize,
-    /// How many out-of-order message numbers per sender the receiver remembers beyond the contiguous run. Default 4 096.
+    /// How many message numbers per sender the receiver remembers beyond the contiguous run (numbers that arrived while an earlier one was still missing). When that many
+    /// are held, further out-of-order messages from that sender are not taken (and so sent again) until the missing one arrives or its sender gives up on it. Default 4 096.
     pub dedupe_window: usize,
     /// Called for every message the sender gave up on.
     pub on_undelivered: Option<UndeliveredHook>,
@@ -109,8 +118,10 @@ pub struct NodeStats {
     pub duplicates: u64,
     /// Frames for an actor that is not exposed here (not acknowledged).
     pub unrouted: u64,
-    /// Frames refused because the actor's mailbox was full (not acknowledged).
+    /// Frames refused because the actor's mailbox was full, or because too many numbers of that sender are held while an earlier one is missing (not acknowledged).
     pub backpressure: u64,
+    /// Frames of a session older than the one already seen from that sender (ignored).
+    pub stale: u64,
     /// Messages that arrived but did not decode (acknowledged and dropped).
     pub undecodable: u64,
     /// Bytes received that were not a frame.
@@ -129,6 +140,7 @@ struct Counters {
     duplicates: AtomicU64,
     unrouted: AtomicU64,
     backpressure: AtomicU64,
+    stale: AtomicU64,
     undecodable: AtomicU64,
     bad_frames: AtomicU64,
     transport_errors: AtomicU64,
@@ -160,7 +172,23 @@ struct Pending {
     status: Arc<watch::Sender<Status>>,
 }
 
-/// What a receiver remembers of one sender: the contiguous run of numbers seen, and the ones seen beyond it.
+/// What a sender keeps for one receiving node.
+#[derive(Clone)]
+struct Outgoing {
+    /// The number of the next message to that node.
+    next: u64,
+    /// The numbers still being delivered.
+    open: BTreeSet<u64>,
+}
+
+impl Outgoing {
+    /// The lowest number still being delivered: every lower one is finished.
+    fn low(&self) -> u64 {
+        self.open.first().copied().unwrap_or(self.next)
+    }
+}
+
+/// What a receiver remembers of one sender: the contiguous run of numbers seen (everything up to `floor`), and the ones seen beyond it.
 #[derive(Clone)]
 struct Seen {
     session: u64,
@@ -187,19 +215,25 @@ impl Seen {
         }
     }
 
-    fn mark(&mut self, seq: u64, window: usize) {
-        if seq == self.floor + 1 {
-            self.floor = seq;
-        } else if seq > self.floor {
-            self.above.insert(seq);
+    /// The sender says every number below `low` is finished: none of them needs remembering one by one.
+    fn finished_below(&mut self, low: u64) {
+        let floor = low.saturating_sub(1);
+        if floor > self.floor {
+            self.floor = floor;
+            self.above = self.above.split_off(&(floor + 1));
+            self.absorb();
         }
-        self.absorb();
-        // too many gaps: forget the oldest one (a message given up on leaves one for good)
-        while self.above.len() > window {
-            if let Some(lowest) = self.above.pop_first() {
-                self.floor = lowest;
-                self.absorb();
-            }
+    }
+
+    /// Whether `seq` (not seen yet) can be remembered within `window` numbers beyond the run. The next number of the run always can: it costs nothing.
+    fn has_room_for(&self, seq: u64, window: usize) -> bool {
+        seq == self.floor + 1 || self.above.len() < window
+    }
+
+    fn mark(&mut self, seq: u64) {
+        if seq > self.floor {
+            self.above.insert(seq);
+            self.absorb();
         }
     }
 }
@@ -209,7 +243,8 @@ struct Inner<T> {
     session: u64,
     transport: T,
     config: NodeConfig,
-    next_seq: AtomicU64,
+    /// The numbering towards each node, and what is still open there.
+    peers: TMap<NodeId, Outgoing>,
     room: Arc<Semaphore>,
     outbox: TMap<(NodeId, u64), Pending>,
     routes: TMap<String, Route>,
@@ -239,16 +274,14 @@ impl<T: Transport> std::fmt::Debug for Node<T> {
     }
 }
 
-/// A process-unique-enough session number: the clock, mixed with a counter so two nodes started in the same nanosecond differ.
+/// A session number: the time the node was made (nanoseconds since 1970), so a node made later, in this process or after a restart, has a higher one, and a receiver can
+/// tell a frame of an earlier life from one of the present. A counter keeps two nodes made in the same nanosecond apart.
 fn new_session() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    nanos
-        ^ COUNTER
-            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
-            .rotate_left(17)
+    nanos.saturating_add(COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 impl<T: Transport> Node<T> {
@@ -262,7 +295,7 @@ impl<T: Transport> Node<T> {
                 session: new_session(),
                 transport,
                 config,
-                next_seq: AtomicU64::new(1),
+                peers: TMap::new(),
                 room,
                 outbox: TMap::new(),
                 routes: TMap::new(),
@@ -292,6 +325,7 @@ impl<T: Transport> Node<T> {
             duplicates: get(&c.duplicates),
             unrouted: get(&c.unrouted),
             backpressure: get(&c.backpressure),
+            stale: get(&c.stale),
             undecodable: get(&c.undecodable),
             bad_frames: get(&c.bad_frames),
             transport_errors: get(&c.transport_errors),
@@ -373,13 +407,32 @@ impl<T: Transport> Node<T> {
         }
     }
 
+    /// Take a message out of the outbox: it is acknowledged or given up on. `None` when someone else already did.
+    fn finish(&self, key: &(NodeId, u64)) -> Option<Pending> {
+        let inner = &self.inner;
+        atomically_blocking(|tx| {
+            let Some(pending) = inner.outbox.remove(tx, key)? else {
+                return Ok(None);
+            };
+            inner.peers.update(tx, &key.0, |mut out| {
+                out.open.remove(&key.1);
+                out
+            })?;
+            Ok(Some(pending))
+        })
+    }
+
+    /// The lowest number still being delivered to `peer`.
+    fn low(&self, peer: &NodeId) -> u64 {
+        atomically_blocking(|tx| self.inner.peers.get(tx, peer)).map_or(1, |out| out.low())
+    }
+
     fn on_ack(&self, from: &NodeId, frame: &Frame) {
         let inner = &self.inner;
         if frame.session != inner.session {
             return; // an ack for a message of an earlier life of this node
         }
-        let key = (from.clone(), frame.seq);
-        if let Some(p) = atomically_blocking(|tx| inner.outbox.remove(tx, &key)) {
+        if let Some(p) = self.finish(&(from.clone(), frame.seq)) {
             bump(&inner.counters.acked);
             p.status.send_replace(Status::Acked);
         }
@@ -392,13 +445,31 @@ impl<T: Transport> Node<T> {
             bump(&inner.counters.unrouted);
             return;
         };
-        let window = inner.config.dedupe_window;
-        let mut seen = atomically_blocking(|tx| inner.seen.get(tx, from))
-            .filter(|s| s.session == frame.session)
-            .unwrap_or_else(|| Seen::new(frame.session));
+        // frames are handled one at a time (by the receiving task), so reading and writing what was seen in two steps is safe
+        let known = atomically_blocking(|tx| inner.seen.get(tx, from));
+        let mut seen = match known {
+            Some(s) if s.session == frame.session => s,
+            Some(s) if s.session > frame.session => {
+                // a late frame of an earlier life of the sender: it must not wipe what is known of the present one
+                bump(&inner.counters.stale);
+                return;
+            }
+            _ => Seen::new(frame.session),
+        };
+        seen.finished_below(frame.low);
+        let remember = |seen: &Seen| {
+            atomically_blocking(|tx| inner.seen.insert(tx, from.clone(), seen.clone()))
+        };
         if seen.contains(frame.seq) {
+            remember(&seen);
             bump(&inner.counters.duplicates);
             self.ack(from, &frame).await;
+            return;
+        }
+        if !seen.has_room_for(frame.seq, inner.config.dedupe_window) {
+            // taking it would mean forgetting a number: say nothing, the sender will try again when the missing one has come or was given up on
+            remember(&seen);
+            bump(&inner.counters.backpressure);
             return;
         }
         match route(&frame.payload) {
@@ -406,12 +477,13 @@ impl<T: Transport> Node<T> {
             Delivery::Undecodable => bump(&inner.counters.undecodable),
             Delivery::Full | Delivery::Closed => {
                 // not in a mailbox: say nothing, the sender will try again
+                remember(&seen);
                 bump(&inner.counters.backpressure);
                 return;
             }
         }
-        seen.mark(frame.seq, window);
-        atomically_blocking(|tx| inner.seen.insert(tx, from.clone(), seen.clone()));
+        seen.mark(frame.seq);
+        remember(&seen);
         self.ack(from, &frame).await;
     }
 
@@ -423,29 +495,29 @@ impl<T: Transport> Node<T> {
     }
 
     /// Keep sending one message until it is acknowledged or the schedule ends.
-    async fn deliver(
-        &self,
-        peer: NodeId,
-        seq: u64,
-        frame: Vec<u8>,
-        pending: Pending,
-        actor: String,
-    ) {
+    async fn deliver(&self, peer: NodeId, frame: Frame, pending: Pending) {
         let inner = &self.inner;
         let mut step = inner.config.resend.start();
         let mut status = pending.status.subscribe();
         let mut first = true;
+        let mut last_delay = None;
         loop {
             if !first {
                 bump(&inner.counters.resent);
             }
             first = false;
-            if inner.transport.send(&peer, frame.clone()).await.is_err() {
+            // each send says anew how far the sender has got, so the receiver's memory follows
+            let bytes = frame.clone().with_low(self.low(&peer)).encode();
+            if inner.transport.send(&peer, bytes).await.is_err() {
                 bump(&inner.counters.transport_errors);
             }
-            let Some(delay) = step(&()) else {
-                break;
+            // the schedule is over: the send just made still gets the time of the last delay for its acknowledgement
+            let (delay, is_last) = match (step(&()), last_delay) {
+                (Some(d), _) => (d, false),
+                (None, Some(d)) => (d, true),
+                (None, None) => break,
             };
+            last_delay = Some(delay);
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 changed = status.changed() => {
@@ -457,17 +529,19 @@ impl<T: Transport> Node<T> {
             if *status.borrow() != Status::InFlight {
                 return;
             }
+            if is_last {
+                break;
+            }
         }
-        // the schedule is over: one last look, then give up
-        let key = (peer.clone(), seq);
-        if atomically_blocking(|tx| inner.outbox.remove(tx, &key)).is_some() {
+        // one last look, then give up
+        if self.finish(&(peer.clone(), frame.seq)).is_some() {
             bump(&inner.counters.undelivered);
             pending.status.send_replace(Status::Undelivered);
             if let Some(f) = &inner.config.on_undelivered {
                 f(&Undelivered {
                     to: peer,
-                    actor,
-                    seq,
+                    actor: frame.actor,
+                    seq: frame.seq,
                 });
             }
         }
@@ -563,20 +637,32 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
             .acquire_owned()
             .await
             .map_err(|_| RemoteError::Closed)?;
-        let seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        let frame =
-            Frame::data(inner.session, seq, &self.actor, self.codec.encode(message)).encode();
+        let payload = self.codec.encode(message);
         let (status_tx, status_rx) = watch::channel(Status::InFlight);
         let pending = Pending {
             status: Arc::new(status_tx),
         };
-        let key = (self.peer.clone(), seq);
-        atomically_blocking(|tx| inner.outbox.insert(tx, key.clone(), pending.clone()));
+        let peer = self.peer.clone();
+        // the number is taken and the message put in the outbox in one step: the numbers towards a node have no holes
+        let seq = atomically_blocking(|tx| {
+            let mut out = inner.peers.get(tx, &peer)?.unwrap_or(Outgoing {
+                next: 1,
+                open: BTreeSet::new(),
+            });
+            let seq = out.next;
+            out.next += 1;
+            out.open.insert(seq);
+            inner.peers.insert(tx, peer.clone(), out)?;
+            inner
+                .outbox
+                .insert(tx, (peer.clone(), seq), pending.clone())?;
+            Ok(seq)
+        });
+        let frame = Frame::data(inner.session, seq, &self.actor, payload);
         bump(&inner.counters.sent);
         let node = self.node.clone();
-        let (peer, actor) = (self.peer.clone(), self.actor.clone());
         tokio::spawn(async move {
-            node.deliver(peer, seq, frame, pending, actor).await;
+            node.deliver(peer, frame, pending).await;
             drop(permit);
         });
         Ok(status_rx)
@@ -585,13 +671,14 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
 
 #[cfg(test)]
 mod tests {
-    use super::Seen;
+    use super::{Outgoing, Seen};
+    use std::collections::BTreeSet;
 
     #[test]
     fn the_contiguous_run_collapses_into_the_floor() {
         let mut s = Seen::new(1);
         for n in [1, 2, 3] {
-            s.mark(n, 8);
+            s.mark(n);
         }
         assert_eq!((s.floor, s.above.len()), (3, 0));
         assert!(s.contains(2) && !s.contains(4));
@@ -600,40 +687,79 @@ mod tests {
     #[test]
     fn a_number_ahead_of_a_gap_is_remembered_and_absorbed_when_the_gap_fills() {
         let mut s = Seen::new(1);
-        s.mark(1, 8);
-        s.mark(3, 8);
-        s.mark(4, 8);
+        s.mark(1);
+        s.mark(3);
+        s.mark(4);
         assert_eq!(
             (s.floor, s.above.iter().copied().collect::<Vec<_>>()),
             (1, vec![3, 4])
         );
         assert!(s.contains(3) && !s.contains(2));
-        s.mark(2, 8);
+        s.mark(2);
         assert_eq!((s.floor, s.above.len()), (4, 0));
     }
 
     #[test]
     fn marking_an_old_number_again_changes_nothing() {
         let mut s = Seen::new(1);
-        s.mark(1, 8);
-        s.mark(2, 8);
-        s.mark(1, 8);
+        s.mark(1);
+        s.mark(2);
+        s.mark(1);
         assert_eq!((s.floor, s.above.len()), (2, 0));
     }
 
     #[test]
-    fn too_many_gaps_forget_the_oldest_so_the_memory_is_bounded() {
+    fn a_full_window_has_room_only_for_the_next_of_the_run_and_never_calls_a_missing_number_seen() {
         let mut s = Seen::new(1);
-        // 2, 4, 6, ... are seen, the odd ones never come (given up on): with a window of 3 the oldest gap is closed over
-        for n in [2, 4, 6, 8] {
-            s.mark(n, 3);
+        // 1 is missing; 2, 3 and 4 came
+        for n in [2, 3, 4] {
+            assert!(s.has_room_for(n, 3));
+            s.mark(n);
         }
-        assert!(s.above.len() <= 3);
-        assert!(
-            s.floor >= 2,
-            "the floor moved past the oldest gap: {}",
-            s.floor
+        assert!(!s.has_room_for(5, 3), "a fourth number beyond the run");
+        assert!(!s.contains(1), "the missing one is still missing");
+        assert!(s.has_room_for(1, 3), "and is always welcome");
+        s.mark(1);
+        assert_eq!((s.floor, s.above.len()), (4, 0));
+        assert!(s.has_room_for(6, 3));
+    }
+
+    #[test]
+    fn what_the_sender_calls_finished_is_forgotten_one_by_one_and_known_as_a_whole() {
+        let mut s = Seen::new(1);
+        for n in [2, 4, 5, 9] {
+            s.mark(n);
+        }
+        // 1 and 3 were given up on: the sender is at 6 now
+        s.finished_below(6);
+        assert_eq!(
+            (s.floor, s.above.iter().copied().collect::<Vec<_>>()),
+            (5, vec![9])
         );
-        assert!(s.contains(2) && s.contains(8));
+        assert!(
+            s.contains(1) && s.contains(3),
+            "finished: not to be delivered late"
+        );
+        // an older frame says less: nothing goes back
+        s.finished_below(2);
+        s.finished_below(0);
+        assert_eq!(s.floor, 5);
+        // and the run goes on through what was held
+        s.finished_below(9);
+        assert_eq!((s.floor, s.above.len()), (9, 0));
+    }
+
+    #[test]
+    fn the_lowest_open_number_is_what_a_sender_reports_and_the_next_one_when_none_is_open() {
+        let mut out = Outgoing {
+            next: 1,
+            open: BTreeSet::new(),
+        };
+        assert_eq!(out.low(), 1);
+        out.open.extend([3, 5]);
+        out.next = 6;
+        assert_eq!(out.low(), 3);
+        out.open.clear();
+        assert_eq!(out.low(), 6);
     }
 }

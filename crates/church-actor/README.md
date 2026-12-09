@@ -53,16 +53,22 @@ transport is one `impl Transport`.
 
 **What is promised: at-least-once delivery with de-duplication.**
 
-- The sender numbers each message and keeps it until the receiver **acknowledges** it, sending it again on a `church-schedule` schedule meanwhile. When the schedule ends it gives up,
-  counts it and calls `on_undelivered`.
+- The sender numbers each message (1, 2, 3, ... per receiving node) and keeps it until the receiver **acknowledges** it, sending it again on a `church-schedule` schedule meanwhile. When the schedule ends the last resend gets one more delay for its
+  acknowledgement; then the sender gives up, counts it and calls `on_undelivered`.
 - The receiver acknowledges a message once it is **in the actor's mailbox**, and remembers the numbers it has seen, so a message sent twice (a lost ack, a duplicating network) reaches the
-  actor once. A restarted sender starts a new session, so its fresh numbering is not mistaken for old repeats.
+  actor once. A restarted sender starts a new (later) session, so its fresh numbering is not mistaken for old repeats, and a late
+  frame of its earlier life is ignored.
+- What the receiver remembers is **bounded, never at the price of a message**: every frame says which numbers the sender has finished with, and the receiver forgets those. If one
+  message is slow and `dedupe_window` later ones are already held, the receiver takes no more from that sender (unacknowledged, so they are resent) until the slow one arrives or
+  is given up on. It never guesses that a number it has not seen was seen.
 - A full mailbox is **not acknowledged**: the sender backs off and retries, so back-pressure crosses the network. `max_outstanding` bounds what a sender keeps in flight.
 
-**What is not promised:** ordering while frames are lost (a message can overtake one that is being resent); survival of a *sender* restart (the outbox is in memory); and it is
+**What is not promised:** ordering while frames are lost (a message can overtake one that is being resent); survival of a *sender* restart (the outbox is in memory); that a message reported
+undelivered did not arrive (only that no acknowledgement did); and it is
 not a distributed transaction: nothing here makes two nodes agree. STM is inside one process; between machines this is message passing over a transport you choose.
 
-Checked by tests that drop, duplicate and split the network (a thousand messages through a network that loses and repeats frames arrive once each), and by breaking the de-duplication
-and the session check on purpose and seeing tests fail.
+Checked by tests that drop, duplicate and split the network (a thousand messages through a network that loses and repeats frames arrive once each), and by breaking the de-duplication,
+the session check, the finished-numbers report and the last wait on purpose and seeing tests fail. One sender, a full window and a lost frame (the case that used to lose a message while
+reporting it delivered) is a test of its own.
 
 MIT OR Apache-2.0.

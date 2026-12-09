@@ -535,3 +535,165 @@ async fn sending_to_a_node_nobody_runs_is_lost_quietly_and_the_network_counts_it
         "the node is shut down"
     );
 }
+
+fn config(resend: Schedule<()>, dedupe_window: usize) -> NodeConfig {
+    NodeConfig {
+        resend,
+        dedupe_window,
+        ..NodeConfig::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_resent_after_more_later_ones_than_the_receiver_remembers_is_still_delivered() {
+    // the first frame is lost and resent only after 300 ms; ten later messages arrive meanwhile, and the receiver holds four numbers at most.
+    // It used to close over the gap and take the resend for a repeat: acknowledged, reported delivered, and never given to the actor
+    let mut p = pair(
+        config(Schedule::constant(Duration::from_millis(300)).take(20), 4),
+        64,
+        None,
+    );
+    p.net.drop_next(1);
+    let first = {
+        let to_b = p.to_b.clone();
+        tokio::spawn(async move { to_b.send_confirmed(&0).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let later: Vec<_> = (1..=10u32)
+        .map(|n| {
+            let to_b = p.to_b.clone();
+            tokio::spawn(async move { to_b.send_confirmed(&n).await })
+        })
+        .collect();
+    assert_eq!(first.await.unwrap(), Ok(Confirmation::Delivered));
+    for t in later {
+        assert_eq!(t.await.unwrap(), Ok(Confirmation::Delivered));
+    }
+    let mut got = drain(&mut p.out).await;
+    got.sort_unstable();
+    assert_eq!(got, (0..=10).collect::<Vec<u32>>(), "each once, none lost");
+    let stats = p.b.stats();
+    assert_eq!(stats.received, 11);
+    assert!(
+        stats.backpressure > 0,
+        "the ones beyond the window were made to wait, not guessed at"
+    );
+    assert_eq!(p.a.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_given_up_on_does_not_hold_the_receiver_back_for_ever() {
+    // the first message is never delivered (three sends lost, then given up on). The receiver holds two numbers at most: without word from the
+    // sender that the first is finished, the third message after it would wait for ever
+    let mut p = pair(
+        config(Schedule::constant(Duration::from_millis(20)).take(2), 2),
+        64,
+        None,
+    );
+    p.net.drop_next(3);
+    assert_eq!(
+        p.to_b.send_confirmed(&0).await,
+        Ok(Confirmation::Undelivered)
+    );
+    for n in 1..=20u32 {
+        assert_eq!(
+            p.to_b.send_confirmed(&n).await,
+            Ok(Confirmation::Delivered),
+            "{n}"
+        );
+    }
+    assert_eq!(drain(&mut p.out).await, (1..=20).collect::<Vec<u32>>());
+    assert_eq!(p.b.stats().backpressure, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_receiving_node_gets_numbers_without_holes() {
+    // one sender, two receivers, turn about. With one numbering for both, each would see every second number, hold them all as "beyond a gap",
+    // and (holding two at most) stop taking messages
+    let net = MemoryNetwork::new();
+    let cfg = config(Schedule::constant(Duration::from_millis(20)).take(3), 2);
+    let ids = [NodeId::new("a"), NodeId::new("b"), NodeId::new("c")];
+    let nodes: Vec<_> = ids
+        .iter()
+        .map(|id| Node::new(id.clone(), net.endpoint(id), cfg.clone()))
+        .collect();
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let actor = spawn(
+        Sink {
+            out: tx,
+            hold: None,
+        },
+        1024,
+    );
+    nodes[1].expose("sink", &actor.addr(), codec());
+    nodes[2].expose("sink", &actor.addr(), codec());
+    let _running: Vec<_> = nodes.iter().map(Node::start).collect();
+    let to_b = nodes[0].remote(&ids[1], "sink", codec());
+    let to_c = nodes[0].remote(&ids[2], "sink", codec());
+    for n in 0..50u32 {
+        assert_eq!(to_b.send_confirmed(&n).await, Ok(Confirmation::Delivered));
+        assert_eq!(
+            to_c.send_confirmed(&(1_000 + n)).await,
+            Ok(Confirmation::Delivered)
+        );
+    }
+    assert_eq!(drain(&mut out).await.len(), 100);
+    for receiver in &nodes[1..] {
+        let s = receiver.stats();
+        assert_eq!((s.received, s.backpressure, s.duplicates), (50, 0, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_resend_is_given_time_to_be_acknowledged() {
+    // one resend allowed; the first frame is lost, the resend arrives. Giving up right after sending it reported a delivered message as undelivered
+    let mut p = pair(
+        config(Schedule::constant(Duration::from_millis(100)).take(1), 16),
+        8,
+        None,
+    );
+    p.net.drop_next(1);
+    assert_eq!(p.to_b.send_confirmed(&7).await, Ok(Confirmation::Delivered));
+    assert_eq!(drain(&mut p.out).await, [7]);
+    let s = p.a.stats();
+    assert_eq!((s.resent, s.acked, s.undelivered), (1, 1, 0));
+    // and when the resend is lost too, it gives up one delay after it: 200 ms in all
+    p.net.drop_next(2);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        p.to_b.send_confirmed(&8).await,
+        Ok(Confirmation::Undelivered)
+    );
+    assert_eq!(start.elapsed(), Duration::from_millis(200));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_frame_of_a_senders_earlier_life_neither_arrives_nor_wipes_what_is_known_of_the_present_one()
+ {
+    use church_actor::{Frame, Transport};
+    let mut p = pair(quick(), 8, None);
+    // a sender written by hand, so the sessions are ours to choose
+    let x = NodeId::new("x");
+    let wire = p.net.endpoint(&x);
+    let frame = |session: u64, seq: u64, n: u32| {
+        Frame::data(session, seq, "sink", n.to_le_bytes().to_vec())
+            .with_low(seq)
+            .encode()
+    };
+    let send = |bytes: Vec<u8>| async {
+        wire.send(p.b.id(), bytes).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    send(frame(100, 1, 1)).await;
+    send(frame(100, 2, 2)).await;
+    // a frame of the life before arrives late
+    send(frame(50, 1, 99)).await;
+    // and the present life's messages are still known: a repeat is a repeat
+    send(frame(100, 1, 1)).await;
+    send(frame(100, 2, 2)).await;
+    // a later life starts from 1 again
+    send(frame(200, 1, 3)).await;
+    let s = p.b.stats();
+    assert_eq!((s.received, s.stale, s.duplicates), (3, 1, 2));
+    assert_eq!(drain(&mut p.out).await, [1, 2, 3]);
+}

@@ -116,6 +116,9 @@ pub struct Frame {
     pub session: u64,
     /// The number of the message among those of this session sent to this node.
     pub seq: u64,
+    /// In a data frame: the lowest number the sender is still trying to deliver to this node. Every lower number is finished (acknowledged, or given up on) and
+    /// will not be sent again, so the receiver need not remember it. 0 in an ack.
+    pub low: u64,
     /// The name an actor is exposed under (empty in an ack).
     pub actor: String,
     /// The encoded message (empty in an ack).
@@ -146,18 +149,19 @@ impl std::fmt::Display for FrameError {
 impl std::error::Error for FrameError {}
 
 const MAGIC: u8 = 0xC4;
-const VERSION: u8 = 1;
-/// magic, version, kind, session, seq, name length
-const HEADER: usize = 1 + 1 + 1 + 8 + 8 + 2;
+const VERSION: u8 = 2;
+/// magic, version, kind, session, seq, low, name length
+const HEADER: usize = 1 + 1 + 1 + 8 + 8 + 8 + 2;
 
 impl Frame {
-    /// A data frame.
+    /// A data frame (with nothing said about lower numbers: see [`with_low`](Self::with_low)).
     #[must_use]
     pub fn data(session: u64, seq: u64, actor: &str, payload: Vec<u8>) -> Self {
         Self {
             kind: Kind::Data,
             session,
             seq,
+            low: 0,
             actor: actor.to_string(),
             payload,
         }
@@ -170,12 +174,20 @@ impl Frame {
             kind: Kind::Ack,
             session,
             seq,
+            low: 0,
             actor: String::new(),
             payload: Vec::new(),
         }
     }
 
-    /// The bytes: `0xC4`, version, kind, session and seq (little endian), name length (u16), name, payload. A name longer than 65 535 bytes is cut.
+    /// The same frame saying that every number below `low` is finished.
+    #[must_use]
+    pub fn with_low(mut self, low: u64) -> Self {
+        self.low = low;
+        self
+    }
+
+    /// The bytes: `0xC4`, version, kind, session, seq and low (little endian), name length (u16), name, payload. A name longer than 65 535 bytes is cut.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let name = self.actor.as_bytes();
@@ -189,6 +201,7 @@ impl Frame {
         });
         out.extend_from_slice(&self.session.to_le_bytes());
         out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.low.to_le_bytes());
         out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         out.extend_from_slice(name);
         out.extend_from_slice(&self.payload);
@@ -212,7 +225,7 @@ impl Frame {
         };
         let word =
             |from: usize| u64::from_le_bytes(head[from..from + 8].try_into().unwrap_or([0; 8]));
-        let name_len = usize::from(u16::from_le_bytes([head[19], head[20]]));
+        let name_len = usize::from(u16::from_le_bytes([head[27], head[28]]));
         let rest = &bytes[HEADER..];
         let name = rest.get(..name_len).ok_or(FrameError::Truncated)?;
         let actor = std::str::from_utf8(name).map_err(|_| FrameError::BadName)?;
@@ -220,6 +233,7 @@ impl Frame {
             kind,
             session: word(3),
             seq: word(11),
+            low: word(19),
             actor: actor.to_string(),
             payload: rest[name_len..].to_vec(),
         })
