@@ -181,6 +181,9 @@ type Route = Arc<dyn Fn(&NodeId, &[u8]) -> Delivery + Send + Sync>;
 /// The name answers to remote questions are sent to. Not a name an actor can be exposed under by accident.
 const REPLY_ROUTE: &str = "\u{0}reply";
 
+/// The bytes before a question and before its answer: the asker's session and the question's number.
+const TOKEN: usize = 16;
+
 /// Where a remote question stands.
 #[derive(Clone)]
 enum Answered {
@@ -287,8 +290,8 @@ struct Inner<T> {
     outbox: TMap<(NodeId, u64), Pending>,
     routes: TMap<String, Route>,
     seen: TMap<NodeId, Seen>,
-    /// The remote questions waiting for their answer, by the number each was sent with.
-    asks: TMap<u64, Arc<watch::Sender<Answered>>>,
+    /// The remote questions waiting for their answer, by the number each was sent with, and the node each was put to: only that node may answer it.
+    asks: TMap<u64, (NodeId, Arc<watch::Sender<Answered>>)>,
     next_ask: AtomicU64,
     counters: Counters,
 }
@@ -424,7 +427,8 @@ impl<T: Transport> Node<T> {
         // weak: the route lives inside the node, and must not keep it alive
         let node: Weak<Inner<T>> = Arc::downgrade(&self.inner);
         let route: Route = Arc::new(move |from: &NodeId, bytes: &[u8]| {
-            let Some((id, body)) = bytes.split_first_chunk::<8>() else {
+            // the asker's token (its session and the question's number) is sent back as it came
+            let Some((id, body)) = bytes.split_first_chunk::<TOKEN>() else {
                 return Delivery::Undecodable;
             };
             let Ok(q) = question.decode(body) else {
@@ -520,18 +524,29 @@ impl<T: Transport> Node<T> {
         Ok(status_rx)
     }
 
-    /// An answer to a question this node asked.
-    fn on_reply(&self, bytes: &[u8]) {
-        let Some((id, rest)) = bytes.split_first_chunk::<8>() else {
+    /// An answer to a question this node asked. Taken only from the node the question was put to, and only for a question of this life of the node: a
+    /// third node cannot answer in its place by guessing the number, and an answer to a question of an earlier life cannot land on a new one.
+    fn on_reply(&self, from: &NodeId, bytes: &[u8]) {
+        let Some((token, rest)) = bytes.split_first_chunk::<TOKEN>() else {
             return;
         };
+        let (session, id) = token.split_at(8);
+        if session != self.inner.session.to_le_bytes() {
+            return;
+        }
+        let id = u64::from_le_bytes(id.try_into().unwrap_or_default());
         let answer = match rest.split_first() {
             Some((1, body)) => Answered::Reply(Arc::from(body)),
             _ => Answered::NoReply,
         };
-        let id = u64::from_le_bytes(*id);
-        // not there: the asker stopped waiting
-        if let Some(waiting) = atomically_blocking(|tx| self.inner.asks.remove(tx, &id)) {
+        let waiting = atomically_blocking(|tx| {
+            match self.inner.asks.get(tx, &id)? {
+                Some((asked, _)) if asked == *from => self.inner.asks.remove(tx, &id),
+                // not there (the asker stopped waiting), or not this node's to answer
+                _ => Ok(None),
+            }
+        });
+        if let Some((_, waiting)) = waiting {
             waiting.send_replace(answer);
         }
     }
@@ -628,8 +643,8 @@ impl<T: Transport> Node<T> {
         let inner = &self.inner;
         let route: Route = if frame.actor == REPLY_ROUTE {
             let node = self.clone();
-            Arc::new(move |_: &NodeId, bytes: &[u8]| {
-                node.on_reply(bytes);
+            Arc::new(move |from: &NodeId, bytes: &[u8]| {
+                node.on_reply(from, bytes);
                 Delivery::Delivered
             })
         } else {
@@ -924,12 +939,17 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
         let id = inner.next_ask.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, mut answer_rx) = watch::channel(Answered::Waiting);
         let answer_tx = Arc::new(answer_tx);
-        atomically_blocking(|tx| inner.asks.insert(tx, id, Arc::clone(&answer_tx)));
+        atomically_blocking(|tx| {
+            inner
+                .asks
+                .insert(tx, id, (self.peer.clone(), Arc::clone(&answer_tx)))
+        });
         let _forget = Forget {
             node: &self.node,
             id,
         };
-        let mut payload = id.to_le_bytes().to_vec();
+        let mut payload = inner.session.to_le_bytes().to_vec();
+        payload.extend(id.to_le_bytes());
         payload.extend(self.question.encode(question));
         let answered = async {
             let mut delivery = self

@@ -201,6 +201,79 @@ async fn an_asker_that_stops_waiting_leaves_nothing_behind_and_a_late_answer_is_
     assert_eq!(ask.ask(&5, WAIT).await, Ok("5 squared is 25".to_string()));
 }
 
+/// An actor that hands every question's reply to the test, to be answered when the test likes.
+struct Holder(tokio::sync::mpsc::UnboundedSender<Reply<String>>);
+
+impl Actor for Holder {
+    type Message = Reply<String>;
+    async fn handle(&mut self, reply: Reply<String>, _: &Context<Reply<String>>) {
+        let _ = self.0.send(reply);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_node_that_was_asked_can_answer_and_only_a_question_of_this_life() {
+    let net = MemoryNetwork::new();
+    let (ida, idb) = (NodeId::new("a"), NodeId::new("b"));
+    let b = Node::new(idb.clone(), net.endpoint(&idb), quick());
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let holder = spawn(Holder(held_tx), 8);
+    b.expose_ask("hold", &holder.addr(), num(), text(), |_: u32, reply| reply);
+    let _b_running = b.start();
+
+    // the first life of node a asks, and is gone before the answer
+    let first_life = Node::new(ida.clone(), net.endpoint(&ida), quick());
+    let first_running = first_life.start();
+    let ask = first_life.remote_ask(&idb, "hold", num(), text());
+    let first = tokio::spawn(async move { ask.ask(&1, WAIT).await });
+    let reply_to_first = held.recv().await.expect("the first question");
+    first.abort();
+    drop(first_running);
+
+    // its second life asks again: the numbering of questions starts over, so this is "question 1" too
+    let a = Node::new(ida.clone(), net.endpoint(&ida), quick());
+    let _a_running = a.start();
+    let ask = a.remote_ask(&idb, "hold", num(), text());
+    let second = tokio::spawn(async move { ask.ask(&2, WAIT).await });
+    let reply_to_second = held.recv().await.expect("the second question");
+
+    // the answer to the first life's question arrives now: it is not this life's
+    reply_to_first.send("for the first life".to_string());
+    // and a third node answers "question 1" in b's place, with a token it could have read off the wire
+    let seen_on_the_wire = {
+        let listener = net.endpoint(&NodeId::new("listener"));
+        let probe = a.remote_ask::<u32, u32>(&NodeId::new("listener"), "x", num(), num());
+        tokio::spawn(async move { probe.ask(&0, Duration::from_millis(1)).await });
+        let (_, bytes) = listener.receive().await.expect("open").expect("a frame");
+        church_actor::Frame::decode(&bytes)
+            .expect("a frame")
+            .payload[..8]
+            .to_vec()
+    };
+    let forged = [
+        seen_on_the_wire,
+        1u64.to_le_bytes().to_vec(),
+        vec![1],
+        b"forged".to_vec(),
+    ]
+    .concat();
+    raw(
+        &net,
+        "mallory",
+        &ida,
+        church_actor::Frame::data(1, 1, "\u{0}reply", forged).encode(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!second.is_finished(), "neither was taken for the answer");
+
+    reply_to_second.send("the real answer".to_string());
+    assert_eq!(
+        second.await.expect("the asker"),
+        Ok("the real answer".to_string())
+    );
+}
+
 /// A frame as a node would send it, from `from` to `b`.
 async fn raw(net: &MemoryNetwork, from: &str, to: &NodeId, frame: Vec<u8>) {
     let wire = net.endpoint(&NodeId::new(from));
@@ -273,7 +346,7 @@ mod auth {
         assert_eq!(ask.ask(&6, WAIT).await, Ok("6 squared is 36".to_string()));
 
         // no tag at all, in the name of a real node
-        let question = [1u64.to_le_bytes().to_vec(), 9u32.to_le_bytes().to_vec()].concat();
+        let question = [vec![0; 16], 9u32.to_le_bytes().to_vec()].concat();
         let forged = church_actor::Frame::data(u64::MAX, 1, "square", question).encode();
         raw(&net, "a", b.id(), forged.clone()).await;
         // a tag made with another key

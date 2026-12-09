@@ -20,9 +20,21 @@ impl std::fmt::Display for MqttError {
 
 impl std::error::Error for MqttError {}
 
+/// The topic of a node's inbox. The name is one topic level whatever it contains: `/` would make more levels, and `+` or `#` would make a subscription to it
+/// match other nodes' inboxes (a node called `+` would read everyone's messages), so those and `%` are escaped.
 fn topic(node: &str) -> String {
-    format!("church/{node}/in")
+    let mut level = String::with_capacity(node.len());
+    for c in node.chars() {
+        match c {
+            '/' | '+' | '#' | '%' | '\0' => level.push_str(&format!("%{:02X}", c as u32)),
+            c => level.push(c),
+        }
+    }
+    format!("church/{level}/in")
 }
+
+/// Frames received and not yet taken by the node. When it is full the connection is not read, so a flood waits at the broker instead of growing this process.
+const INBOX: usize = 1024;
 
 /// What goes in an MQTT payload: the sender's name (length-prefixed) and the frame.
 fn wrap(from: &NodeId, frame: &[u8]) -> Vec<u8> {
@@ -47,7 +59,7 @@ fn unwrap_payload(payload: &[u8]) -> Option<(NodeId, Vec<u8>)> {
 pub struct MqttTransport {
     me: NodeId,
     client: AsyncClient,
-    rx: Mutex<mpsc::UnboundedReceiver<(NodeId, Vec<u8>)>>,
+    rx: Mutex<mpsc::Receiver<(NodeId, Vec<u8>)>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -65,7 +77,7 @@ impl MqttTransport {
     #[must_use]
     pub fn with_options(id: &NodeId, options: MqttOptions) -> Self {
         let (client, eventloop) = AsyncClient::new(options, 256);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INBOX);
         let pump = tokio::spawn(pump(client.clone(), eventloop, topic(id.as_str()), tx));
         Self {
             me: id.clone(),
@@ -81,7 +93,7 @@ async fn pump(
     client: AsyncClient,
     mut eventloop: EventLoop,
     own_topic: String,
-    tx: mpsc::UnboundedSender<(NodeId, Vec<u8>)>,
+    tx: mpsc::Sender<(NodeId, Vec<u8>)>,
 ) {
     loop {
         match eventloop.poll().await {
@@ -90,7 +102,7 @@ async fn pump(
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 if let Some(item) = unwrap_payload(&p.payload)
-                    && tx.send(item).is_err()
+                    && tx.send(item).await.is_err()
                 {
                     return; // nobody receives any more
                 }
@@ -159,6 +171,16 @@ mod tests {
     #[test]
     fn the_topic_is_the_nodes_own() {
         assert_eq!(topic("hub"), "church/hub/in");
+        // a name cannot reach into other topics or widen a subscription
+        assert_eq!(topic("+"), "church/%2B/in");
+        assert_eq!(topic("#"), "church/%23/in");
+        assert_eq!(topic("a/b"), "church/a%2Fb/in");
+        assert_eq!(
+            topic("a%2Fb"),
+            "church/a%252Fb/in",
+            "and two names never share a topic"
+        );
+        assert_eq!(topic("x\0"), "church/x%00/in");
         assert!(MqttError("x".into()).to_string().contains("mqtt: x"));
     }
 }

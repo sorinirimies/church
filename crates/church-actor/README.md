@@ -66,7 +66,8 @@ transport is one `impl Transport`.
 
 **Questions across nodes.** `node.expose_ask("square", &addr, question_codec, answer_codec, Msg::Square)` on one side, `node.remote_ask(&peer, "square", ..)` and
 `asker.ask(&7, Duration::from_secs(2)).await` on the other. The question and the answer both travel with the guarantees above: resent until acknowledged, asked once. Every way
-it can fail has its own error: `Undelivered`, `NoReply` (the actor dropped the reply or crashed on it; told at once), `TimedOut`, `Undecodable`.
+it can fail has its own error: `Undelivered`, `NoReply` (the actor dropped the reply or crashed on it; told at once), `TimedOut`, `Undecodable`. An answer is taken only from
+the node that was asked, and only for a question of this life of the asker: a third node cannot answer by guessing the question's number.
 
 **What a peer can make a node hold is bounded.** A frame larger than `max_frame_bytes` (1 MiB) is dropped unread; at most `max_senders` (4 096) senders are remembered, so made-up
 sender names cannot grow memory; per sender at most `dedupe_window` numbers; `accept_from` drops frames from any node not on a list.
@@ -75,6 +76,12 @@ sender names cannot grow memory; per sender at most `dedupe_window` numbers; `ac
 HMAC-SHA256 tag over sender, receiver and content, and a frame without a valid one is dropped and counted. That stops forged messages, forged acknowledgements, altered frames and
 frames redirected to another node. It is one key for the fleet (any holder can speak in any name), it does not encrypt (use TLS on the transport), and a receiver that has
 restarted cannot tell a replayed old frame from a new one.
+
+**MQTT** (feature `mqtt`): a node's name is one topic level whatever it contains (`/`, `+` and `#` are escaped, so a node called `+` does not read everyone's inbox), and what is
+received and not yet handled is bounded (a flood waits at the broker).
+
+**Scale, as far as it is tested:** 10 000 actors in one process, and 300 nodes in one process sending to a hub and to each other with nothing lost. Thousands of nodes on a
+real network are not tested here.
 
 **What it costs** (`cargo bench -p church-actor`, medians, one machine under other load):
 
