@@ -143,11 +143,26 @@ async fn ordered_delivery_keeps_the_order_through_a_full_mailbox_and_a_network_t
     assert_eq!(got, (0..200).collect::<Vec<u32>>(), "each once, in order");
 }
 
-fn temp(name: &str) -> std::path::PathBuf {
+/// A directory of its own for one test, removed when the test ends (also when it fails).
+struct Temp(std::path::PathBuf);
+
+impl Temp {
+    fn journal(&self) -> std::path::PathBuf {
+        self.0.join("outbox.journal")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(name: &str) -> Temp {
     let dir = std::env::temp_dir().join(format!("church-journal-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a directory");
-    dir.join("outbox.journal")
+    Temp(dir)
 }
 
 fn entry(peer: &str, payload: &[u8]) -> Entry {
@@ -160,7 +175,8 @@ fn entry(peer: &str, payload: &[u8]) -> Entry {
 
 #[test]
 fn a_file_journal_keeps_what_is_not_crossed_out_across_reopening_and_ignores_a_torn_end() {
-    let path = temp("file");
+    let dir = temp("file");
+    let path = dir.journal();
     let j = FileJournal::open(&path, true).expect("a new journal");
     let one = j.append(&entry("b", b"one")).unwrap();
     let two = j.append(&entry("c", b"")).unwrap();
@@ -252,7 +268,8 @@ fn journaled(net: &MemoryNetwork, path: &std::path::Path) -> Node<MemoryTranspor
 
 #[test]
 fn a_node_that_dies_with_messages_undelivered_sends_them_in_its_next_life() {
-    let path = temp("node");
+    let dir = temp("node");
+    let path = dir.journal();
     let net = MemoryNetwork::new();
     let idb = NodeId::new("b");
 
