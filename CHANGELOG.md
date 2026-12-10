@@ -4,6 +4,20 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.7.0](https://github.com/sorinirimies/church/compare/v0.6.0...v0.7.0) — 2026-12-10
+
+### ✨ Features
+
+- No_std (with alloc) for church-stm, church-schedule, church-saga and church-seal ([`1b8e6dd`](https://github.com/sorinirimies/church/commit/1b8e6ddf435ba4d12ca0dbbc355fa5da5a2cd57b))
+
+### 📚 Documentation
+
+- Roadmap from Noren's review of 0.6.0, sorted by what it unlocks ([`473de28`](https://github.com/sorinirimies/church/commit/473de2835a23d2886f1c18936ed0e0449d2ffc25))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-10 ([`00fadae`](https://github.com/sorinirimies/church/commit/00fadae109e244fb3a6dc76420dea85d3bd0c6c4))
+
 ## [0.6.0](https://github.com/sorinirimies/church/compare/v0.5.2...v0.6.0) — 2026-12-10
 
 ### 🐛 Bug fixes
