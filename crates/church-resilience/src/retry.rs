@@ -2,11 +2,11 @@
 //! `retryWithExponentialBackoff`.
 
 use crate::policy::{Policy, Rejected};
+use alloc::sync::Arc;
 use church_schedule::Schedule;
 use church_stm::TVar;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// Settings of a [`RetryBudget`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,7 +59,7 @@ impl RetryBudget {
     /// A success earns tokens back (up to the maximum).
     pub fn record_success(&self) {
         let cfg = self.config;
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             tx.modify(&self.tokens, |t| (t + cfg.token_ratio).min(cfg.max_tokens))
                 .map(drop)
         });
@@ -68,7 +68,7 @@ impl RetryBudget {
     /// Spend one token on a retry; `false` when there is not one.
     #[must_use]
     pub fn try_withdraw(&self) -> bool {
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             let t = tx.read(&self.tokens)?;
             if t >= 1.0 {
                 tx.write(&self.tokens, t - 1.0);

@@ -10,8 +10,11 @@
     clippy::manual_async_fn,
     reason = "the returned future must be Send, which an async fn in a trait does not promise"
 )]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 mod adaptive_limiter;
 mod breaker_core;
@@ -34,6 +37,7 @@ mod shared_state;
 mod sliding_window;
 #[cfg(feature = "stream")]
 mod stream;
+mod sync;
 mod time_limiter;
 #[cfg(feature = "tower")]
 mod tower;
@@ -46,9 +50,9 @@ pub use cache::{
 };
 pub use chaos::{Chaos, ChaosConfig, ChaosError};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
-pub use clock::{
-    Clock, EpochClock, ManualClock, SharedClock, SystemClock, epoch_clock, system_clock,
-};
+pub use clock::{Clock, ManualClock, SharedClock, system_clock};
+#[cfg(feature = "std")]
+pub use clock::{EpochClock, SystemClock, epoch_clock};
 #[cfg(feature = "config")]
 pub use config::{
     AdaptiveLimiterSettings, BulkheadSettings, CircuitBreakerSettings, ConfigError, HedgeSettings,

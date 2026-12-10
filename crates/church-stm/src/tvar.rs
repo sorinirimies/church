@@ -161,7 +161,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::run_now(|tx| {
+        crate::run::atomically_now(|tx| {
             tx.write(self, value.clone());
             Ok(())
         });
@@ -172,7 +172,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::run_now(|tx| tx.modify(self, &mut f))
+        crate::run::atomically_now(|tx| tx.modify(self, &mut f))
     }
 
     /// Put `value` in and return what the variable held, as a transaction of its own.
@@ -180,7 +180,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::run_now(|tx| tx.swap(self, value.clone()))
+        crate::run::atomically_now(|tx| tx.swap(self, value.clone()))
     }
 
     pub(crate) fn erased(&self) -> Arc<dyn Erased> {

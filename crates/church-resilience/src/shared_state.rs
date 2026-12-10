@@ -9,18 +9,21 @@
 //! Every instance must agree on the time: use [`epoch_clock`](crate::epoch_clock) and keep clocks synchronised to well within the window or reset timeout.
 
 use crate::circuit_breaker::{CircuitBreakerConfig, CircuitState};
-use crate::clock::{SharedClock, epoch_clock};
+use crate::clock::SharedClock;
+#[cfg(feature = "std")]
+use crate::clock::epoch_clock;
 use crate::policy::{Policy, Rejected};
+use crate::sync::{String, ToString, format};
+use alloc::sync::Arc;
 use church_stm::TMap;
-use std::convert::Infallible;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::convert::Infallible;
+use core::future::Future;
+use core::time::Duration;
 
 /// A key-value store shared by every instance, with an atomic compare-and-set. Values are strings so any backend can hold them.
 pub trait SharedStateStore: Send + Sync {
     /// What a backend can fail with (a network error). [`Infallible`] for a store that cannot fail.
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: core::error::Error + Send + Sync + 'static;
 
     /// The value at `key`, if any.
     fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send;
@@ -153,8 +156,8 @@ impl<S> Clone for DistributedRateLimiter<S> {
     }
 }
 
-impl<S> std::fmt::Debug for DistributedRateLimiter<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<S> core::fmt::Debug for DistributedRateLimiter<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DistributedRateLimiter")
             .field("key", &self.key)
             .field("max_requests", &self.max_requests)
@@ -165,6 +168,7 @@ impl<S> std::fmt::Debug for DistributedRateLimiter<S> {
 
 impl<S: SharedStateStore> DistributedRateLimiter<S> {
     /// A limiter on `key` (stored as `rl:<key>`), on the wall clock. A `max_requests` of 0 becomes 1 and a zero `window` 1 ms.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn new(store: Arc<S>, key: &str, max_requests: u64, window: Duration) -> Self {
         Self::with_clock(store, key, max_requests, window, epoch_clock())
@@ -333,8 +337,8 @@ impl<S> Clone for DistributedCircuitBreaker<S> {
     }
 }
 
-impl<S> std::fmt::Debug for DistributedCircuitBreaker<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<S> core::fmt::Debug for DistributedCircuitBreaker<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DistributedCircuitBreaker")
             .field("key", &self.key)
             .field("config", &self.config)
@@ -344,6 +348,7 @@ impl<S> std::fmt::Debug for DistributedCircuitBreaker<S> {
 
 impl<S: SharedStateStore> DistributedCircuitBreaker<S> {
     /// A breaker on `key` (stored as `cb:<key>`), on the wall clock.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn new(store: Arc<S>, key: &str, config: CircuitBreakerConfig) -> Self {
         Self::with_clock(store, key, config, epoch_clock())

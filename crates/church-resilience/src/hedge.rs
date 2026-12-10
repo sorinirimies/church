@@ -3,8 +3,9 @@
 //! operation must be safe to run more than once at the same time (an idempotent read). Ported from the Kotlin `hedge`.
 
 use crate::policy::{Policy, Rejected};
-use std::future::Future;
-use std::time::Duration;
+use crate::sync::{Box, Vec, vec};
+use core::future::Future;
+use core::time::Duration;
 
 /// Settings of a [`Hedge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +91,7 @@ impl Policy for Hedge {
 
 /// The attempts that are running, each a boxed future so they can be of the same type.
 type Attempts<'a, T, E> =
-    Vec<std::pin::Pin<Box<dyn Future<Output = Result<T, Rejected<E>>> + Send + 'a>>>;
+    Vec<core::pin::Pin<Box<dyn Future<Output = Result<T, Rejected<E>>> + Send + 'a>>>;
 
 enum Step<T, E> {
     Finished(Result<T, Rejected<E>>),
@@ -102,8 +103,8 @@ async fn poll_any<'a, T, E>(
     attempts: &mut Attempts<'a, T, E>,
     mut timer: Option<&mut crate::policy::BoxFuture<'static, ()>>,
 ) -> Step<T, E> {
-    std::future::poll_fn(|cx| {
-        use std::task::Poll;
+    core::future::poll_fn(|cx| {
+        use core::task::Poll;
         for i in 0..attempts.len() {
             if let Poll::Ready(r) = attempts[i].as_mut().poll(cx) {
                 drop(attempts.swap_remove(i));

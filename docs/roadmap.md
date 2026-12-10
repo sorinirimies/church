@@ -31,7 +31,6 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Journal group commit (one flush per batch) | actor | `sync` is a flush per message today |
 | A shared test harness crate: deterministic network (loss, reorder, delay, bandwidth), virtual clock, seeded faults | new | `MemoryNetwork` and church-integration are most of it |
 | Durable sagas: progress in a journal, compensations resumed after a crash | saga | The property a saga exists for |
-| A tokio-free core of church-resilience behind a feature | resilience | State is already STM; tokio is only in the executors |
 | MSRV 1.90 for church-resilience and church-actor, or the 1.93 parts behind a feature | resilience, actor | The 1.93 need is one compiler limit in generic async policies: check whether a different signature avoids it |
 
 ## 3. Later, each its own piece of work
@@ -52,7 +51,8 @@ to the caller. Nothing here is promised; the order is the proposal.
 ## Done since this was written
 
 - `no_std` (with `alloc`) for church-stm, church-schedule, church-saga and church-seal (0.7).
+- church-resilience without tokio (`tokio` is a default feature; any executor through `set_timer`), and `no_std` (0.8).
 
 ## Not planned
 
-- `no_std` for church-resilience and church-actor: they are built on tokio.
+- `no_std` for church-actor until its delivery is a state machine.

@@ -7,14 +7,16 @@
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use crate::clock::{SharedClock, system_clock};
 use crate::policy::{Policy, Rejected};
+use crate::sync::AtomicU64;
+use crate::sync::HashSet;
+use crate::sync::{Box, String, ToString, Vec};
+use alloc::sync::Arc;
 use church_stm::TMap;
-use std::any::Any;
-use std::collections::HashSet;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use core::any::Any;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::Ordering;
+use core::time::Duration;
 
 type Operation<T, E> =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<T, E>> + Send>> + Send + Sync>;
@@ -53,8 +55,8 @@ pub struct FailoverExhausted<E> {
     pub attempts: Vec<FailoverAttempt<E>>,
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for FailoverExhausted<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for FailoverExhausted<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "all failover providers unavailable: ")?;
         for (i, a) in self.attempts.iter().enumerate() {
             if i > 0 {
@@ -69,7 +71,7 @@ impl<E: std::fmt::Display> std::fmt::Display for FailoverExhausted<E> {
     }
 }
 
-impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for FailoverExhausted<E> {}
+impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for FailoverExhausted<E> {}
 
 /// A [`FailoverBuilder`] was given something unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +84,8 @@ pub enum FailoverConfigError {
     NoProviders,
 }
 
-impl std::fmt::Display for FailoverConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FailoverConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BlankName => write!(f, "a failover provider name must not be blank"),
             Self::DuplicateName(n) => write!(f, "duplicate failover provider name: {n:?}"),
@@ -92,7 +94,7 @@ impl std::fmt::Display for FailoverConfigError {
     }
 }
 
-impl std::error::Error for FailoverConfigError {}
+impl core::error::Error for FailoverConfigError {}
 
 /// What a provider has done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,8 +118,8 @@ pub struct FailoverBuilder<T, E> {
     error: Option<FailoverConfigError>,
 }
 
-impl<T, E> std::fmt::Debug for FailoverBuilder<T, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T, E> core::fmt::Debug for FailoverBuilder<T, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FailoverBuilder")
             .field("providers", &self.providers.len())
             .finish_non_exhaustive()
@@ -222,8 +224,8 @@ impl<T, E> Clone for Failover<T, E> {
     }
 }
 
-impl<T, E> std::fmt::Debug for Failover<T, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T, E> core::fmt::Debug for Failover<T, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Failover")
             .field(
                 "providers",
@@ -402,8 +404,8 @@ pub struct FailoverRegistry {
     map: TMap<String, Arc<dyn Any + Send + Sync>>,
 }
 
-impl std::fmt::Debug for FailoverRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for FailoverRegistry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FailoverRegistry")
             .field("names", &self.names())
             .finish()
@@ -441,13 +443,13 @@ impl FailoverRegistry {
         let key = name.to_string();
         // one look decides "there with these types", "there with others" or "absent": two looks could see it absent and then present, when another
         // thread registers it in between, and report its types as wrong
-        if let Some(present) = church_stm::atomically_blocking(|tx| self.map.get(tx, &key)) {
+        if let Some(present) = church_stm::atomically_now(|tx| self.map.get(tx, &key)) {
             return Ok(present.downcast_ref::<Failover<T, E>>().cloned());
         }
         // built outside the transaction: building has no effect worth undoing, but a transaction must not run it many times
         let fresh = build(FailoverBuilder::new()).build()?;
         let stored: Arc<dyn Any + Send + Sync> = Arc::new(fresh);
-        let winner = church_stm::atomically_blocking(|tx| match self.map.get(tx, &key)? {
+        let winner = church_stm::atomically_now(|tx| match self.map.get(tx, &key)? {
             Some(present) => Ok(present),
             None => {
                 self.map.insert(tx, key.clone(), Arc::clone(&stored))?;
@@ -465,7 +467,7 @@ impl FailoverRegistry {
         E: Send + 'static,
     {
         let key = name.to_string();
-        church_stm::atomically_blocking(|tx| self.map.get(tx, &key))
+        church_stm::atomically_now(|tx| self.map.get(tx, &key))
             .and_then(|a| a.downcast_ref::<Failover<T, E>>().cloned())
     }
 
@@ -473,19 +475,19 @@ impl FailoverRegistry {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         let key = name.to_string();
-        church_stm::atomically_blocking(|tx| self.map.contains_key(tx, &key))
+        church_stm::atomically_now(|tx| self.map.contains_key(tx, &key))
     }
 
     /// Forget the failover called `name`; whether there was one.
     pub fn remove(&self, name: &str) -> bool {
         let key = name.to_string();
-        church_stm::atomically_blocking(|tx| self.map.remove(tx, &key)).is_some()
+        church_stm::atomically_now(|tx| self.map.remove(tx, &key)).is_some()
     }
 
     /// The names registered.
     #[must_use]
     pub fn names(&self) -> HashSet<String> {
-        church_stm::atomically_blocking(|tx| self.map.entries(tx))
+        church_stm::atomically_now(|tx| self.map.entries(tx))
             .into_iter()
             .map(|(k, _)| k)
             .collect()

@@ -5,8 +5,12 @@ use crate::tx::{Alone, Kind, Stm, Tx};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::pin::{Pin, pin};
-use core::task::{Context, Poll, Waker};
+use core::pin::Pin;
+#[cfg(any(loom, feature = "std"))]
+use core::pin::pin;
+#[cfg(any(loom, feature = "std"))]
+use core::task::Waker;
+use core::task::{Context, Poll};
 #[cfg(loom)]
 use loom::thread::{self, Thread};
 #[cfg(all(not(loom), feature = "std"))]
@@ -155,20 +159,45 @@ where
     Run::new(f, Result::is_ok)
 }
 
-/// Run a transaction that never waits in a `retry` to its end on the spot: a conflict makes it run again, nothing makes it sleep. For the one-variable
-/// shorthands (`write_atomic` and the like), which work without threads. Panics if `f` does wait: that would never end.
-pub(crate) fn run_now<T, F>(f: F) -> T
+/// Run a transaction that never waits to its end, here and now: for state that only changes (a counter, a breaker's state, a queue that is pushed to),
+/// on threads or without them. It runs again when something it read was committed over; a transaction that keeps losing runs alone (with the
+/// standard library). Works without the standard library, where [`atomically_blocking`] does not exist.
+///
+/// # Panics
+///
+/// When `f` waits ([`retry`](crate::Tx::retry), [`check`](crate::check) false, a `pop` on an empty queue): with nothing that could wake it, it would
+/// wait for ever. Use [`atomically`] (a future) for a transaction that may wait.
+pub fn atomically_now<T, F>(mut f: F) -> T
 where
     F: FnMut(&mut Tx) -> Stm<T>,
 {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut future = pin!(atomically(f));
-    for _ in 0..1_000_000 {
-        if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
-            return v;
+    let mut lost = 0u32;
+    loop {
+        let alone = (lost >= STARVED_AFTER).then(Alone::claim).flatten();
+        let mut tx = Tx::begin();
+        match f(&mut tx) {
+            Ok(value) => {
+                if tx.commit() {
+                    return value;
+                }
+            }
+            Err(abort) if abort.0 == Kind::Retry => {
+                panic!(
+                    "church-stm: a transaction run with `atomically_now` waited; use `atomically`"
+                )
+            }
+            Err(_) => {}
+        }
+        drop(alone);
+        lost = lost.saturating_add(1);
+        // back off a little, growing with each loss, so the transaction that won can finish
+        for _ in 0..(1u32 << lost.min(8)) {
+            core::hint::spin_loop();
+        }
+        if lost.is_multiple_of(64) {
+            crate::sync::pause();
         }
     }
-    panic!("a transaction run on the spot waited: use `atomically`");
 }
 
 #[cfg(any(loom, feature = "std"))]

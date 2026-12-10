@@ -6,9 +6,9 @@
 use crate::breaker_core::{Machine, Recorded, Recovery, Rule};
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use alloc::sync::Arc;
+use core::future::Future;
+use core::time::Duration;
 
 /// The state of a breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +97,8 @@ pub struct CircuitBreaker {
     machine: Machine<InARow>,
 }
 
-impl std::fmt::Debug for CircuitBreaker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for CircuitBreaker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CircuitBreaker")
             .field("config", &self.config)
             .field("state", &self.state())

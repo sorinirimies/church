@@ -5,13 +5,14 @@
 //! atomicity nor waiting). Every operation but loading is therefore a plain synchronous call.
 
 use crate::clock::SharedClock;
+use crate::sync::{Box, HashMap, Mutex, Vec, isolate, lock, vec};
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use async_lock::OnceCell;
-use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::hash::Hash;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use core::future::Future;
+use core::hash::Hash;
+use core::pin::Pin;
+use core::time::Duration;
 
 /// Which entry goes when the cache is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -149,16 +150,12 @@ impl<K, V> Clone for Cache<K, V> {
     }
 }
 
-impl<K, V> std::fmt::Debug for Cache<K, V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K, V> core::fmt::Debug for Cache<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Cache")
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<K, V> Cache<K, V>
@@ -223,12 +220,12 @@ where
         let all: Listeners<K, V> = lock(&self.listeners).clone();
         for event in &events {
             for l in &all {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
+                isolate(|| match event {
                     Event::Put(k, v) => l.on_put(k, v),
                     Event::Remove(k, v) => l.on_remove(k, v),
                     Event::Evict(k, v, why) => l.on_eviction(k, v, *why),
                     Event::Clear => l.on_clear(),
-                }));
+                });
             }
         }
     }
@@ -566,8 +563,8 @@ impl<K, V, E> Clone for LoadingCache<K, V, E> {
     }
 }
 
-impl<K, V, E> std::fmt::Debug for LoadingCache<K, V, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K, V, E> core::fmt::Debug for LoadingCache<K, V, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LoadingCache")
             .field("cache", &self.cache)
             .finish_non_exhaustive()

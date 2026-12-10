@@ -4,9 +4,10 @@
 //! which is run through `outer`. The usual order, outermost first, is retry, circuit breaker, rate limiter, bulkhead: a retry re-enters the breaker (which can refuse
 //! it), and the bulkhead bounds concurrency on the real resource.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use crate::sync::{Box, Vec, isolate};
+use alloc::sync::Arc;
+use core::future::Future;
+use core::pin::Pin;
 
 /// A boxed future, so a policy can be used through a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -26,8 +27,8 @@ pub enum Rejected<E> {
     TimedOut,
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for Rejected<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for Rejected<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Failed(e) => write!(f, "{e}"),
             Self::Full => write!(f, "no room: the bulkhead or limiter is full"),
@@ -38,8 +39,8 @@ impl<E: std::fmt::Display> std::fmt::Display for Rejected<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for Rejected<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<E: core::error::Error + 'static> core::error::Error for Rejected<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Failed(e) => Some(e),
             _ => None,
@@ -90,7 +91,7 @@ pub trait PolicyExt: Policy + Sized {
     /// a chain as on one pattern. A listener that panics is ignored.
     fn observed<L>(self, listener: L) -> Observed<Self, L>
     where
-        L: Fn(Outcome, std::time::Duration) + Send + Sync,
+        L: Fn(Outcome, core::time::Duration) + Send + Sync,
     {
         Observed {
             policy: self,
@@ -220,8 +221,8 @@ pub struct Observed<P, L> {
     listener: L,
 }
 
-impl<P: std::fmt::Debug, L> std::fmt::Debug for Observed<P, L> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<P: core::fmt::Debug, L> core::fmt::Debug for Observed<P, L> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Observed")
             .field("policy", &self.policy)
             .finish_non_exhaustive()
@@ -231,7 +232,7 @@ impl<P: std::fmt::Debug, L> std::fmt::Debug for Observed<P, L> {
 impl<P, L> Policy for Observed<P, L>
 where
     P: Policy,
-    L: Fn(Outcome, std::time::Duration) + Send + Sync,
+    L: Fn(Outcome, core::time::Duration) + Send + Sync,
 {
     fn execute<'a, T, E, F, Fut>(
         &'a self,
@@ -250,16 +251,16 @@ where
                 Outcome::of(&result),
                 crate::runtime::now().saturating_sub(started),
             );
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            isolate(|| {
                 (self.listener)(outcome, took);
-            }));
+            });
             result
         }
     }
 }
 
-type AnyValue = Box<dyn std::any::Any + Send>;
-type AnyError = Box<dyn std::any::Any + Send + Sync>;
+type AnyValue = Box<dyn core::any::Any + Send>;
+type AnyError = Box<dyn core::any::Any + Send + Sync>;
 type Erased = Result<AnyValue, Rejected<AnyError>>;
 type ErasedOp<'a> = dyn Fn() -> BoxFuture<'a, Erased> + Send + Sync + 'a;
 
@@ -314,8 +315,8 @@ fn run_chain<'a>(policies: &'a [DynPolicy], op: &'a ErasedOp<'a>) -> BoxFuture<'
 #[derive(Clone)]
 pub struct DynPolicy(Arc<dyn ErasedPolicy>);
 
-impl std::fmt::Debug for DynPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for DynPolicy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DynPolicy").finish_non_exhaustive()
     }
 }

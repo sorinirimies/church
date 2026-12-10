@@ -55,6 +55,18 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 
 Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` runs a fallback when the *policy* (not the operation) refuses.
 
+## Runtimes
+
+Policies need two things from an async runtime: to sleep, and to know how much time has passed. Everything else is runtime-neutral (the state is
+transactional memory; the bulkhead and the cache use smol's `async-lock`, which works on any executor).
+
+- **tokio** (the `tokio` feature, on by default): nothing to do, tokio's timer is used.
+- **Another executor** (`default-features = false, features = ["std"]`): implement `Timer` (two methods: `sleep` and `now`) on its timer and call
+  `set_timer` once at start-up. `Failover::health_probing` gives the probing loop as a future to run where you like.
+- **No standard library** (`default-features = false`): the same, with the chip's timer (Embassy's `Timer::after`), and
+  `system_clock()` reads that timer. Listeners must not panic there (nothing catches it). Not available: the TOML configuration, `tower`, `stream`,
+  Redis and the wall clock (`epoch_clock`).
+
 ## Features
 
 All off by default.

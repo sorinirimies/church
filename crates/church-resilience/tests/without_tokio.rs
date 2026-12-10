@@ -1,7 +1,7 @@
 //! The crate built without tokio (`--no-default-features`), on smol: the policies that wait (retry, time limiter, hedge, bulkhead, rate limiter,
 //! failover's probing) sleep on the timer given to `set_timer`. CI runs it with
-//! `cargo test -p church-resilience --no-default-features --test without_tokio`.
-#![cfg(not(feature = "tokio"))]
+//! `cargo test -p church-resilience --no-default-features --features std --test without_tokio`.
+#![cfg(all(feature = "std", not(feature = "tokio")))]
 
 use church_resilience::{
     BoxFuture, Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Hedge, HedgeConfig,

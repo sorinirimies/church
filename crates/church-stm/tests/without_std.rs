@@ -1,6 +1,6 @@
-//! The crate built without the standard library (`--no-default-features --features no-std`), run on the host: transactions as futures on an
+//! The crate built without the standard library (`--no-default-features`), run on the host: transactions as futures on an
 //! executor, waiting in a `retry`, the containers and the one-variable shorthands. CI runs it with
-//! `cargo test -p church-stm --no-default-features --features no-std --test without_std`.
+//! `cargo test -p church-stm --no-default-features --test without_std`.
 #![cfg(not(feature = "std"))]
 
 use church_stm::{TChan, TMap, TQueue, TVar, atomically, atomically_try, check};
@@ -64,4 +64,13 @@ async fn the_containers_work_without_the_standard_library() {
     .await;
     assert_eq!((sum, first, from_chan), (9_900, 0, 0));
     assert_eq!(atomically(|tx| map.len(tx)).await, 100);
+}
+
+#[test]
+fn a_transaction_that_never_waits_runs_to_its_end_on_the_spot() {
+    let counter = TVar::new(0u32);
+    for _ in 0..1_000 {
+        church_stm::atomically_now(|tx| tx.modify(&counter, |n| n + 1).map(drop));
+    }
+    assert_eq!(counter.read_atomic(), 1_000);
 }

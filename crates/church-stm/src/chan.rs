@@ -85,7 +85,7 @@ impl<T: Send + Sync + 'static> TChan<T> {
     /// [`subscribe_in`](Self::subscribe_in) as a transaction of its own.
     #[must_use]
     pub fn subscribe(&self) -> TReceiver<T> {
-        crate::run::run_now(|tx| self.subscribe_in(tx))
+        crate::run::atomically_now(|tx| self.subscribe_in(tx))
     }
 }
 

@@ -240,3 +240,29 @@ async fn acquire_now_works_in_async_code() {
     atomically(|tx| s.release(tx)).await;
     waiter.await.unwrap();
 }
+
+#[test]
+fn atomically_now_runs_on_the_spot_under_contention_and_refuses_to_wait() {
+    let counter = TVar::new(0u64);
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let counter = counter.clone();
+            thread::spawn(move || {
+                for _ in 0..2_000 {
+                    church_stm::atomically_now(|tx| tx.modify(&counter, |n| n + 1).map(drop));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("a thread");
+    }
+    assert_eq!(counter.read_atomic(), 16_000);
+    let waits = std::panic::catch_unwind(|| {
+        church_stm::atomically_now(|tx| church_stm::check(tx.read(&counter)? == 0))
+    });
+    assert!(
+        waits.is_err(),
+        "a transaction that waits is refused, not left to hang"
+    );
+}

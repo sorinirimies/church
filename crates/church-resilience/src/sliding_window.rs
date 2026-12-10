@@ -8,10 +8,10 @@ use crate::breaker_core::{Machine, Recorded, Recovery, Rule};
 use crate::circuit_breaker::CircuitState;
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
-use std::collections::VecDeque;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::future::Future;
+use core::time::Duration;
 
 /// Settings of a [`SlidingWindowCircuitBreaker`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,8 +121,8 @@ pub struct SlidingWindowCircuitBreaker {
     machine: Machine<FailureRate>,
 }
 
-impl std::fmt::Debug for SlidingWindowCircuitBreaker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for SlidingWindowCircuitBreaker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SlidingWindowCircuitBreaker")
             .field("config", &self.config)
             .field("state", &self.state())

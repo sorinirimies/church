@@ -2,23 +2,23 @@
 //! `breaker.execute(|| async { chaos.run(|| real_call()).await.map_err(Rejected::Failed) })`. Seed the generator and the "random" failures are the same on every run.
 //! Ported from the Kotlin `chaos`. (It is a wrapper, not a `Policy`, because its error type is its own.)
 
+use alloc::sync::Arc;
 use church_schedule::Rng;
 use church_stm::TVar;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// The error of a simulated failure when no other error is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChaosError;
 
-impl std::fmt::Display for ChaosError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ChaosError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "simulated failure injected by chaos")
     }
 }
 
-impl std::error::Error for ChaosError {}
+impl core::error::Error for ChaosError {}
 
 /// What a [`Chaos`] injects.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,8 +50,8 @@ pub struct Chaos<E> {
     error: Arc<dyn Fn() -> E + Send + Sync>,
 }
 
-impl<E> std::fmt::Debug for Chaos<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E> core::fmt::Debug for Chaos<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Chaos")
             .field("config", &self.config)
             .finish_non_exhaustive()
@@ -92,7 +92,7 @@ impl<E> Chaos<E> {
     }
 
     fn draw(&self) -> f64 {
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             let mut rng = tx.read(&self.rng)?;
             let drawn = rng.next_f64();
             tx.write(&self.rng, rng);

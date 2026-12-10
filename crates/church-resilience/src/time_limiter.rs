@@ -3,10 +3,10 @@
 //! Only this limiter's own timeout counts as a timeout: a timeout inside the operation (returned as the operation's own error) counts as a failure.
 
 use crate::policy::{Policy, Rejected};
+use alloc::sync::Arc;
 use church_stm::TVar;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// What a time limiter has counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,7 +45,7 @@ impl TimeLimiter {
     }
 
     fn count(&self, f: impl Fn(&mut TimeLimiterStatistics) + Copy) {
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             tx.modify(&self.counts, |mut c| {
                 c.total += 1;
                 f(&mut c);

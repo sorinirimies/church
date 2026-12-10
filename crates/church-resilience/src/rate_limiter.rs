@@ -3,10 +3,10 @@
 
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
+use alloc::sync::Arc;
 use church_stm::TVar;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// Settings of a [`RateLimiter`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,8 +64,8 @@ pub struct RateLimiter {
     mode: Mode,
 }
 
-impl std::fmt::Debug for RateLimiter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RateLimiter")
             .field("config", &self.config)
             .field("mode", &self.mode)
@@ -117,7 +117,7 @@ impl RateLimiter {
         let now = self.clock.now_ms();
         let cfg = self.config;
         let need = f64::from(permits);
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             let mut b = tx.read(&self.bucket)?;
             let elapsed = now.saturating_sub(b.last_ms);
             if elapsed > 0 {
@@ -137,8 +137,15 @@ impl RateLimiter {
                     b.rejected += 1;
                 }
                 // the time until enough tokens have been added, at least 1 ms
-                let wait = ((need - b.tokens) / cfg.per_second * 1000.0).ceil();
-                Err(wait.max(1.0) as u64)
+                let wait = (need - b.tokens) / cfg.per_second * 1000.0;
+                // rounded up by hand (`f64::ceil` needs the standard library); `as` rounds toward zero and the wait is never negative
+                let whole = wait as u64;
+                Err(if (whole as f64) < wait {
+                    whole + 1
+                } else {
+                    whole
+                }
+                .max(1))
             };
             tx.write(&self.bucket, b);
             Ok(result)
@@ -220,8 +227,8 @@ pub struct SlidingWindowRateLimiter {
     wait: bool,
 }
 
-impl std::fmt::Debug for SlidingWindowRateLimiter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for SlidingWindowRateLimiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SlidingWindowRateLimiter")
             .field("config", &self.config)
             .field("wait", &self.wait)
@@ -264,7 +271,7 @@ impl SlidingWindowRateLimiter {
     /// The wait until the oldest call leaves the window.
     pub fn try_acquire(&self) -> Result<(), Duration> {
         let now = self.clock.now_ms();
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             self.window
                 .acquire_or_wait(tx, self.config.max_requests, now)
         })
@@ -275,12 +282,12 @@ impl SlidingWindowRateLimiter {
     #[must_use]
     pub fn in_window(&self) -> usize {
         let now = self.clock.now_ms();
-        church_stm::atomically_blocking(|tx| self.window.count(tx, now))
+        church_stm::atomically_now(|tx| self.window.count(tx, now))
     }
 
     /// Forget every call: the window is empty again.
     pub fn reset(&self) {
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             self.window.reset(tx);
             Ok(())
         });

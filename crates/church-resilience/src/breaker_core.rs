@@ -9,10 +9,11 @@
 use crate::circuit_breaker::{CircuitState, StateListener};
 use crate::clock::SharedClock;
 use crate::policy::Rejected;
+use crate::sync::{Vec, isolate};
+use alloc::sync::Arc;
 use church_stm::TVar;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// What recording a call through a closed breaker did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +101,7 @@ impl Listeners {
     fn notify(&self, change: Option<(CircuitState, CircuitState)>) {
         let Some((old, new)) = change else { return };
         for l in self.0.read_atomic().iter() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(old, new)));
+            isolate(|| l(old, new));
         }
     }
 }
@@ -156,15 +157,13 @@ impl<R: Rule> Machine<R> {
 
     /// The state and the counts, as they were at one moment.
     pub(crate) fn snapshot(&self) -> (CircuitState, R::Counts) {
-        church_stm::atomically_blocking(|tx| {
-            Ok((tx.read(&self.gate)?.state, tx.read(&self.counts)?))
-        })
+        church_stm::atomically_now(|tx| Ok((tx.read(&self.gate)?.state, tx.read(&self.counts)?)))
     }
 
     /// Open the breaker now, whatever it was.
     pub(crate) fn trip(&self) {
         let now = self.clock.now_ms();
-        let change = church_stm::atomically_blocking(|tx| {
+        let change = church_stm::atomically_now(|tx| {
             let mut g = tx.read(&self.gate)?;
             let old = g.state;
             g.state = CircuitState::Open;
@@ -178,7 +177,7 @@ impl<R: Rule> Machine<R> {
 
     /// Close the breaker and forget its counts.
     pub(crate) fn reset(&self) {
-        let change = church_stm::atomically_blocking(|tx| {
+        let change = church_stm::atomically_now(|tx| {
             let g = tx.read(&self.gate)?;
             tx.write(&self.gate, Gate::closed(g.trial_round));
             tx.write(&self.counts, R::Counts::default());
@@ -193,7 +192,7 @@ impl<R: Rule> Machine<R> {
         let now = self.clock.now_ms();
         let timeout_ms = u64::try_from(self.recovery.reset_timeout.as_millis()).unwrap_or(u64::MAX);
         let max_trials = self.recovery.max_calls;
-        let (admission, change) = church_stm::atomically_blocking(|tx| {
+        let (admission, change) = church_stm::atomically_now(|tx| {
             let mut g = tx.read(&self.gate)?;
             let mut change = None;
             if g.state == CircuitState::Open
@@ -228,7 +227,7 @@ impl<R: Rule> Machine<R> {
     /// its result uncounted or its trial slot taken.
     fn record(&self, admission: Admission, ok: bool) {
         let now = self.clock.now_ms();
-        let change = church_stm::atomically_blocking(|tx| {
+        let change = church_stm::atomically_now(|tx| {
             let mut g = tx.read(&self.gate)?;
             let before = g.state;
             match admission {
@@ -274,7 +273,7 @@ impl<R: Rule> Machine<R> {
 
     /// Free the slot of a trial that ended without a verdict, if its round is still the one going on.
     fn release_trial(&self, round: u64) {
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             let mut g = tx.read(&self.gate)?;
             if g.is_current_trial(round) {
                 g.in_flight = g.in_flight.saturating_sub(1);

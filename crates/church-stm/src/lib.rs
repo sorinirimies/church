@@ -45,11 +45,6 @@
 
 extern crate alloc;
 
-#[cfg(not(any(feature = "std", feature = "no-std", loom)))]
-compile_error!(
-    "church-stm needs the `std` feature (the default) or, without the standard library, `no-std`"
-);
-
 mod chan;
 mod containers;
 mod helpers;
@@ -62,7 +57,7 @@ mod tx;
 pub use chan::{TChan, TReceiver};
 pub use containers::{TArray, TBQueue, TMVar, TMap, TQueue, TSet};
 pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
-pub use run::{atomically, atomically_try};
+pub use run::{atomically, atomically_now, atomically_try};
 #[cfg(any(loom, feature = "std"))]
 pub use run::{atomically_blocking, atomically_try_blocking};
 pub use tvar::TVar;

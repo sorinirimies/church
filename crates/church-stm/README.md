@@ -60,9 +60,10 @@ cheap however big the map gets); adding or removing a key copies its bucket's li
 
 ## Without the standard library
 
-`default-features = false, features = ["no-std"]` makes it `no_std` (with `alloc`), for chips with atomic compare-and-swap (ESP32-C6, S3, P4,
+`default-features = false` makes it `no_std` (with `alloc`), for chips with atomic compare-and-swap (ESP32-C6, S3, P4,
 Cortex-M3 and up). `atomically` and `atomically_try` are futures for an executor such as Embassy; the containers, the helpers and the one-variable
-shorthands (`write_atomic` and the like) all work. Not available: `atomically_blocking` (there are no threads to park). Variables are guarded by spin
+shorthands (`write_atomic` and the like) all work. Not available: `atomically_blocking` (there are no threads to park); for a transaction that never waits, `atomically_now` runs it to its end on the
+spot, with or without the standard library. Variables are guarded by spin
 locks, and a transaction that keeps losing does not run alone (on one core an attempt is never interrupted by another, so it cannot starve).
 
 ## License

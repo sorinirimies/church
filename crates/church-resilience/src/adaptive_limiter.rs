@@ -5,10 +5,10 @@
 
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
+use alloc::sync::Arc;
 use church_stm::{TVar, atomically, check};
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use core::future::Future;
+use core::time::Duration;
 
 /// Settings of an [`AdaptiveLimiter`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,8 +88,8 @@ pub struct AdaptiveLimiter {
     state: Arc<TVar<State>>,
 }
 
-impl std::fmt::Debug for AdaptiveLimiter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for AdaptiveLimiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AdaptiveLimiter")
             .field("config", &self.config)
             .finish_non_exhaustive()
@@ -140,13 +140,14 @@ impl AdaptiveLimiter {
     /// Give the slot back and adjust the limit in one step.
     fn release(&self, verdict: Verdict) {
         let cfg = self.config;
-        church_stm::atomically_blocking(|tx| {
+        church_stm::atomically_now(|tx| {
             let mut s = tx.read(&self.state)?;
             s.in_flight = s.in_flight.saturating_sub(1);
             match verdict {
                 Verdict::Overloaded => {
                     s.overloads += 1;
-                    let cut = (f64::from(s.limit) * cfg.decrease_factor).floor();
+                    // `as` rounds toward zero, which for a product that is never negative is rounding down
+                    let cut = f64::from(s.limit) * cfg.decrease_factor;
                     s.limit = (cut as u32).max(cfg.min_limit);
                 }
                 Verdict::Healthy => {

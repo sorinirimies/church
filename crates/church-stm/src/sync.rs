@@ -19,8 +19,8 @@ pub(crate) use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(all(not(loom), not(feature = "std")))]
 pub(crate) use spin::{Mutex, MutexGuard};
 
-// with both features the standard library wins (features add, they never change a type); `spin` and `hashbrown` are then unused
-#[cfg(all(feature = "std", feature = "no-std"))]
+// with the standard library its own lock and map are used; `spin` and `hashbrown` are for building without it
+#[cfg(all(feature = "std", not(loom)))]
 use {hashbrown as _, spin as _};
 
 /// A 64-bit counter where the chip has 64-bit atomics.

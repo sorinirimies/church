@@ -24,23 +24,27 @@ tower-layer = { workspace = true, optional = true }
 tower-service = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
-church-stm = { workspace = true, features = ["std"] }
-church-schedule = { workspace = true, features = ["std"] }
+church-stm = { workspace = true }
+church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt"], optional = true }
-async-lock = { workspace = true, features = ["std"] }
+async-lock = { workspace = true }
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
 spin = { workspace = true }
 
 [features]
-default = ["tokio"]
+default = ["std", "tokio"]
+# The standard library: the system and wall clocks, `catch_unwind` around listeners, std's locks and maps. Without it (`default-features = false`)
+# the crate is `no_std` with `alloc`: give it a timer with `set_timer`, and `system_clock()` is that timer's clock.
+std = ["church-stm/std", "church-schedule/std", "async-lock/std"]
 # Tokio's timer, set as the timer of every policy without being asked, and the helpers that spawn (`Failover::start_health_probing`). Without it
 # the crate runs on any executor: call `set_timer` once at start-up with that executor's sleep.
-tokio = ["dep:tokio"]
+tokio = ["std", "dep:tokio"]
 # Every pattern that has settings, by name, from a TOML file (`ResilienceConfig`, `ResilienceInstances`).
-config = ["dep:serde", "dep:toml"]
+config = ["std", "dep:serde", "dep:toml"]
 # `through_policy`: a whole stream under one policy.
 stream = ["tokio", "dep:futures-core", "dep:futures-util", "church-schedule/stream"]
 # `PolicyLayer`: any policy (or chain of policies) as a `tower::Layer` around a `tower::Service`.
-tower = ["dep:tower-layer", "dep:tower-service"]
+tower = ["std", "dep:tower-layer", "dep:tower-service"]
 # `RedisSharedStateStore`: the distributed rate limiter and circuit breaker on a Redis server.
 redis = ["tokio", "dep:redis"]
 
@@ -62,6 +66,10 @@ harness = false
 [[bench]]
 name = "contention"
 harness = false
+
+# smol runs the tests built without tokio (`--no-default-features`), which `--all-features` leaves out
+[package.metadata.cargo-udeps.ignore]
+development = ["smol"]
 
 [package.metadata.docs.rs]
 all-features = true

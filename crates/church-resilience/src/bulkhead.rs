@@ -2,11 +2,12 @@
 //! so a call costs about what a bare semaphore does: nothing here needs a transaction, because nothing else joins one. Ported from the Kotlin `Bulkhead`.
 
 use crate::policy::{Policy, Rejected};
+use crate::sync::AtomicU64;
+use alloc::sync::Arc;
 use async_lock::{Semaphore, SemaphoreGuard};
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 
 /// Settings of a [`Bulkhead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +62,8 @@ pub struct Bulkhead {
     inner: Arc<Inner>,
 }
 
-impl std::fmt::Debug for Bulkhead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Bulkhead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Bulkhead")
             .field("config", &self.inner.config)
             .field("statistics", &self.statistics())

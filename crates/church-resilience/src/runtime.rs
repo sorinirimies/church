@@ -15,7 +15,7 @@ use core::time::Duration;
 ///
 /// ```
 /// use church_resilience::{BoxFuture, Timer, set_timer};
-/// use std::time::Duration;
+/// use core::time::Duration;
 ///
 /// struct MyTimer;
 ///

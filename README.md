@@ -35,7 +35,7 @@ Each crate stands alone: take one, or all six.
 cargo add church-stm           # no dependencies; runs without the standard library too
 cargo add church-actor         # needs tokio
 cargo add church-seal          # no runtime, no I/O
-cargo add church-resilience    # needs tokio
+cargo add church-resilience    # tokio by default; any executor, or no_std, without it
 cargo add church-schedule      # needs tokio, for the waits
 cargo add church-saga          # no dependencies
 ```
@@ -50,6 +50,7 @@ cargo add church-saga          # no dependencies
 | `church-actor` | `auth` | `Authenticated`: one shared key, an HMAC tag on every frame |
 | `church-resilience` | `config` | every pattern that has settings, by name, from a TOML file |
 | `church-resilience` | `tower` | `PolicyLayer`: a policy, or a chain of them, as a `tower::Layer` |
+| `church-resilience` | `tokio` (default) | tokio's timer, set for you; `Failover::start_health_probing`. Without it, any executor: `set_timer` once |
 | `church-resilience` | `stream` | `through_policy`: a whole stream under a policy |
 | `church-resilience` | `redis` | `RedisSharedStateStore`: one rate limit and one breaker for a whole fleet |
 | `church-schedule` | `stream` | `retry_stream`: subscribe again when a stream yields an error |
@@ -60,18 +61,22 @@ cargo add church-saga          # no dependencies
 
 ### Without the standard library
 
-Four crates run on a microcontroller (`no_std` with `alloc`: a global allocator is needed):
+Five crates run on a microcontroller (`no_std` with `alloc`: a global allocator is needed):
 
 | Crate | In `Cargo.toml` | What you get | Chips |
 |---|---|---|---|
 | `church-seal` | `default-features = false` | everything; give it a random generator (`Channel::with`) and a starting hello number (`numbering_hellos_from`, from a counter you keep) | any, ESP32-C3 included |
 | `church-saga` | as it is | everything | any |
-| `church-stm` | `default-features = false, features = ["no-std"]` | `atomically` as a future for an executor such as Embassy, the containers and helpers; not `atomically_blocking` (no threads to park) | with atomic compare-and-swap: ESP32-C6, S3, P4, Cortex-M3 and up |
+| `church-stm` | `default-features = false` | `atomically` as a future for an executor such as Embassy, the containers and helpers; not `atomically_blocking` (no threads to park) | with atomic compare-and-swap: ESP32-C6, S3, P4, Cortex-M3 and up |
 | `church-schedule` | `default-features = false` | `Schedule` and `Rng`; not the tokio runners | as church-stm |
+| `church-resilience` | `default-features = false` | every policy (retry, breakers, limiters, bulkhead, time limiter, hedge, failover, cache, sagas of policies with `then`); give it a timer with `set_timer` (Embassy's `Timer::after`), and `system_clock()` reads that timer. Not: the TOML config, `tower`, `stream`, Redis, the wall clock | as church-stm |
 
 Every one is built for a RISC-V and an ARM microcontroller in the quality gate (`scripts/ci/no_std.nu`), church-seal and church-saga also for a chip
-without atomics, and church-stm's and church-seal's no_std builds run their own tests on the host. `church-resilience` and `church-actor` need
-tokio and the standard library.
+without atomics, and the no_std builds of church-stm, church-seal and church-resilience run their own tests on the host. `church-actor` needs tokio
+and the standard library (its delivery is to become a state machine first: see the roadmap).
+
+**On other executors with the standard library** (smol, async-std, glommio): church-resilience with `default-features = false, features = ["std"]`
+and one `set_timer` at start-up; tested on smol.
 
 ## A taste of each
 

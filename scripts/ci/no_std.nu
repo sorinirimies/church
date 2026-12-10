@@ -18,10 +18,11 @@ export const NO_ATOMICS = "riscv32imc-unknown-none-elf"
 # Each crate, the cargo arguments that build it without the standard library, and whether it needs atomic compare-and-swap.
 export const CRATES = [
     [crate args needs_atomics];
-    [church-stm [--no-default-features --features no-std] true]
+    [church-stm [--no-default-features] true]
     [church-schedule [--no-default-features] true]
     [church-saga [] false]
     [church-seal [--no-default-features] false]
+    [church-resilience [--no-default-features] true]
 ]
 
 # The cargo arguments for one crate on one target.
@@ -42,8 +43,12 @@ def main [] {
         }
     }
     print "  the no_std tests, linted and run on the host"
-    ^cargo clippy -p church-stm --no-default-features --features no-std --tests -- -D warnings
+    ^cargo clippy -p church-stm --no-default-features --tests -- -D warnings
     ^cargo clippy -p church-seal --no-default-features --tests -- -D warnings
-    ^cargo test -p church-stm --no-default-features --features no-std --test without_std
+    ^cargo clippy -p church-resilience --no-default-features --tests -- -D warnings
+    ^cargo test -p church-stm --no-default-features --test without_std
     ^cargo test -p church-seal --no-default-features --test without_std
+    ^cargo test -p church-resilience --no-default-features --test without_std
+    print "  church-resilience on smol, without tokio"
+    ^cargo test -p church-resilience --no-default-features --features std --test without_tokio
 }
