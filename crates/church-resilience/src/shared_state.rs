@@ -116,7 +116,7 @@ async fn cas_loop<S: SharedStateStore, R>(
         {
             return Ok(result);
         }
-        tokio::task::yield_now().await;
+        crate::runtime::yield_now().await;
     }
 }
 

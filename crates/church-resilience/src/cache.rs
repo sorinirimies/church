@@ -5,13 +5,13 @@
 //! atomicity nor waiting). Every operation but loading is therefore a plain synchronous call.
 
 use crate::clock::SharedClock;
+use async_lock::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::OnceCell;
 
 /// Which entry goes when the cache is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -539,7 +539,7 @@ impl<K: Hash + Eq, V> Drop for Flight<'_, K, V> {
         let Some(cell) = self.cell.take() else { return };
         // the handles are taken and given back under this lock, so the count is exact: the map's and this one
         let last = Arc::strong_count(&cell) == 2;
-        if (cell.initialized() || last)
+        if (cell.is_initialized() || last)
             && flights.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &cell))
         {
             flights.remove(self.key);

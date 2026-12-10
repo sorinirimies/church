@@ -1,4 +1,5 @@
 //! The circuit breaker, on a hand-moved clock: every transition is deterministic.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     CircuitBreaker, CircuitBreakerConfig, CircuitState, ManualClock, Policy, Rejected,

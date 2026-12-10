@@ -1,5 +1,5 @@
 //! `through_policy`: a whole stream under one policy.
-#![cfg(feature = "stream")]
+#![cfg(all(feature = "tokio", feature = "stream"))]
 
 use church_resilience::{
     Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, CircuitState, ManualClock,

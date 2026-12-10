@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 proptest = "1"
 criterion = { version = "0.5", default-features = false }
 async-stm = "0.5"
+# Tests that church-resilience runs on an executor other than tokio.
+smol = "2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
@@ -35,11 +37,15 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 hkdf = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+# Runtime-neutral async locks (smol's): the bulkhead's semaphore and the cache's single flight, on any executor and without std.
+async-lock = { version = "3", default-features = false }
+spin = { version = "0.10", default-features = false, features = ["once", "spin_mutex"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
-church-stm = { path = "crates/church-stm", version = "0.7.0" }
-church-schedule = { path = "crates/church-schedule", version = "0.7.0" }
+# Without their default features: each member says what it needs (so a crate can take them without std or tokio).
+church-stm = { path = "crates/church-stm", version = "0.7.0", default-features = false }
+church-schedule = { path = "crates/church-schedule", version = "0.7.0", default-features = false }
 church-seal = { path = "crates/church-seal", version = "0.7.0" }
 
 [workspace.lints.rust]

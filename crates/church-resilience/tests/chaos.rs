@@ -1,4 +1,5 @@
 //! Chaos: failure rate, latency, jitter, seeding, and use inside a retry and a breaker.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     Chaos, ChaosConfig, ChaosError, CircuitBreaker, CircuitBreakerConfig, CircuitState,

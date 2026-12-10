@@ -1,5 +1,5 @@
 //! TOML configuration: parsing, defaults, durations, unknown keys, and building the patterns by name.
-#![cfg(feature = "config")]
+#![cfg(all(feature = "tokio", feature = "config"))]
 
 use church_resilience::{
     AdaptiveLimiterSettings, BulkheadSettings, CircuitBreakerSettings, CircuitState, ConfigError,

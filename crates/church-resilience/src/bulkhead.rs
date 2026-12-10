@@ -1,12 +1,12 @@
-//! Bulkhead: at most `max_concurrent` calls run at once; up to `max_waiting` more wait for a slot; anything beyond that is refused at once. Slots are a tokio `Semaphore` (fair, first come first served) and the counts are atomics,
+//! Bulkhead: at most `max_concurrent` calls run at once; up to `max_waiting` more wait for a slot; anything beyond that is refused at once. Slots are a `Semaphore` (async-lock's: fair, first come first served, on any executor) and the counts are atomics,
 //! so a call costs about what a bare semaphore does: nothing here needs a transaction, because nothing else joins one. Ported from the Kotlin `Bulkhead`.
 
 use crate::policy::{Policy, Rejected};
+use async_lock::{Semaphore, SemaphoreGuard};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Settings of a [`Bulkhead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,7 @@ impl Bulkhead {
     #[must_use]
     pub fn new(config: BulkheadConfig) -> Self {
         let config = BulkheadConfig {
-            max_concurrent: config.max_concurrent.clamp(1, Semaphore::MAX_PERMITS),
+            max_concurrent: config.max_concurrent.clamp(1, usize::MAX >> 4),
             ..config
         };
         Self {
@@ -139,7 +139,7 @@ impl Bulkhead {
 /// refused although a slot is free.
 struct Line<'a> {
     inner: &'a Inner,
-    permit: Option<SemaphorePermit<'a>>,
+    permit: Option<SemaphoreGuard<'a>>,
 }
 
 impl Drop for Line<'_> {
@@ -165,8 +165,8 @@ impl Policy for Bulkhead {
                 return Err(Rejected::Full);
             };
             let i = &self.inner;
-            let acquired = match i.config.max_wait {
-                Some(wait) => match tokio::time::timeout(wait, i.slots.acquire()).await {
+            let permit = match i.config.max_wait {
+                Some(wait) => match crate::runtime::timeout(wait, i.slots.acquire()).await {
                     Ok(p) => p,
                     Err(_) => {
                         i.rejected.fetch_add(1, Ordering::Relaxed);
@@ -174,10 +174,6 @@ impl Policy for Bulkhead {
                     }
                 },
                 None => i.slots.acquire().await,
-            };
-            // the semaphore is never closed; if it somehow were, no slot can ever be had
-            let Ok(permit) = acquired else {
-                return Err(Rejected::Full);
             };
             line.permit = Some(permit);
             let result = op().await;

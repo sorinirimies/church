@@ -62,7 +62,7 @@ impl Policy for Hedge {
             // while more attempts may still be started, a timer says when to start the next. It is set when an attempt starts and left alone when one
             // fails, so a failure does not push the next hedge back
             let hedge_timer = |started: u32| {
-                (started <= cfg.max_hedges).then(|| Box::pin(tokio::time::sleep(cfg.delay)))
+                (started <= cfg.max_hedges).then(|| crate::runtime::sleep(cfg.delay))
             };
             let mut timer = hedge_timer(started);
             loop {
@@ -100,7 +100,7 @@ enum Step<T, E> {
 /// Wait for the first of the attempts to finish (removing it), or for the hedge timer when there is one.
 async fn poll_any<'a, T, E>(
     attempts: &mut Attempts<'a, T, E>,
-    mut timer: Option<&mut std::pin::Pin<Box<tokio::time::Sleep>>>,
+    mut timer: Option<&mut crate::policy::BoxFuture<'static, ()>>,
 ) -> Step<T, E> {
     std::future::poll_fn(|cx| {
         use std::task::Poll;

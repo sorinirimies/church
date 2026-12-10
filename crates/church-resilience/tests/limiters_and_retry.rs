@@ -1,4 +1,5 @@
 //! Rate limiter, adaptive limiter, retry and its budget, on a hand-moved clock and paused tokio time.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     AdaptiveLimiter, AdaptiveLimiterConfig, Clock, ManualClock, Policy, PolicyExt, RateLimiter,

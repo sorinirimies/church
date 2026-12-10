@@ -181,7 +181,7 @@ impl Policy for RateLimiter {
                 match self.take(1, first) {
                     Ok(()) => break,
                     Err(_) if self.mode == Mode::Refuse => return Err(Rejected::RateLimited),
-                    Err(wait_ms) => tokio::time::sleep(Duration::from_millis(wait_ms)).await,
+                    Err(wait_ms) => crate::runtime::sleep(Duration::from_millis(wait_ms)).await,
                 }
                 first = false;
             }
@@ -303,7 +303,7 @@ impl Policy for SlidingWindowRateLimiter {
                 if !self.wait {
                     return Err(Rejected::RateLimited);
                 }
-                tokio::time::sleep(wait).await;
+                crate::runtime::sleep(wait).await;
             }
             op().await
         }

@@ -68,7 +68,7 @@ impl Policy for TimeLimiter {
         E: Send + Sync + 'a,
     {
         async move {
-            match tokio::time::timeout(self.timeout, op()).await {
+            match crate::runtime::timeout(self.timeout, op()).await {
                 Ok(Ok(v)) => {
                     self.count(|c| c.succeeded += 1);
                     Ok(v)

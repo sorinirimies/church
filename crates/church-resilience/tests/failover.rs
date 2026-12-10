@@ -1,4 +1,5 @@
 //! Failover: provider order, skipping open circuits, healing back to the preferred provider, the exhausted error, background probing and the registry.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     AttemptFailure, CircuitBreakerConfig, CircuitState, Failover, FailoverConfigError,

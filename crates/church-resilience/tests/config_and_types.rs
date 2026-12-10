@@ -1,4 +1,5 @@
 //! Defaults, config sanitizing, the `Rejected` type, clocks, `Debug`, and cancellation of a waiting call: the parts of the API the pattern tests do not reach.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     AdaptiveLimiter, AdaptiveLimiterConfig, Bulkhead, BulkheadConfig, CircuitBreaker,

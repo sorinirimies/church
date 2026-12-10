@@ -1,5 +1,5 @@
 //! `PolicyLayer`: a policy around a `tower::Service`.
-#![cfg(feature = "tower")]
+#![cfg(all(feature = "tokio", feature = "tower"))]
 
 use church_resilience::{
     Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, CircuitState, ManualClock,

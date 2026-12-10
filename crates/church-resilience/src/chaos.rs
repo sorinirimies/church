@@ -126,7 +126,7 @@ impl<E> Chaos<E> {
             } else {
                 c.latency_jitter.mul_f64(self.draw())
             };
-            tokio::time::sleep(c.latency.saturating_add(jitter)).await;
+            crate::runtime::sleep(c.latency.saturating_add(jitter)).await;
         }
         if self.draw() < c.failure_rate {
             return Err((self.error)());

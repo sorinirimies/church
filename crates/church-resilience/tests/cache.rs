@@ -1,4 +1,5 @@
 //! The cache: eviction order per strategy, time to live, listeners, statistics, and the single-flight loader.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     Cache, CacheConfig, CacheListener, EvictionReason, EvictionStrategy, LoadingCache, ManualClock,

@@ -11,6 +11,8 @@
     reason = "the returned future must be Send, which an async fn in a trait does not promise"
 )]
 
+extern crate alloc;
+
 mod adaptive_limiter;
 mod breaker_core;
 mod bulkhead;
@@ -27,6 +29,7 @@ mod rate_limiter;
 #[cfg(feature = "redis")]
 mod redis_store;
 mod retry;
+mod runtime;
 mod shared_state;
 mod sliding_window;
 #[cfg(feature = "stream")]
@@ -52,9 +55,11 @@ pub use config::{
     RateLimiterSettings, ResilienceConfig, ResilienceInstances, RetrySettings,
     SlidingWindowSettings, TimeLimiterSettings,
 };
+#[cfg(feature = "tokio")]
+pub use failover::HealthProbe;
 pub use failover::{
     AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
-    FailoverExhausted, FailoverRegistry, HealthProbe, ProviderStatistics,
+    FailoverExhausted, FailoverRegistry, ProviderStatistics,
 };
 pub use hedge::{Hedge, HedgeConfig};
 pub use policy::{
@@ -67,6 +72,9 @@ pub use rate_limiter::{
 #[cfg(feature = "redis")]
 pub use redis_store::RedisSharedStateStore;
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};
+#[cfg(feature = "tokio")]
+pub use runtime::TokioTimer;
+pub use runtime::{Timer, set_timer};
 pub use shared_state::{
     DistributedCircuitBreaker, DistributedRateLimiter, InMemorySharedStateStore, OnStoreError,
     SharedStateStore,

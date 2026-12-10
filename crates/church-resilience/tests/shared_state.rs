@@ -1,4 +1,5 @@
 //! Shared-state store, distributed rate limiter and circuit breaker: budgets and state shared across instances, the Kotlin string formats, and a failing store.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     CircuitBreakerConfig, CircuitState, DistributedCircuitBreaker, DistributedRateLimiter,

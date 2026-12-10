@@ -1,4 +1,5 @@
 //! The bulkhead: the concurrency limit, the waiting line, refusal, timeout, cancellation, and use through the `Policy` trait.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{Bulkhead, BulkheadConfig, Identity, Policy, PolicyExt, Rejected};
 use std::sync::Arc;

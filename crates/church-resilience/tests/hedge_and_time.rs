@@ -1,4 +1,5 @@
 //! Hedged requests and the time limiter, on paused tokio time so every delay is exact and nothing sleeps for real.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{Hedge, HedgeConfig, Policy, PolicyExt, Rejected, TimeLimiter};
 use std::sync::Arc;

@@ -208,7 +208,7 @@ impl Retry {
                         // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
                         return Err(e);
                     }
-                    tokio::time::sleep(delay).await;
+                    crate::runtime::sleep(delay).await;
                 }
                 Err(e) => return Err(e),
             }

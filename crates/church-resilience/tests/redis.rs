@@ -1,6 +1,6 @@
 //! `RedisSharedStateStore` against a real server. These need one: they run when `CHURCH_REDIS_URL` is set (`just test-redis` starts a server in Docker
 //! and sets it) and say so and pass when it is not, because a machine without a Redis is not a failure of the code.
-#![cfg(feature = "redis")]
+#![cfg(all(feature = "tokio", feature = "redis"))]
 
 use church_resilience::{
     CircuitBreakerConfig, CircuitState, DistributedCircuitBreaker, DistributedRateLimiter, Policy,

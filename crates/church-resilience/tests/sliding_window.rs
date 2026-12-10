@@ -1,4 +1,5 @@
 //! The sliding-window breaker and breaker listeners, on a hand-moved clock.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     CircuitBreaker, CircuitBreakerConfig, CircuitState, ManualClock, Policy, PolicyExt, Rejected,

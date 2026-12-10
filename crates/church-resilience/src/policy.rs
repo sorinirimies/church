@@ -244,9 +244,12 @@ where
         E: Send + Sync + 'a,
     {
         async move {
-            let started = tokio::time::Instant::now();
+            let started = crate::runtime::now();
             let result = self.policy.execute(op).await;
-            let (outcome, took) = (Outcome::of(&result), started.elapsed());
+            let (outcome, took) = (
+                Outcome::of(&result),
+                crate::runtime::now().saturating_sub(started),
+            );
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.listener)(outcome, took);
             }));

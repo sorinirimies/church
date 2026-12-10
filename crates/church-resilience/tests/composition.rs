@@ -1,5 +1,6 @@
 //! What the Kotlin kit's `Policy.kt` has beyond `a.then(b)`: a chain built from a list, a retry that looks at the error, a listener on any policy,
 //! and a rate limiter with a sliding window.
+#![cfg(feature = "tokio")]
 
 use church_resilience::{
     Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, DynPolicy, Identity,

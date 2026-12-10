@@ -319,17 +319,18 @@ where
         Err(FailoverExhausted { attempts })
     }
 
-    /// Probe the open providers every `interval` in the background, so a recovered preferred provider is back in use without waiting for a caller. Each probe is the provider's
-    /// own call, admitted by its breaker as a half-open trial once the reset timeout has passed. Stop it with [`HealthProbe::stop`] or by dropping the handle.
-    pub fn start_health_probing(&self, interval: Duration) -> HealthProbe
+    /// Probe the open providers every `interval`, for ever: a future to run on the executor in use (spawn it, or race it against a shutdown signal).
+    /// Each probe is the provider's own call, admitted by its breaker as a half-open trial once the reset timeout has passed, so a recovered preferred
+    /// provider is back in use without waiting for a caller.
+    pub fn health_probing(&self, interval: Duration) -> impl Future<Output = ()> + Send + 'static
     where
         T: Sync,
     {
         let providers = Arc::clone(&self.providers);
         let interval = interval.max(Duration::from_millis(1));
-        let task = tokio::spawn(async move {
+        async move {
             loop {
-                tokio::time::sleep(interval).await;
+                crate::runtime::sleep(interval).await;
                 for p in providers.iter() {
                     if p.breaker.state() != CircuitState::Open {
                         continue;
@@ -352,17 +353,29 @@ where
                     }
                 }
             }
-        });
-        HealthProbe { task }
+        }
+    }
+
+    /// [`health_probing`](Self::health_probing) on a tokio task. Stop it with [`HealthProbe::stop`] or by dropping the handle.
+    #[cfg(feature = "tokio")]
+    pub fn start_health_probing(&self, interval: Duration) -> HealthProbe
+    where
+        T: Sync,
+    {
+        HealthProbe {
+            task: tokio::spawn(self.health_probing(interval)),
+        }
     }
 }
 
 /// A running background probe; dropping it stops the probing.
+#[cfg(feature = "tokio")]
 #[derive(Debug)]
 pub struct HealthProbe {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "tokio")]
 impl HealthProbe {
     /// Stop probing.
     pub fn stop(&self) {
@@ -376,6 +389,7 @@ impl HealthProbe {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl Drop for HealthProbe {
     fn drop(&mut self) {
         self.task.abort();
