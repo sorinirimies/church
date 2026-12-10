@@ -42,7 +42,8 @@
 //!   quantum computer, also a future one fed traffic recorded today) is not enough, and neither is a flaw in ML-KEM.
 //! - **Forward secrecy, per message.** Every message has a key of its own, derived from the one before and then forgotten, and the secrets of the handshake are
 //!   thrown away once it has done its work. Someone who takes over a running peer, identities and memory and all, cannot read what was sent before.
-//! - **No replays.** A message is opened once. A message recorded earlier is useless, also against a peer that has restarted.
+//! - **No replays.** A message is opened once, and a hello is taken once (hellos are numbered: a recorded one played back is refused unread). A
+//!   message recorded earlier is useless, also against a peer that has restarted.
 //! - **Loss, repeats and reordering are expected.** A message that arrives late is opened if it is among the last [`Settings::max_skipped`] that were jumped
 //!   over; a peer that restarts is reached again without anyone doing anything.
 //! - **Cheap to refuse.** A frame says which keys and which number it is under, with a tag of its own: junk is refused with one hash before any key is derived.
@@ -553,6 +554,8 @@ struct Peer {
     /// The keys a message from the peer has proven.
     confirmed: Option<[u8; KEY_ID]>,
     hello_again_at: Option<u64>,
+    /// The highest hello number taken from the peer: a hello numbered no higher is a recording, refused unread.
+    hello_seen: Option<u64>,
     /// When a hello that brought nothing new was last answered: a recorded hello played again and again is answered at most once per
     /// [`Settings::hello_again_ms`].
     repeat_answered_at: Option<u64>,
@@ -594,9 +597,19 @@ fn hello_key(peer: &Peer, sender: &str, receiver: &str) -> [u8; 32] {
     key
 }
 
-/// `me`'s hello for a peer: its offer, its answer to the peer's newest offer (if it has one), whether it has the peer's answer to its own, and a tag.
-fn hello(me: &str, node: &str, peer: &Peer) -> Vec<u8> {
-    let mut body = [&[HELLO][..], &peer.mine.offer].concat();
+/// The next number for a hello: every hello a channel makes has a higher one than the last.
+fn next_hello(counter: &mut u64) -> u64 {
+    *counter = counter.saturating_add(1);
+    *counter
+}
+
+/// The bytes before a hello's offer: its kind and its number.
+const HELLO_HEAD: usize = 1 + 8;
+
+/// `me`'s hello for a peer, number `n`: its offer, its answer to the peer's newest offer (if it has one), whether it has the peer's answer to its own,
+/// and a tag over all of it.
+fn hello(me: &str, node: &str, peer: &Peer, n: u64) -> Vec<u8> {
+    let mut body = [&[HELLO][..], &n.to_le_bytes(), &peer.mine.offer].concat();
     match peer.theirs.last() {
         Some(theirs) => {
             body.extend(theirs.hash);
@@ -786,6 +799,9 @@ pub struct Channel {
     peers: HashMap<String, Peer>,
     /// Which peer each set of keys belongs to, for [`identify`](Self::identify).
     by_key: HashMap<[u8; KEY_ID], String>,
+    /// The number of the last hello made. Starts from the wall clock (microseconds since 1970), so a channel made after a restart numbers its hellos
+    /// above every one the earlier life sent.
+    hello_n: u64,
     rejected: u64,
     not_sent: u64,
 }
@@ -833,9 +849,37 @@ impl Channel {
             rng: Rng(Box::new(rng)),
             peers: HashMap::new(),
             by_key: HashMap::new(),
+            hello_n: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
             rejected: 0,
             not_sent: 0,
         }
+    }
+
+    /// Number this channel's hellos from `n` on (the next one is `n + 1`). They start from the wall clock, so that a peer that restarts numbers its
+    /// hellos above those of its earlier life; a fixed start makes a seeded run send the same bytes every time.
+    #[must_use]
+    pub fn numbering_hellos_from(mut self, n: u64) -> Self {
+        self.hello_n = n;
+        self
+    }
+
+    /// The highest hello number taken from `peer`. Store it, and give it back with [`remember_hellos_from`](Self::remember_hellos_from) after a
+    /// restart: then even the first replay of a recorded hello is refused (without it, a restarted channel answers that first one once).
+    #[must_use]
+    pub fn hellos_seen_from(&self, peer: &str) -> Option<u64> {
+        self.peers.get(peer)?.hello_seen
+    }
+
+    /// Refuse hellos from `peer` numbered `n` or lower (from [`hellos_seen_from`](Self::hellos_seen_from), stored before a restart). Call it after
+    /// [`trust`](Self::trust). Whether the peer is trusted.
+    pub fn remember_hellos_from(&mut self, peer: &str, n: u64) -> bool {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return false;
+        };
+        p.hello_seen = Some(p.hello_seen.map_or(n, |seen| seen.max(n)));
+        true
     }
 
     /// This peer's public identity.
@@ -882,6 +926,7 @@ impl Channel {
                 links: Vec::new(),
                 confirmed: None,
                 hello_again_at: None,
+                hello_seen: None,
                 repeat_answered_at: None,
                 next_order: 0,
             },
@@ -931,7 +976,7 @@ impl Channel {
             return Vec::new();
         };
         p.mine = mine;
-        vec![hello(&self.me, peer, p)]
+        vec![hello(&self.me, peer, p, next_hello(&mut self.hello_n))]
     }
 
     /// Drop every key shared with `peer` now: nothing more is sealed or opened with them, and the next message starts a new handshake. For keys that
@@ -1000,7 +1045,7 @@ impl Channel {
             // no key yet: say hello
             self.not_sent += 1;
             return Sealing {
-                frames: vec![hello(&self.me, peer, state)],
+                frames: vec![hello(&self.me, peer, state, next_hello(&mut self.hello_n))],
                 sealed: false,
             };
         }
@@ -1065,7 +1110,13 @@ impl Channel {
         if !hello_is_from(peer, from, &self.me, frame) {
             return None;
         }
-        let rest = frame.get(1..frame.len() - TAG)?;
+        let n = u64::from_le_bytes(frame.get(1..HELLO_HEAD)?.try_into().ok()?);
+        // a hello numbered no higher than one taken already is a recording played back (or a copy that came late): refused, with no work done
+        if peer.hello_seen.is_some_and(|seen| n <= seen) {
+            return None;
+        }
+        peer.hello_seen = Some(n);
+        let rest = frame.get(HELLO_HEAD..frame.len() - TAG)?;
         let (offer, rest) = rest.split_at_checked(OFFER)?;
         let (answers, rest) = rest.split_first_chunk::<HASH>()?;
         let (has_my_answer, their_answer) = rest.split_first()?;
@@ -1131,7 +1182,7 @@ impl Channel {
             None
         } else {
             peer.repeat_answered_at = Some(now_ms);
-            Some(hello(&self.me, from, peer))
+            Some(hello(&self.me, from, peer, next_hello(&mut self.hello_n)))
         };
         self.index();
         Some(reply)
@@ -1186,7 +1237,7 @@ impl Channel {
             let mut out = refused;
             if due {
                 peer.hello_again_at = Some(now_ms);
-                out.reply = vec![hello(&self.me, from, peer)];
+                out.reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
             }
             return out;
         };
@@ -1207,7 +1258,7 @@ impl Channel {
                     peer.theirs.clear();
                     peer.links.clear();
                     peer.confirmed = None;
-                    out.reply = vec![hello(&self.me, from, peer)];
+                    out.reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
                 }
                 self.index();
                 return out;

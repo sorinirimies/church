@@ -72,6 +72,18 @@ impl<T> Sealed<T> {
         Ok(())
     }
 
+    /// The highest hello number taken from `node`: store it and give it back after a restart ([`remember_hellos_from`](Self::remember_hellos_from)),
+    /// so that not even the first replay of a recorded hello is answered. See [`Channel::hellos_seen_from`].
+    #[must_use]
+    pub fn hellos_seen_from(&self, node: &NodeId) -> Option<u64> {
+        self.channel().hellos_seen_from(node.as_str())
+    }
+
+    /// Refuse hellos from `node` numbered `n` or lower. Call it after [`trust`](Self::trust).
+    pub fn remember_hellos_from(&self, node: &NodeId, n: u64) -> bool {
+        self.channel().remember_hellos_from(node.as_str(), n)
+    }
+
     /// How long ago the keys in use with `node` were made; `None` when there are none.
     #[must_use]
     pub fn key_age(&self, node: &NodeId) -> Option<std::time::Duration> {

@@ -69,6 +69,7 @@ fn stolen(c: &Channel) -> Channel {
         by_key: c.by_key.clone(),
         settings: c.settings,
         rng: Rng(Box::new(OsRng)),
+        hello_n: c.hello_n,
         rejected: 0,
         not_sent: 0,
     }
@@ -286,9 +287,9 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     // 3. by doing the handshake again from the recording: what an identity opens in it, the thief opens; the one-time secrets it would also need
     //    were replaced when the keys came into use
     let part = |hello: &[u8], at: usize, len: usize| hello[at..at + len].to_vec();
-    let b_offer = part(&second, 1, OFFER);
-    let b_answer = part(&second, 1 + OFFER + HASH + 1, CT_LEN);
-    let a_answer = part(&third, 1 + OFFER + HASH + 1, CT_LEN);
+    let b_offer = part(&second, HELLO_HEAD, OFFER);
+    let b_answer = part(&second, HELLO_HEAD + OFFER + HASH + 1, CT_LEN);
+    let a_answer = part(&third, HELLO_HEAD + OFFER + HASH + 1, CT_LEN);
     let open_with = |dk: &Dk, ct: &[u8]| -> [u8; 32] {
         let ct = Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext");
         dk.decapsulate(&ct).expect("decapsulated").into()
@@ -296,7 +297,7 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     let as_a = stolen(&a);
     let mut peer = as_a.peers["b"].clone();
     // the offer a made then is in the recording; its ciphertext part the thief opens with b's identity
-    let a_offer = part(&first, 1, OFFER);
+    let a_offer = part(&first, HELLO_HEAD, OFFER);
     peer.mine.secret = open_with(&thief_b.identity.dk, &a_offer[..CT_LEN]);
     peer.mine.hash = short(&Sha256::digest(&a_offer));
     peer.mine.offer = a_offer;
@@ -460,14 +461,14 @@ fn trusting_a_peer_again_changes_the_keys_and_a_late_hello_changes_nothing() {
     assert_eq!(send(&mut a, &mut b, b"1").len(), 1);
     assert_eq!(answer_back(&mut b, &mut a, b"2").len(), 1);
     let before = a.peers["b"].links[0].kid;
-    // copies of the hellos arrive late: the keys they led to are in use, so they are neither refused nor answered
+    // copies of the hellos arrive late: numbered no higher than hellos already taken, they are refused unread, and nothing changes
     for (to_b, hello) in [(true, &first), (false, &second), (true, &third)] {
         let opened = if to_b {
             b.open("a", hello, 0)
         } else {
             a.open("b", hello, 0)
         };
-        assert!(!opened.rejected && opened.reply.is_empty());
+        assert!(opened.rejected && opened.reply.is_empty());
     }
     assert_eq!(a.peers["b"].links.len(), 1);
 
@@ -565,7 +566,8 @@ fn the_agreement_of_the_two_identities_is_part_of_the_keys_themselves() {
     let first = a.seal("b", b"").frames.remove(0);
     let second = b.open("a", &first, 0).reply.remove(0);
     a.open("b", &second, 0);
-    let their_answer = &second[1 + OFFER + HASH + 1..1 + OFFER + HASH + 1 + CT_LEN];
+    let their_answer =
+        &second[HELLO_HEAD + OFFER + HASH + 1..HELLO_HEAD + OFFER + HASH + 1 + CT_LEN];
     let mut peer = a.peers["b"].clone();
     let theirs = peer.theirs[0].clone();
     let rebuild = |peer: &Peer| {
@@ -638,8 +640,8 @@ fn a_seeded_generator_makes_a_channel_that_does_the_same_every_run() {
             Identity::generate_with(&mut ids),
         );
         let (pa, pb) = (ia.public(), ib.public());
-        let mut a = Channel::with("a", ia, Settings::default(), Seeded(1));
-        let mut b = Channel::with("b", ib, Settings::default(), Seeded(2));
+        let mut a = Channel::with("a", ia, Settings::default(), Seeded(1)).numbering_hellos_from(1);
+        let mut b = Channel::with("b", ib, Settings::default(), Seeded(2)).numbering_hellos_from(1);
         assert!(a.trust("b", &pb) && b.trust("a", &pa));
         let mut wire = Vec::new();
         let first = a.seal("b", b"").frames;
@@ -992,7 +994,8 @@ fn the_pre_shared_key_is_part_of_the_keys_themselves() {
     let first = a.seal("b", b"").frames.remove(0);
     let second = b.open("a", &first, 0).reply.remove(0);
     a.open("b", &second, 0);
-    let their_answer = &second[1 + OFFER + HASH + 1..1 + OFFER + HASH + 1 + CT_LEN];
+    let their_answer =
+        &second[HELLO_HEAD + OFFER + HASH + 1..HELLO_HEAD + OFFER + HASH + 1 + CT_LEN];
     let mut peer = a.peers["b"].clone();
     let theirs = peer.theirs[0].clone();
     let rebuild = |peer: &Peer| {
@@ -1028,40 +1031,72 @@ fn a_rekey_works_when_only_one_side_has_heard_from_the_other() {
 }
 
 #[test]
-fn a_recorded_hello_played_again_and_again_draws_at_most_one_reply_per_interval() {
-    // found by Noren's review: to a peer without keys (it restarted), every replay of a recorded hello drew a 3 kB reply
-    let (mut a, b) = pair();
-    let recorded = a.seal("b", b"").frames.remove(0);
-    let mut restarted = Channel::new("b", Identity::from_secret_bytes(&b.identity.seed));
-    assert!(restarted.trust("a", &a.public()));
-    let replies = |c: &mut Channel, times: &[u64]| -> Vec<usize> {
-        times
-            .iter()
-            .map(|&t| c.open("a", &recorded, t).reply.len())
-            .collect()
-    };
-    // the first time it is new (the peer cannot know it is a recording): answered. Played again: once per 250 ms
-    assert_eq!(
-        replies(&mut restarted, &[0, 1, 2, 100, 249]),
-        [1, 0, 0, 0, 0]
-    );
-    assert_eq!(replies(&mut restarted, &[250, 260, 499, 500]), [1, 0, 0, 1]);
-    // none of it was refused, and none of it made keys
-    assert_eq!(restarted.rejected(), 0);
-    assert!(!restarted.is_ready("a"));
-
-    // the real handshake still goes through, also when a's hellos are sent again because a reply was lost
+fn a_recorded_hello_is_refused_unread_however_often_it_is_played() {
+    // found by Noren's review of 0.5.2: replays spaced just over the interval were all answered. Hellos are numbered now, and a hello numbered no
+    // higher than one taken from that peer is a recording
     let (mut a, mut b) = pair();
-    let first = a.seal("b", b"").frames.remove(0);
-    let lost = b.open("a", &first, 0).reply;
-    assert_eq!(lost.len(), 1);
-    assert!(
-        b.open("a", &first, 10).reply.is_empty(),
-        "a resent too soon: not answered again"
-    );
-    let second = b.open("a", &first, 300).reply.remove(0);
-    let third = a.open("b", &second, 300).reply.remove(0);
-    let confirm = b.open("a", &third, 300).reply;
-    a.open("b", &confirm[0], 300);
-    assert_eq!(send(&mut a, &mut b, b"through").len(), 1);
+    let recorded = a.seal("b", b"").frames.remove(0);
+    let second = b.open("a", &recorded, 0).reply.remove(0);
+    let third = a.open("b", &second, 0).reply.remove(0);
+    let confirm = b.open("a", &third, 0).reply;
+    a.open("b", &confirm[0], 0);
+    for _ in 0..8 {
+        finish_rekey(&mut a, &mut b);
+    }
+    let before = b.rejected();
+    let replies: usize = (0..100u64)
+        .map(|i| b.open("a", &recorded, i * 300).reply.len())
+        .sum();
+    assert_eq!(replies, 0, "a replay was answered");
+    assert_eq!(b.rejected() - before, 100);
+    assert_eq!(send(&mut a, &mut b, b"the channel still works").len(), 1);
+}
+
+#[test]
+fn after_a_restart_the_first_replay_is_answered_once_unless_the_numbers_were_kept() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    // a hello (a rekey's), recorded
+    let recorded = a.rekey("b").remove(0);
+    assert!(!b.open("a", &recorded, 0).rejected);
+    let kept = b.hellos_seen_from("a").expect("a number");
+    // b restarts and remembers nothing: the first replay is new to it (answered once), every later one is refused
+    let fresh = || {
+        let mut c = Channel::new("b", Identity::from_secret_bytes(&b.identity.seed));
+        assert!(c.trust("a", &a.public()));
+        c
+    };
+    let mut forgetful = fresh();
+    let replies: Vec<usize> = (0..5u64)
+        .map(|t| forgetful.open("a", &recorded, t * 300).reply.len())
+        .collect();
+    assert_eq!(replies, [1, 0, 0, 0, 0]);
+    // b restarts and was given back the number it had stored: not even the first replay is answered
+    let mut careful = fresh();
+    assert!(careful.remember_hellos_from("a", kept) && !careful.remember_hellos_from("nobody", 1));
+    assert!(careful.open("a", &recorded, 0).rejected);
+    // and a's new hellos, numbered higher, still get through
+    let hellos = a.rekey("b");
+    carry(&mut a, "a", &mut careful, "b", hellos);
+    assert_eq!(send(&mut a, &mut careful, b"after").len(), 1);
+}
+
+#[test]
+fn a_restarted_sender_numbers_its_hellos_above_its_earlier_life() {
+    let (a, mut b) = pair();
+    let seed = a.identity.seed;
+    let old = Channel::new("a", Identity::from_secret_bytes(&seed)).numbering_hellos_from(5_000);
+    let mut old = old;
+    assert!(old.trust("b", &b.public()));
+    let hello = old.seal("b", b"").frames.remove(0);
+    assert!(!b.open("a", &hello, 0).rejected);
+    // a sender whose numbering went back (a clock set back) is refused until it passes; one started from the wall clock is above it
+    let mut back = Channel::new("a", Identity::from_secret_bytes(&seed)).numbering_hellos_from(100);
+    assert!(back.trust("b", &b.public()));
+    assert!(b.open("a", &back.seal("b", b"").frames[0], 0).rejected);
+    let mut restarted = Channel::new("a", Identity::from_secret_bytes(&seed));
+    assert!(restarted.trust("b", &b.public()));
+    connect(&mut restarted, &mut b);
+    assert_eq!(send(&mut restarted, &mut b, b"second life").len(), 1);
+    drop(a);
 }

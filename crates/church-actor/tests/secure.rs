@@ -491,4 +491,11 @@ async fn nodes_can_change_keys_while_talking_and_use_a_pre_shared_key() {
         "the new keys are in use"
     );
     assert_eq!(sealed_a.key_age(&NodeId::new("nobody")), None);
+    let seen = sealed_b
+        .hellos_seen_from(&ida)
+        .expect("hellos taken from a");
+    assert!(
+        sealed_b.remember_hellos_from(&ida, seen)
+            && !sealed_b.remember_hellos_from(&NodeId::new("nobody"), 1)
+    );
 }

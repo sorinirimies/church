@@ -79,6 +79,7 @@ And for a long-running system:
 | `channel.identify(frame)` | which peer a frame is from, read from the frame (a roaming peer, a relay): one lookup for a message, a hash per peer for a hello |
 | `channel.key_age_ms(peer, now)`, `channel.rekey(peer)` | change keys on a timer; the old ones keep working until the new ones are proven, so nothing is lost |
 | `channel.expire(peer)` | drop every key with a peer now |
+| `channel.hellos_seen_from(peer)`, `channel.remember_hellos_from(peer, n)` | keep the hello numbers across a restart, so not even the first replay of a recorded hello is answered |
 | `channel.trust_with_psk(peer, &public, psk)` | a key the two share by other means, in every key and in the hellos' tags |
 | `Channel::with(me, identity, settings, rng)` | `Settings` (below), and a seeded generator for simulations and fuzzing |
 | `public.challenge(context)`, `identity.prove(..)`, `expected.verify(..)` | proof that someone holds an identity (both secret keys), before keeping any state for them |
@@ -101,7 +102,8 @@ the time: `now_ms` is any counter that does not go backwards.
   enough (a quantum computer, also a future one fed traffic recorded today), and neither is a flaw found in ML-KEM.
 - **Forward secrecy, per message.** Every message has a key of its own, derived from the one before and then forgotten; the secrets of the handshake
   are thrown away once it has done its work. Someone who takes over a running peer, identities and memory and all, cannot read what was sent before.
-- **No replays.** A message is opened once. A recording is useless, also against a peer that has restarted.
+- **No replays.** A message is opened once, and a hello is taken once: hellos are numbered, and a recorded one played back is refused unread. A
+  recording is useless against a peer that has restarted too: its messages were sealed under keys that no longer exist.
 - **Made for bad networks.** A message that arrives late is still opened if it is among the last 256 that were jumped over. A lost message costs
   nothing. A peer that restarts is reached again without anyone doing anything: the first frame it cannot open makes the pair agree anew.
 
@@ -112,8 +114,10 @@ the time: `now_ms` is any counter that does not go backwards.
 - **Post-quantum hellos without a pre-shared key.** A hello's tag is keyed from the X25519 agreement of the two identities. Someone who breaks X25519 can
   forge hellos: not read or forge messages (the keys need the ML-KEM secrets too), but make a peer do a handshake for nothing. `trust_with_psk` closes
   that as well.
-- **Telling a recorded hello from a new one, the first time.** There is no clock in the handshake, so a peer that has restarted answers a recorded
-  hello once (it cannot know it is old); played again, it is answered at most once per `hello_again_ms`. No keys come of it.
+- **Refusing the first replay after a restart, by itself.** Hellos are numbered (from the wall clock, rising) and a hello numbered no higher than one
+  already taken from that peer is refused unread, however often it is played. A peer that restarts has forgotten the numbers, so it answers the first
+  replay of a recording once (no keys come of it), unless you store `hellos_seen_from(peer)` and give it back with `remember_hellos_from` after the
+  restart.
 - **Delivery.** A message that could not be sealed yet, or a frame that was refused, is yours to send again. (`church-actor` does that.)
 - **Hiding who talks to whom**, or how much.
 - **Groups.** A channel is between two peers. One message for many readers needs a key per reader.
