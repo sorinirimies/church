@@ -228,7 +228,7 @@ under nearly the same names. Schedules follow Haskell's `retry` package and ZIO'
 `church-resilience` began as the Rust side of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), a Kotlin library on
 [Arrow](https://arrow-kt.io), which carried these ideas from Haskell to Kotlin first; the two share rate limits and breaker state through one Redis.
 
-What maps to what, and where Rust does it differently: [`docs/haskell-map.md`](docs/haskell-map.md).
+What maps to what, and where Rust does it differently: [`docs/haskell-map.md`](docs/haskell-map.md). What may come next: [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Development
 

@@ -1,0 +1,55 @@
+# Roadmap
+
+What could be added next, from Noren's review of 0.6.0 and our own notes, sorted by what it unlocks. Each item is a mechanism with the policy left
+to the caller. Nothing here is promised; the order is the proposal.
+
+## 1. Next release (0.7): small, closes real gaps, unblocks Noren
+
+| Item | Crate | Why now |
+|---|---|---|
+| A persistence trait for channel state (hello numbers first), instead of `hellos_seen_from` / `remember_hellos_from` by hand | seal | Noren measured the restart gap: one replay answered and the attacker's address adopted |
+| An injectable hello-number source (wall clock by default, a stored counter on devices) | seal | A device with a clock far behind is locked out: 5 of 5 attempts refused |
+| `Identity::derive(label)`: labelled sub-identities from one seed (HKDF) | seal | One stored secret, separate keys per protocol |
+| A sans-io deadline set: key to deadline, `next_due()`, `take_due(now)` | schedule | Every state machine hand-writes it; Noren's `next_wake` is one |
+| Decorrelated and full jitter (today only a symmetric spread) | schedule | Standard backoff variants, small |
+| A timeout on a waiting transaction (`atomically` with a deadline) | stm | Not present: today it takes a `TVar` set by a timer and `or_else` |
+| Abort and retry counters per transaction site | stm | Lets a user see when STM is the bottleneck |
+| A rollback guard for a dropped saga (`run_detached`, or spawn the compensations on drop) | saga | The one footgun the README warns about |
+| Per-step timeout and a retry schedule for compensations | saga | Today: "wrap them yourself" |
+| A compatibility policy in the README: what a minor release may change (wire formats), what the MSRV means | all | 0.6.0 changed the seal wire format in a minor release; say it is the rule |
+| Which crate for which problem, cost tables side by side | README | Half there |
+
+## 2. After that (0.8): the larger mechanisms
+
+| Item | Crate | Note |
+|---|---|---|
+| The reliable-delivery core as a sans-io state machine (numbering, acks, resend, dedupe, ordering), `Node` wrapped around it | actor | The most reusable part; lets Noren carry control messages on its own datagrams |
+| `Segmented<T>`: a transport adapter that splits frames to an MTU | actor | UDP, LoRa, BLE; frames can be 1 MiB, datagrams 1.4 kB |
+| Watching a remote node (monitors): "tell me when X stops answering" | actor | The missing half of supervision across machines |
+| Timers in actors (`send_after`, `every`, cancellable), on church-schedule | actor | Every actor reinvents it |
+| Supervision strategies (one, all, escalate) with a backoff schedule; a poison-message limit and a dead-letter handler | actor | Today: a count and a fixed delay; the crashing message is lost |
+| Journal group commit (one flush per batch) | actor | `sync` is a flush per message today |
+| A shared test harness crate: deterministic network (loss, reorder, delay, bandwidth), virtual clock, seeded faults | new | `MemoryNetwork` and church-integration are most of it |
+| Durable sagas: progress in a journal, compensations resumed after a crash | saga | The property a saga exists for |
+| A tokio-free core of church-resilience behind a feature | resilience | State is already STM; tokio is only in the executors |
+| MSRV 1.90 for church-resilience and church-actor, or the 1.93 parts behind a feature | resilience, actor | The 1.93 need is one compiler limit in generic async policies: check whether a different signature avoids it |
+
+## 3. Later, each its own piece of work
+
+| Item | Note |
+|---|---|
+| **A written church-seal specification with test vectors** | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
+| Session resumption for church-seal (export, import, skip the 9 kB handshake) | Phones and microcontrollers. Needs care: exported state is a key |
+| church-seal on `no_std` + `alloc` | The ESP32 boards are a real consumer; check each crypto dependency first |
+| Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first |
+| Persisted receiver de-duplication in church-actor | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
+| Deadline propagation through policies and across nodes | Needs a context type threaded through `Policy` and the wire: a breaking change |
+| Metrics through a trait; hot reload of the TOML configuration | Small each, low urgency |
+| Routers and pools; several transports with failover; codec versioning | Built on top, by users first |
+| Binary node ids | `NodeId` from a fingerprint already works as a string; revisit if it costs |
+| A faster STM path (read-only fast path, fewer allocations) | Noren measured about 50x a `Mutex` uncontended; worth a profile before promising anything |
+| Parallel saga steps; a blocking saga | `run_all` covers independent sagas; wait for a user |
+
+## Not planned
+
+- `no_std` for church-stm: blocking waits need threads or an executor.
