@@ -5,11 +5,13 @@
 //! never existed). Writes are kept in a log and installed by a commit that locks only the variables it writes, after checking that nothing the
 //! transaction read has changed.
 
+use crate::map::HashMap;
 use crate::sync::{Arc, AtomicU64, Ordering};
 use crate::tvar::{Erased, TVar};
-use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
-use std::task::Waker;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::task::Waker;
 
 #[cfg(not(loom))]
 static CLOCK: AtomicU64 = AtomicU64::new(0);
@@ -29,16 +31,6 @@ loom::lazy_static! {
 
 const ALONE: u64 = 1 << 63;
 
-#[cfg(not(loom))]
-std::thread_local! {
-    /// Whether this thread is running a transaction alone: a transaction started inside it commits without asking the gate (which it holds).
-    static RUNS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-#[cfg(loom)]
-loom::thread_local! {
-    static RUNS_ALONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
-}
-
 /// A commit's pass through the gate; gives it back when dropped.
 struct InFlight {
     counted: bool,
@@ -47,7 +39,7 @@ struct InFlight {
 impl InFlight {
     /// `None` while a transaction runs alone: the commit gives up and runs again.
     fn enter() -> Option<Self> {
-        if RUNS_ALONE.with(std::cell::Cell::get) {
+        if crate::sync::runs_alone() {
             return Some(Self { counted: false });
         }
         if GATE.fetch_add(1, Ordering::SeqCst) & ALONE != 0 {
@@ -74,7 +66,8 @@ pub(crate) struct Alone(());
 impl Alone {
     /// `None` when another transaction is running alone already (carry on as usual and ask again later).
     pub(crate) fn claim() -> Option<Self> {
-        if RUNS_ALONE.with(std::cell::Cell::get)
+        if !crate::sync::CAN_RUN_ALONE
+            || crate::sync::runs_alone()
             || GATE.fetch_or(ALONE, Ordering::SeqCst) & ALONE != 0
         {
             return None;
@@ -83,14 +76,14 @@ impl Alone {
         while GATE.load(Ordering::SeqCst) & !ALONE != 0 {
             crate::sync::pause();
         }
-        RUNS_ALONE.with(|c| c.set(true));
+        crate::sync::set_runs_alone(true);
         Some(Self(()))
     }
 }
 
 impl Drop for Alone {
     fn drop(&mut self) {
-        RUNS_ALONE.with(|c| c.set(false));
+        crate::sync::set_runs_alone(false);
         GATE.fetch_and(!ALONE, Ordering::SeqCst);
     }
 }
@@ -165,8 +158,8 @@ pub struct Tx {
     writes: BTreeMap<u64, WriteEntry>,
 }
 
-impl std::fmt::Debug for Tx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Tx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Tx")
             .field("read_version", &self.read_version)
             .field("reads", &self.reads.len())
@@ -318,7 +311,7 @@ impl Tx {
                 if got {
                     break;
                 }
-                std::hint::spin_loop();
+                core::hint::spin_loop();
                 got = w.var.try_lock();
             }
             if got {

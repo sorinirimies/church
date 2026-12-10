@@ -67,15 +67,27 @@
 //! Three hellos and a short confirmation (about 9 kB together) the first time two peers talk, and again on a [`Channel::rekey`]; after that [`OVERHEAD`] bytes
 //! on top of each message.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
-use rand_core::{CryptoRng, CryptoRngCore, OsRng, RngCore};
+#[cfg(feature = "std")]
+use rand_core::OsRng;
+use rand_core::{CryptoRng, CryptoRngCore, RngCore};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
@@ -151,8 +163,8 @@ pub struct Identity {
 }
 
 /// Never shows the secret.
-impl std::fmt::Debug for Identity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Identity")
             .field("public", &self.public)
             .finish_non_exhaustive()
@@ -167,7 +179,9 @@ impl Drop for Identity {
 }
 
 impl Identity {
-    /// A new identity from the system's random numbers.
+    /// A new identity from the system's random numbers (with the standard library; without it, [`generate_with`](Self::generate_with) a hardware
+    /// random source).
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn generate() -> Self {
         Self::generate_with(&mut OsRng)
@@ -256,8 +270,8 @@ fn possession(
 /// What the maker of a challenge keeps, to check the answer against. Never shown.
 pub struct Expected([u8; 32]);
 
-impl std::fmt::Debug for Expected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Expected {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Expected(..)")
     }
 }
@@ -284,8 +298,8 @@ pub struct PublicIdentity {
 }
 
 /// Shows a short fingerprint, enough to tell two identities apart in a log.
-impl std::fmt::Debug for PublicIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for PublicIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "PublicIdentity(")?;
         for b in &self.fingerprint()[..8] {
             write!(f, "{b:02x}")?;
@@ -320,6 +334,7 @@ impl PublicIdentity {
     /// A question ([`CHALLENGE_LEN`] bytes, to send) that only the holder of this identity's two secret keys can answer, and what to check the answer
     /// against. `context` binds the answer to its use (a server's name, a nonce, the time): an answer for one context is no good for another. `None` for an
     /// identity whose keys are not usable.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn challenge(&self, context: &[u8]) -> Option<(Vec<u8>, Expected)> {
         self.challenge_with(context, &mut OsRng)
@@ -597,6 +612,21 @@ fn hello_key(peer: &Peer, sender: &str, receiver: &str) -> [u8; 32] {
     key
 }
 
+/// Microseconds since 1970 with the standard library: where a channel numbers its hellos from, so that a restarted peer numbers above its earlier
+/// life. Without it there is no clock: 0, and the caller sets the start ([`Channel::numbering_hellos_from`]) from a counter it keeps.
+fn wall_clock_micros() -> u64 {
+    #[cfg(feature = "std")]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        0
+    }
+}
+
 /// The next number for a hello: every hello a channel makes has a higher one than the last.
 fn next_hello(counter: &mut u64) -> u64 {
     *counter = counter.saturating_add(1);
@@ -796,9 +826,9 @@ pub struct Channel {
     identity: Identity,
     settings: Settings,
     rng: Rng,
-    peers: HashMap<String, Peer>,
+    peers: BTreeMap<String, Peer>,
     /// Which peer each set of keys belongs to, for [`identify`](Self::identify).
-    by_key: HashMap<[u8; KEY_ID], String>,
+    by_key: BTreeMap<[u8; KEY_ID], String>,
     /// The number of the last hello made. Starts from the wall clock (microseconds since 1970), so a channel made after a restart numbers its hellos
     /// above every one the earlier life sent.
     hello_n: u64,
@@ -807,8 +837,8 @@ pub struct Channel {
 }
 
 /// Never shows a secret.
-impl std::fmt::Debug for Channel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Channel")
             .field("name", &self.me)
             .field("identity", &self.identity.public)
@@ -822,12 +852,14 @@ impl std::fmt::Debug for Channel {
 impl Channel {
     /// The channels of the peer called `me` with `identity`, trusting nobody yet ([`trust`](Self::trust)), with the default [`Settings`] and the
     /// system's random numbers.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn new(me: &str, identity: Identity) -> Self {
         Self::with(me, identity, Settings::default(), OsRng)
     }
 
     /// [`new`](Self::new) with `settings`.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn with_settings(me: &str, identity: Identity, settings: Settings) -> Self {
         Self::with(me, identity, settings, OsRng)
@@ -847,11 +879,9 @@ impl Channel {
             identity,
             settings,
             rng: Rng(Box::new(rng)),
-            peers: HashMap::new(),
-            by_key: HashMap::new(),
-            hello_n: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+            peers: BTreeMap::new(),
+            by_key: BTreeMap::new(),
+            hello_n: wall_clock_micros(),
             rejected: 0,
             not_sent: 0,
         }
@@ -1316,7 +1346,7 @@ impl Channel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;
 
 /// The README's examples are compiled and run with the doc tests, so they cannot go stale.

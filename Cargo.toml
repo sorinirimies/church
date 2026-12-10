@@ -25,16 +25,16 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 # The author's own MQTT client and broker: the MQTT transport of church-actor, and an in-process broker for its tests.
 stem-mqtt-client = "0.10"
 stem-mqtt-broker = "0.10"
-hmac = "0.12"
+hmac = { version = "0.12", default-features = false }
 # church-seal: hybrid key agreement (X25519 and ML-KEM-768, FIPS 203) and an AEAD.
-ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
-zeroize = "1"
-subtle = "2"
-x25519-dalek = { version = "3", features = ["static_secrets"] }
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
+ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
+rand_core = { version = "0.6", default-features = false }
+zeroize = { version = "1", default-features = false }
+subtle = { version = "2", default-features = false }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.

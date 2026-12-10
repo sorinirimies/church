@@ -18,6 +18,18 @@ name = "church_stm"
 path = "src/lib.rs"
 
 [dependencies]
+# Only without the standard library: a spin lock for the variables, and the hash map the standard library's is built on.
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"], optional = true }
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"], optional = true }
+
+[features]
+default = ["std"]
+# The standard library: `atomically_blocking`, threads parked while they wait, and a transaction that keeps losing may run alone (so every one ends).
+# Without it (`default-features = false, features = ["no-std"]`) the crate is `no_std` + `alloc`: `atomically` as a future for an executor such as
+# Embassy, on any target with pointer-sized atomics.
+std = []
+# What `no_std` needs instead: spin locks and a hash map. Turned on together with `default-features = false`; with `std` as well, `std` wins.
+no-std = ["dep:spin", "dep:hashbrown"]
 
 [dev-dependencies]
 tokio = { workspace = true }

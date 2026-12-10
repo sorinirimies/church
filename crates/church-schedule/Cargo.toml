@@ -23,10 +23,13 @@ futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "rt"], optional = true }
 
 [features]
-default = ["runners"]
+default = ["std", "runners"]
+# The standard library. Without it (`default-features = false`) the crate is `no_std` + `alloc`: `Schedule` and `Rng` for a microcontroller or a
+# sans-io engine, on any target with pointer-sized atomics.
+std = []
 # The async runners that follow a schedule (`retry`, `repeat` and the rest), on tokio. Without it the crate is `Schedule` and `Rng` alone, with no
 # dependencies: for a sans-io state machine that asks a schedule how long to wait and keeps the time itself.
-runners = ["dep:tokio"]
+runners = ["std", "dep:tokio"]
 # `retry_stream`: subscribe again when a stream yields an error.
 stream = ["runners", "dep:futures-core", "dep:futures-util"]
 

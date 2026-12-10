@@ -1,29 +1,17 @@
 //! The transactional variable and the type-erased view of it that a transaction keeps in its logs.
 
-#[cfg(not(loom))]
-use crate::sync::PoisonError;
-use crate::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering};
-use std::any::Any;
-use std::fmt;
-use std::task::Waker;
+pub(crate) use crate::sync::lock;
+use crate::sync::{Arc, AtomicU64, Mutex, Ordering};
+use alloc::vec::Vec;
+use core::any::Any;
+use core::fmt;
+use core::task::Waker;
 
 #[cfg(not(loom))]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(loom)]
 loom::lazy_static! {
     static ref NEXT_ID: AtomicU64 = AtomicU64::new(1);
-}
-
-/// Lock a mutex and carry on after a panic elsewhere: a slot is a version and a value, both always consistent between statements.
-#[cfg(not(loom))]
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Loom's mutex does not poison.
-#[cfg(loom)]
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().expect("loom mutexes do not poison")
 }
 
 /// What a transaction needs from a variable without knowing its type.
@@ -112,7 +100,7 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         s.value = value;
         s.version = version;
         s.locked = false;
-        std::mem::take(&mut s.waiters)
+        core::mem::take(&mut s.waiters)
             .into_iter()
             .map(|(_, waker)| waker)
             .collect()
@@ -173,7 +161,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::atomically_blocking(|tx| {
+        crate::run::run_now(|tx| {
             tx.write(self, value.clone());
             Ok(())
         });
@@ -184,7 +172,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::atomically_blocking(|tx| tx.modify(self, &mut f))
+        crate::run::run_now(|tx| tx.modify(self, &mut f))
     }
 
     /// Put `value` in and return what the variable held, as a transaction of its own.
@@ -192,7 +180,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::atomically_blocking(|tx| tx.swap(self, value.clone()))
+        crate::run::run_now(|tx| tx.swap(self, value.clone()))
     }
 
     pub(crate) fn erased(&self) -> Arc<dyn Erased> {
@@ -216,7 +204,7 @@ impl<T> TVar<T> {
             return None;
         }
         let mut slot = lock(&self.inner.slot);
-        Arc::get_mut(&mut slot.value).map(std::mem::take)
+        Arc::get_mut(&mut slot.value).map(core::mem::take)
     }
 }
 

@@ -34,6 +34,13 @@ all-features = true
 [lints]
 workspace = true
 
+[features]
+default = ["std"]
+# The standard library: the system's random numbers (`Channel::new`, `Identity::generate`, `PublicIdentity::challenge`) and hello numbers that start
+# from the wall clock. Without it (`default-features = false`) the crate is `no_std` + `alloc`, for a microcontroller: give it a random generator
+# (`Channel::with`) and a starting hello number (`Channel::numbering_hellos_from`).
+std = ["rand_core/getrandom", "rand_core/std", "sha2/std", "hmac/std", "hkdf/std", "zeroize/std", "subtle/std", "chacha20poly1305/std"]
+
 [dev-dependencies]
 criterion = { workspace = true }
 

@@ -29,7 +29,9 @@ def "main features" [] {
         print -e "no [features] in any manifest: nothing to check"
         return
     }
-    cargo hack check --each-feature --workspace --no-dev-deps
+    # church-stm needs `std` or `no-std`: on its own, with neither, it stops with a message on purpose
+    cargo hack check --each-feature --workspace --no-dev-deps --exclude church-stm
+    cargo hack check --each-feature -p church-stm --no-dev-deps --exclude-no-default-features
 }
 
 def "main semver" [] {

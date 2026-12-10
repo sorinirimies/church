@@ -3,6 +3,7 @@
 //! other or with your own variables, in one transaction.
 
 use crate::{Stm, TVar, Tx, atomically, check};
+use alloc::vec::Vec;
 
 /// A counter.
 #[derive(Debug, Clone)]
@@ -155,8 +156,8 @@ impl<S> Clone for StateMachine<S> {
     }
 }
 
-impl<S: std::fmt::Debug + Send + Sync + 'static> std::fmt::Debug for StateMachine<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<S: core::fmt::Debug + Send + Sync + 'static> core::fmt::Debug for StateMachine<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StateMachine")
             .field("state", &self.state)
             .finish()

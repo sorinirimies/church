@@ -1,4 +1,5 @@
 //! Many threads at once: conservation, opacity (no transaction ever sees a state that did not exist), and exactly-once delivery.
+#![cfg(feature = "std")]
 
 use church_stm::{TVar, atomically_blocking};
 use std::collections::VecDeque;

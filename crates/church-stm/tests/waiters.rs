@@ -1,4 +1,5 @@
 //! A waiting transaction leaves nothing behind: its waker is taken back from every variable it read when it is woken, when it finishes and when it is
+#![cfg(feature = "std")]
 //! dropped. (A variable that never changes used to keep the waker of every transaction that ever waited on it.)
 
 use church_stm::{RateWindow, TVar, atomically, atomically_blocking, check};

@@ -20,7 +20,7 @@ path = "src/lib.rs"
 [dependencies]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }
 
 [package.metadata.docs.rs]
 all-features = true

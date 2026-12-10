@@ -1,4 +1,5 @@
 //! Exhaustive interleaving checks with loom: every way two or three threads can interleave their transactions, not a sample.
+#![cfg(feature = "std")]
 //!
 //! Run with `RUSTFLAGS="--cfg loom" cargo test -p church-stm --release --test loom`. Without that flag this file holds nothing.
 #![cfg(loom)]

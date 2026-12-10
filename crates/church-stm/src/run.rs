@@ -2,13 +2,18 @@
 
 use crate::tvar::{Erased, waiter_id};
 use crate::tx::{Alone, Kind, Stm, Tx};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
 #[cfg(loom)]
 use loom::thread::{self, Thread};
-use std::future::Future;
-use std::pin::{Pin, pin};
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-#[cfg(not(loom))]
+#[cfg(all(not(loom), feature = "std"))]
+use std::task::Wake;
+#[cfg(loom)]
+use std::task::Wake;
+#[cfg(all(not(loom), feature = "std"))]
 use std::thread::{self, Thread};
 
 /// After this many conflicts in a row, give the executor a turn instead of spinning.
@@ -120,7 +125,7 @@ where
             #[cfg(not(loom))]
             if conflicts > 0 {
                 for _ in 0..(1u32 << conflicts.min(8)) {
-                    std::hint::spin_loop();
+                    core::hint::spin_loop();
                 }
             }
             if conflicts >= CONFLICTS_BEFORE_YIELD {
@@ -150,8 +155,26 @@ where
     Run::new(f, Result::is_ok)
 }
 
+/// Run a transaction that never waits in a `retry` to its end on the spot: a conflict makes it run again, nothing makes it sleep. For the one-variable
+/// shorthands (`write_atomic` and the like), which work without threads. Panics if `f` does wait: that would never end.
+pub(crate) fn run_now<T, F>(f: F) -> T
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+{
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut future = pin!(atomically(f));
+    for _ in 0..1_000_000 {
+        if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+    panic!("a transaction run on the spot waited: use `atomically`");
+}
+
+#[cfg(any(loom, feature = "std"))]
 struct ThreadWaker(Thread);
 
+#[cfg(any(loom, feature = "std"))]
 impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
         self.0.unpark();
@@ -159,6 +182,7 @@ impl Wake for ThreadWaker {
 }
 
 /// Run a future to its end on this thread, parked while it waits.
+#[cfg(any(loom, feature = "std"))]
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
@@ -179,6 +203,7 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 /// let n = atomically_blocking(|tx| tx.modify(&counter, |n| n + 1));
 /// assert_eq!(n, 1);
 /// ```
+#[cfg(any(loom, feature = "std"))]
 pub fn atomically_blocking<T, F>(f: F) -> T
 where
     F: FnMut(&mut Tx) -> Stm<T>,
@@ -199,6 +224,7 @@ where
 /// assert_eq!(result, Err("overdrawn"));
 /// assert_eq!(balance.read_atomic(), 10, "the write was undone");
 /// ```
+#[cfg(any(loom, feature = "std"))]
 pub fn atomically_try_blocking<T, E, F>(f: F) -> Result<T, E>
 where
     F: FnMut(&mut Tx) -> Stm<Result<T, E>>,

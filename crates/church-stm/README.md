@@ -58,6 +58,13 @@ waker back from every variable it read. **Containers:** `TQueue` is two persiste
 cheap however big the map gets); adding or removing a key copies its bucket's list of keys, not the values. Both are checked against `VecDeque` and `HashMap` by property tests.
 **Checked** with stress tests, a model-based property test, a fuzz target and loom (exhaustive interleavings). `unsafe` is forbidden.
 
+## Without the standard library
+
+`default-features = false, features = ["no-std"]` makes it `no_std` (with `alloc`), for chips with atomic compare-and-swap (ESP32-C6, S3, P4,
+Cortex-M3 and up). `atomically` and `atomically_try` are futures for an executor such as Embassy; the containers, the helpers and the one-variable
+shorthands (`write_atomic` and the like) all work. Not available: `atomically_blocking` (there are no threads to park). Variables are guarded by spin
+locks, and a transaction that keeps losing does not run alone (on one core an attempt is never interrupted by another, so it cannot starve).
+
 ## License
 
 MIT OR Apache-2.0, at your option.

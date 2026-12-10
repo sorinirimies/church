@@ -1,0 +1,67 @@
+//! The crate built without the standard library (`--no-default-features --features no-std`), run on the host: transactions as futures on an
+//! executor, waiting in a `retry`, the containers and the one-variable shorthands. CI runs it with
+//! `cargo test -p church-stm --no-default-features --features no-std --test without_std`.
+#![cfg(not(feature = "std"))]
+
+use church_stm::{TChan, TMap, TQueue, TVar, atomically, atomically_try, check};
+
+#[tokio::test(flavor = "current_thread")]
+async fn transfers_wait_for_money_and_keep_the_total() {
+    let accounts: Vec<TVar<u64>> = (0..4).map(|_| TVar::new(100)).collect();
+    let accounts = std::sync::Arc::new(accounts);
+    // a transfer that waits until a deposit makes it possible
+    let waiting = {
+        let a = std::sync::Arc::clone(&accounts);
+        tokio::spawn(async move {
+            atomically(|tx| {
+                let from = tx.read(&a[0])?;
+                check(from >= 250)?;
+                tx.write(&a[0], from - 250);
+                tx.modify(&a[1], |b| b + 250).map(drop)
+            })
+            .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "it waits for the money");
+    accounts[0].write_atomic(300);
+    waiting.await.expect("the transfer");
+    let total: u64 = accounts.iter().map(TVar::read_atomic).sum();
+    assert_eq!(total, 50 + 350 + 100 + 100);
+
+    // a failed transaction keeps none of its writes
+    let refused: Result<(), &str> = atomically_try(|tx| {
+        tx.write(&accounts[2], 0);
+        Ok(Err("no"))
+    })
+    .await;
+    assert_eq!((refused, accounts[2].read_atomic()), (Err("no"), 100));
+    assert_eq!(accounts[3].modify_atomic(|v| v + 1), 101);
+    assert_eq!(accounts[3].swap_atomic(7), 101);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_containers_work_without_the_standard_library() {
+    let (map, queue, chan) = (
+        TMap::<u32, u32>::new(),
+        TQueue::<u32>::new(),
+        TChan::<u32>::new(),
+    );
+    let rx = chan.subscribe();
+    atomically(|tx| {
+        for k in 0..100 {
+            map.insert(tx, k, k * 2)?;
+            queue.push(tx, k)?;
+            chan.send(tx, k)?;
+        }
+        Ok(())
+    })
+    .await;
+    let (sum, first, from_chan) = atomically(|tx| {
+        let sum: u32 = map.entries(tx)?.iter().map(|(_, v)| v).sum();
+        Ok((sum, queue.pop(tx)?, rx.recv(tx)?))
+    })
+    .await;
+    assert_eq!((sum, first, from_chan), (9_900, 0, 0));
+    assert_eq!(atomically(|tx| map.len(tx)).await, 100);
+}

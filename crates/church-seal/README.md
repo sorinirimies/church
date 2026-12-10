@@ -8,6 +8,11 @@ cargo add church-seal
 
 Rust 1.90 or newer. No async runtime, no network code, no clock, and random numbers from a generator you can give it. `unsafe` is forbidden.
 
+**On a microcontroller:** `default-features = false` makes it `no_std` (with `alloc`), on any chip, ESP32-C3 included. Without the standard library there
+are no system random numbers and no clock: create channels with `Channel::with(me, identity, settings, rng)` from a hardware random source, and
+number hellos from a counter you keep in flash with `.numbering_hellos_from(n)` (above every number used before, so a restart is not taken for a
+replay).
+
 ## What it is for
 
 You have machines that send each other messages over something you do not fully trust: an MQTT broker that others can publish to, a UDP socket, a

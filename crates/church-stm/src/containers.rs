@@ -2,11 +2,11 @@
 //! ([`TArray`]), a map ([`TMap`]) and a set ([`TSet`]). Every operation takes a [`Tx`], so several containers, helpers and variables change together in one
 //! transaction, and the ones that can have to wait (`take`, `read`, `push` on a full bounded queue) [`retry`](Tx::retry) so they sleep until a change.
 
+use crate::map::{HashMap, HashSet, RandomState};
 use crate::{Abort, Stm, TVar, Tx, check};
-use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hash};
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::hash::{BuildHasher, Hash};
 
 /// A variable that holds a value or is empty: a mailbox for one item. `take` waits for a value, `put` waits for the box to be empty.
 pub struct TMVar<T> {
@@ -163,7 +163,7 @@ impl<T: Clone> List<T> {
 
     /// The items, head first.
     fn iter(&self) -> impl Iterator<Item = &T> {
-        std::iter::successors(self.head.as_deref(), |n| n.next.as_deref()).map(|n| &n.item)
+        core::iter::successors(self.head.as_deref(), |n| n.next.as_deref()).map(|n| &n.item)
     }
 
     fn reversed(&self) -> Self {
@@ -578,7 +578,7 @@ where
         );
         Self {
             table: Arc::new(TVar::new(table)),
-            hasher: Arc::new(RandomState::new()),
+            hasher: Arc::new(RandomState::default()),
         }
     }
 }
@@ -937,9 +937,9 @@ where
 
 macro_rules! opaque_debug {
     ($($ty:ident<$($p:ident),+> $(where $($b:tt)+)?),+ $(,)?) => {$(
-        impl<$($p),+> std::fmt::Debug for $ty<$($p),+> {
+        impl<$($p),+> core::fmt::Debug for $ty<$($p),+> {
             /// Shows the type only: reading the contents needs a transaction.
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.debug_struct(stringify!($ty)).finish_non_exhaustive()
             }
         }
@@ -948,13 +948,13 @@ macro_rules! opaque_debug {
 
 opaque_debug!(TMVar<T>, TQueue<T>, TBQueue<T>, TArray<T>, TSet<T, S>);
 
-impl<K, V, S> std::fmt::Debug for TMap<K, V, S>
+impl<K, V, S> core::fmt::Debug for TMap<K, V, S>
 where
     K: Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
     /// Shows the type and its bucket count: reading the entries needs a transaction.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TMap")
             .field("buckets", &self.table.read_atomic().len())
             .finish_non_exhaustive()

@@ -1,4 +1,5 @@
 //! Every transaction ends. A long read under a steady stream of writes used to lose for ever (each write made something it had read too new); after a
+#![cfg(feature = "std")]
 //! number of lost attempts a transaction now runs its next attempt alone, with no commit beside it.
 
 use church_stm::{TMap, TVar, atomically_blocking};

@@ -6,8 +6,9 @@
 //! Combine them: `exponential(..).jittered(0.1).and(recurs(5))` is "exponential backoff with 10 % jitter, at most 5 retries".
 
 use crate::rng::Rng;
-use std::sync::Arc;
-use std::time::Duration;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::time::Duration;
 
 /// The state of one run of a schedule: given the input of a round, the delay before the next round, or `None` to stop.
 pub type Stepper<I> = Box<dyn FnMut(&I) -> Option<Duration> + Send>;
@@ -25,8 +26,8 @@ impl<I> Clone for Schedule<I> {
     }
 }
 
-impl<I> std::fmt::Debug for Schedule<I> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<I> core::fmt::Debug for Schedule<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Schedule").finish_non_exhaustive()
     }
 }
@@ -38,12 +39,26 @@ fn scaled(base: Duration, factor: f64, n: u32) -> Duration {
         return Duration::ZERO;
     }
     let exponent = i32::try_from(n).unwrap_or(i32::MAX);
-    Duration::try_from_secs_f64(base.as_secs_f64() * factor.powi(exponent)).unwrap_or(Duration::MAX)
+    Duration::try_from_secs_f64(base.as_secs_f64() * powi(factor, exponent))
+        .unwrap_or(Duration::MAX)
 }
 
 /// `d * by` for a `by` that is not negative, saturating: `Duration::mul_f64` panics when the product does not fit.
 fn stretched(d: Duration, by: f64) -> Duration {
     Duration::try_from_secs_f64(d.as_secs_f64() * by).unwrap_or(Duration::MAX)
+}
+
+/// `x` to the power `n` by repeated squaring: `f64::powi` needs the standard library.
+fn powi(x: f64, n: i32) -> f64 {
+    let (mut base, mut e, mut out) = (x, n.unsigned_abs(), 1.0);
+    while e > 0 {
+        if e & 1 == 1 {
+            out *= base;
+        }
+        base *= base;
+        e >>= 1;
+    }
+    if n < 0 { 1.0 / out } else { out }
 }
 
 fn sane_factor(factor: f64) -> f64 {
@@ -191,7 +206,7 @@ impl<I: 'static> Schedule<I> {
             let mut rng = seed.map_or_else(Rng::from_entropy, Rng::seeded);
             Box::new(move |i| {
                 inner(i).map(|d| {
-                    let spread = rng.next_f64().mul_add(2.0 * factor, -factor);
+                    let spread = rng.next_f64() * (2.0 * factor) - factor;
                     stretched(d, 1.0 + spread)
                 })
             })

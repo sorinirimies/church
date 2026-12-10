@@ -41,9 +41,19 @@
 //!
 //! Do not start a transaction inside a transaction's closure: the inner one commits on its own, whatever becomes of the outer attempt.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[cfg(not(any(feature = "std", feature = "no-std", loom)))]
+compile_error!(
+    "church-stm needs the `std` feature (the default) or, without the standard library, `no-std`"
+);
+
 mod chan;
 mod containers;
 mod helpers;
+mod map;
 mod run;
 mod sync;
 mod tvar;
@@ -52,7 +62,9 @@ mod tx;
 pub use chan::{TChan, TReceiver};
 pub use containers::{TArray, TBQueue, TMVar, TMap, TQueue, TSet};
 pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
-pub use run::{atomically, atomically_blocking, atomically_try, atomically_try_blocking};
+pub use run::{atomically, atomically_try};
+#[cfg(any(loom, feature = "std"))]
+pub use run::{atomically_blocking, atomically_try_blocking};
 pub use tvar::TVar;
 pub use tx::{Abort, Stm, Tx, check};
 

@@ -40,7 +40,6 @@ to the caller. Nothing here is promised; the order is the proposal.
 |---|---|
 | **A written church-seal specification with test vectors** | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
 | Session resumption for church-seal (export, import, skip the 9 kB handshake) | Phones and microcontrollers. Needs care: exported state is a key |
-| church-seal on `no_std` + `alloc` | The ESP32 boards are a real consumer; check each crypto dependency first |
 | Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first |
 | Persisted receiver de-duplication in church-actor | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
 | Deadline propagation through policies and across nodes | Needs a context type threaded through `Policy` and the wire: a breaking change |
@@ -50,6 +49,10 @@ to the caller. Nothing here is promised; the order is the proposal.
 | A faster STM path (read-only fast path, fewer allocations) | Noren measured about 50x a `Mutex` uncontended; worth a profile before promising anything |
 | Parallel saga steps; a blocking saga | `run_all` covers independent sagas; wait for a user |
 
+## Done since this was written
+
+- `no_std` (with `alloc`) for church-stm, church-schedule, church-saga and church-seal (0.7).
+
 ## Not planned
 
-- `no_std` for church-stm: blocking waits need threads or an executor.
+- `no_std` for church-resilience and church-actor: they are built on tokio.

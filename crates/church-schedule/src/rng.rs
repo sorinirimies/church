@@ -1,9 +1,9 @@
 //! A tiny random number generator for jitter: no dependency, deterministic when seeded (so a test can pin the jitter down).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+/// Moves on with every seed taken, so two generators made at the same moment differ. A `usize`: 64-bit atomics are missing on many small chips.
+static COUNTER: AtomicUsize = AtomicUsize::new(0x9E37_79B9);
 
 /// xorshift64*: fast, small, good enough for spreading retries apart (it is not for anything that needs unpredictability).
 #[derive(Debug, Clone)]
@@ -21,16 +21,20 @@ impl Rng {
         })
     }
 
-    /// A different seed on every call: the time, a counter and the address of a local.
+    /// A different seed on every call: the time (with the standard library), a counter and the address of a local. Without the standard library there
+    /// is no time, so two runs of a program may start the same way: seed it yourself ([`seeded`](Self::seeded)) from a hardware random source.
     #[must_use]
     pub fn from_entropy() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        #[cfg(feature = "std")]
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
+        #[cfg(not(feature = "std"))]
+        let nanos = 0u64;
         let local = 0u8;
-        let addr = std::ptr::addr_of!(local) as u64;
-        let c = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        Self::seeded(nanos ^ addr.rotate_left(17) ^ c)
+        let addr = core::ptr::addr_of!(local) as usize as u64;
+        let c = COUNTER.fetch_add(0x9E37_79B9, Ordering::Relaxed) as u64;
+        Self::seeded(nanos ^ addr.rotate_left(17) ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
     /// A number in `[0, 1)`.

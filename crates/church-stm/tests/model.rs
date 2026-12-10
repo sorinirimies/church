@@ -1,4 +1,5 @@
 //! Property test against a model: run random scripts of transactions concurrently and sequentially; the final state of a set of accounts must be one a
+#![cfg(feature = "std")]
 //! sequential execution of the same transactions (in some order) could reach. Money-moving transactions commute in their total, so conservation and
 //! the non-negative balance are the checkable consequences.
 

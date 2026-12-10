@@ -1,4 +1,5 @@
 //! The transactional containers: their own rules, waiting, and concurrent use.
+#![cfg(feature = "std")]
 
 use church_stm::{
     TArray, TBQueue, TMVar, TMap, TQueue, TSet, TVar, atomically, atomically_blocking,

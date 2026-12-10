@@ -1,4 +1,5 @@
 //! Clones share state, `Debug` and `Default` work, and the smaller operations of the containers and helpers.
+#![cfg(feature = "std")]
 
 use church_stm::{
     Counter, Gauge, RateWindow, Semaphore, StateMachine, TArray, TBQueue, TMVar, TMap, TQueue,

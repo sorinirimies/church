@@ -1,4 +1,5 @@
 //! The behaviour of a transaction on one thread and between a few: atomic effect, rollback, `retry`, `or_else`, waking.
+#![cfg(feature = "std")]
 
 use church_stm::{Abort, TVar, atomically, atomically_blocking, atomically_try_blocking, check};
 use std::sync::Arc;

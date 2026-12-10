@@ -54,6 +54,12 @@ or panic. The random numbers for jitter come from a small built-in generator (no
 
 `church-resilience`'s `Retry` policy is built on this crate.
 
+## Without the standard library
+
+`default-features = false` gives `Schedule` and `Rng` alone, `no_std` (with `alloc`) and with no dependencies: for a sans-io state machine or a
+microcontroller that asks a schedule how long to wait and keeps the time itself. Without a clock, `jittered` seeds from a counter and an address:
+pass a seed from a hardware random source with `jittered_seeded` where runs must differ.
+
 ## License
 
 MIT OR Apache-2.0, at your option.

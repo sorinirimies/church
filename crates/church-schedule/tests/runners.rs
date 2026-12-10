@@ -1,4 +1,5 @@
 //! The retry and repeat runners, on paused tokio time: delays are exact and nothing really sleeps.
+#![cfg(feature = "runners")]
 
 use church_schedule::{
     Attempt, ConditionNotMet, Retrier, Schedule, repeat, repeat_and_collect, repeat_or_else,

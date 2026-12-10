@@ -7,7 +7,7 @@
 
 use crate::tvar::TVar;
 use crate::tx::{Abort, Stm, Tx};
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 /// A place in the list: empty until the next message is sent.
 type Link<T> = TVar<Option<Arc<Item<T>>>>;
@@ -37,8 +37,8 @@ impl<T: Send + Sync + 'static> Default for TChan<T> {
     }
 }
 
-impl<T> std::fmt::Debug for TChan<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T> core::fmt::Debug for TChan<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TChan").finish_non_exhaustive()
     }
 }
@@ -85,7 +85,7 @@ impl<T: Send + Sync + 'static> TChan<T> {
     /// [`subscribe_in`](Self::subscribe_in) as a transaction of its own.
     #[must_use]
     pub fn subscribe(&self) -> TReceiver<T> {
-        crate::atomically_blocking(|tx| self.subscribe_in(tx))
+        crate::run::run_now(|tx| self.subscribe_in(tx))
     }
 }
 
@@ -104,8 +104,8 @@ impl<T> Clone for TReceiver<T> {
     }
 }
 
-impl<T> std::fmt::Debug for TReceiver<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T> core::fmt::Debug for TReceiver<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TReceiver").finish_non_exhaustive()
     }
 }

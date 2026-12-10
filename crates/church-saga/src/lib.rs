@@ -20,8 +20,15 @@
 //! # }
 //! ```
 
-use std::future::Future;
-use std::pin::Pin;
+#![no_std]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -34,14 +41,14 @@ pub struct StepFailure<E> {
     pub error: E,
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for StepFailure<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for StepFailure<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "saga step {:?} failed: {}", self.step, self.error)
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for StepFailure<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<E: core::error::Error + 'static> core::error::Error for StepFailure<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -55,8 +62,8 @@ pub struct CompensationFailure<E> {
     pub error: E,
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for CompensationFailure<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: core::fmt::Display> core::fmt::Display for CompensationFailure<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "the compensation of saga step {:?} failed: {}",
@@ -65,8 +72,8 @@ impl<E: std::fmt::Display> std::fmt::Display for CompensationFailure<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for CompensationFailure<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<E: core::error::Error + 'static> core::error::Error for CompensationFailure<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -303,26 +310,26 @@ where
         .map(|(saga, input)| Box::pin(saga.run(input)))
         .collect();
     let mut done: Vec<Option<Outcome<Out, E>>> = running.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
+    core::future::poll_fn(|cx| {
         for (saga, slot) in running.iter_mut().zip(done.iter_mut()) {
             if slot.is_none()
-                && let std::task::Poll::Ready(outcome) = saga.as_mut().poll(cx)
+                && let core::task::Poll::Ready(outcome) = saga.as_mut().poll(cx)
             {
                 *slot = Some(outcome);
             }
         }
         if done.iter().all(Option::is_some) {
-            std::task::Poll::Ready(())
+            core::task::Poll::Ready(())
         } else {
-            std::task::Poll::Pending
+            core::task::Poll::Pending
         }
     })
     .await;
     done.into_iter().flatten().collect()
 }
 
-impl<In, Out, E> std::fmt::Debug for Saga<'_, In, Out, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<In, Out, E> core::fmt::Debug for Saga<'_, In, Out, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Saga").finish_non_exhaustive()
     }
 }

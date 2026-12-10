@@ -1,4 +1,5 @@
 //! The ported helpers (counter, gauge, state machine, semaphore, rate window): their own rules, and that they compose in one transaction.
+#![cfg(feature = "std")]
 
 use church_stm::{
     Counter, Gauge, RateWindow, Semaphore, StateMachine, TVar, atomically, atomically_blocking,

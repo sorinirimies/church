@@ -36,6 +36,10 @@ compensation means something is left undone and a person or a retry must deal wi
 **Cancellation:** a saga future dropped mid-way leaves its compensations unrun (there is no async drop in Rust). Run it to the end, or in a task you do not cancel.
 Compensations are not retried: wrap them with `church-resilience`'s `Retry` if they can fail transiently.
 
+## Without the standard library
+
+It is `no_std` (with `alloc`) as it is, on any chip: it needs a future executor, not a runtime.
+
 ## License
 
 MIT OR Apache-2.0, at your option.

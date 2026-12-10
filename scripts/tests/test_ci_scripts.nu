@@ -14,6 +14,15 @@ use ../ci/gitea_release.nu [release_payload]
 use ../ci/auto_merge.nu [decide checks_green sweep_action]
 use ../ci/actions_update.nu [uses major_of bump PINNED]
 
+use ../ci/no_std.nu [TARGETS NO_ATOMICS CRATES build_args]
+
+def "test no_std: every no_std crate is built for 32-bit chips" [] {
+    assert equal ($CRATES | get crate) [church-stm church-schedule church-saga church-seal]
+    assert ("riscv32imac-unknown-none-elf" in $TARGETS)
+    assert equal ($CRATES | where not needs_atomics | get crate) [church-saga church-seal] $"those also built for ($NO_ATOMICS)"
+    assert equal (build_args church-seal [--no-default-features] thumbv7em-none-eabihf) [clippy -p church-seal --no-default-features --target thumbv7em-none-eabihf -- -D warnings]
+}
+
 def "test deps_update: commit message is a dated chore deps" [] {
     assert equal (commit_message "2026-01-02") "chore(deps): nightly cargo update 2026-01-02"
 }

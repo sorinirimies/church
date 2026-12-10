@@ -1,4 +1,5 @@
 //! `TChan`: a broadcast channel whose receive is a transaction step.
+#![cfg(feature = "std")]
 
 use church_stm::{TChan, TQueue, TVar, atomically, atomically_blocking};
 use std::future::Future;

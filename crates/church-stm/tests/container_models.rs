@@ -1,4 +1,5 @@
 //! `TQueue` and `TMap` against the plain collections they stand for, and the two things their structure promises: nothing is copied per operation, and
+#![cfg(feature = "std")]
 //! transactions on different keys (or on the two ends of a queue) leave each other alone.
 
 use church_stm::{TMap, TQueue, atomically, atomically_blocking, check};
