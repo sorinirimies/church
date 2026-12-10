@@ -16,7 +16,6 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Abort and retry counters per transaction site | stm | Lets a user see when STM is the bottleneck |
 | A rollback guard for a dropped saga (`run_detached`, or spawn the compensations on drop) | saga | The one footgun the README warns about |
 | Per-step timeout and a retry schedule for compensations | saga | Today: "wrap them yourself" |
-| A compatibility policy in the README: what a minor release may change (wire formats), what the MSRV means | all | 0.6.0 changed the seal wire format in a minor release; say it is the rule |
 | Which crate for which problem, cost tables side by side | README | Half there |
 
 ## 2. After that (0.8): the larger mechanisms
