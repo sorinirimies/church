@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 church-stm = { path = "../crates/church-stm" }
 church-seal = { path = "../crates/church-seal" }
 church-actor = { path = "../crates/church-actor", default-features = false }
+church-resilience = { path = "../crates/church-resilience", features = ["config"] }
 
 # Not part of the main workspace (needs nightly).
 [workspace]
@@ -33,6 +34,13 @@ bench = false
 [[bin]]
 name = "actor_frame"
 path = "fuzz_targets/actor_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resilience_config"
+path = "fuzz_targets/resilience_config.rs"
 test = false
 doc = false
 bench = false

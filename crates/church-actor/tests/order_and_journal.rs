@@ -384,3 +384,85 @@ async fn a_message_that_cannot_be_written_down_is_not_sent_and_the_sender_is_tol
     assert_eq!(plain.recover().await.unwrap(), 0);
     assert!(format!("{:?}", NodeConfig::default()).contains("ordered"));
 }
+
+/// FNV-1a, as the journal writes it: a test that makes records of its own needs the same checksum.
+fn fnv(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+fn raw_record(body: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(body.len())
+        .expect("a small body")
+        .to_le_bytes()
+        .to_vec();
+    out.extend_from_slice(body);
+    out.extend_from_slice(&fnv(body).to_le_bytes());
+    out
+}
+
+#[test]
+fn a_journal_reads_what_is_whole_and_skips_what_makes_no_sense() {
+    let dir = temp("garbled");
+    let path = dir.journal();
+    let j = FileJournal::open(&path, false).unwrap();
+    let one = j.append(&entry("b", b"one")).unwrap();
+    drop(j);
+    let good = std::fs::read(&path).unwrap();
+
+    // a record whose checksum is right but whose body is too short to hold a number is skipped, the ones after it are read
+    let mut bytes = raw_record(&[1, 2, 3]);
+    bytes.extend_from_slice(&good);
+    // an unknown kind of record is skipped too
+    bytes.extend_from_slice(&raw_record(&[9, 0, 0, 0, 0, 0, 0, 0, 0]));
+    // a put whose peer name is not text, and one whose name is cut short, add nothing
+    let mut bad_utf8 = vec![1];
+    bad_utf8.extend_from_slice(&77u64.to_le_bytes());
+    bad_utf8.extend_from_slice(&[2, 0, 0xFF, 0xFE]);
+    bytes.extend_from_slice(&raw_record(&bad_utf8));
+    let mut cut = vec![1];
+    cut.extend_from_slice(&78u64.to_le_bytes());
+    cut.extend_from_slice(&[9, 0, b'x']);
+    bytes.extend_from_slice(&raw_record(&cut));
+    // a length that runs past the end of the file, and a record whose checksum is missing, end the reading
+    let mut with_torn_tail = bytes.clone();
+    with_torn_tail.extend_from_slice(&1000u32.to_le_bytes());
+    with_torn_tail.extend_from_slice(&[1, 2, 3]);
+    std::fs::write(&path, &with_torn_tail).unwrap();
+    let left = FileJournal::open(&path, false).unwrap().pending().unwrap();
+    assert_eq!(left, [(one, entry("b", b"one"))]);
+
+    let mut no_sum = bytes;
+    no_sum.extend_from_slice(&3u32.to_le_bytes());
+    no_sum.extend_from_slice(&[1, 2, 3, 4]);
+    std::fs::write(&path, &no_sum).unwrap();
+    let left = FileJournal::open(&path, false).unwrap().pending().unwrap();
+    assert_eq!(left, [(one, entry("b", b"one"))]);
+}
+
+#[test]
+fn a_journal_refuses_a_name_it_cannot_write_and_a_path_it_cannot_open() {
+    let dir = temp("refuse");
+    let j = FileJournal::open(dir.journal(), false).unwrap();
+    let long = Entry {
+        peer: NodeId::new(&"n".repeat(70_000)),
+        actor: "sink".into(),
+        payload: vec![],
+    };
+    let err = j
+        .append(&long)
+        .expect_err("a name longer than 65 535 bytes");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let long_actor = Entry {
+        peer: NodeId::new("b"),
+        actor: "a".repeat(70_000),
+        payload: vec![],
+    };
+    assert!(j.append(&long_actor).is_err());
+    assert!(j.pending().unwrap().is_empty(), "nothing was written");
+
+    // a path under a file is not "not found": it is an error, not a fresh journal
+    let under_a_file = dir.0.join("outbox.journal").join("inside");
+    assert!(FileJournal::open(under_a_file, false).is_err());
+}
