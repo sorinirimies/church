@@ -1,5 +1,5 @@
 //! A secure channel between named peers: you give it bytes for a peer and get sealed bytes to send; you give it bytes that arrived and get the message
-//! back, or a handshake reply to send. It does no input or output, reads no clock and draws its random numbers from a generator you can give it, so it
+//! back, or a handshake reply to send. It does no input or output, reads no clock (see *Time*) and draws its random numbers from a generator you can give it, so it
 //! works over anything that moves bytes (MQTT, UDP, a socket, a file) and in a simulation.
 //!
 //! ```
@@ -49,6 +49,20 @@
 //! - **Cheap to refuse.** A frame says which keys and which number it is under, with a tag of its own: junk is refused with one hash before any key is derived.
 //! - **Proof of possession.** [`PublicIdentity::challenge`] and [`Identity::prove`]: a question only the holder of both secret keys can answer, for a server
 //!   that must know who it is talking to before it keeps any state.
+//!
+//! # Time
+//!
+//! Every `now_ms` this crate takes is **monotonic milliseconds since any fixed start** (what `church_resilience::Clock::now_ms` gives, or
+//! `Instant::elapsed`), never the wall clock. It is only subtracted from an earlier one given to the same channel: for the spacing of answers, the age
+//! of keys and the window of the hello budget. The one wall-clock reading is internal and only with `std`: [`Channel::with`] numbers its first hello from
+//! the microseconds since 1970, so that a restarted peer numbers above its earlier life (without `std` give a start with
+//! [`Channel::numbering_hellos_from`]).
+//!
+//! # On the open network
+//!
+//! [`Settings::exposed`] is the preset for a peer a stranger can reach: no answers to unknown keys (a forged source address cannot aim a 3 kB reply at
+//! someone else), a slower answer to a played-back hello, and a budget of hellos per second so that a flood costs a bounded amount of key agreement.
+//! Store [`Channel::hellos_seen_from`] across restarts.
 //!
 //! # What it does not
 //!
@@ -141,6 +155,14 @@ pub struct Settings {
     /// The least time between two hellos sent in answer to unreadable frames from one peer, and between two answers to hellos that bring nothing new
     /// (sent again, or a recording played back). Default 250 ms.
     pub hello_again_ms: u64,
+    /// The most hellos this channel looks at in one `hello_window_ms`, from all peers together (0 is no limit). A hello that gets past the cheap checks
+    /// costs key agreement (X25519 and ML-KEM-768, about a tenth of a millisecond or more), so on an open endpoint a flood of them is a way to burn this
+    /// peer's CPU. Over the limit a hello is refused at once, with no work done (counted in [`Channel::rejected`] and [`Channel::hellos_shed`]).
+    /// **The price:** a flood of hellos in a trusted peer's name, which fail the check, can use up the budget and delay the real ones: they come again
+    /// ([`hello_again_ms`](Self::hello_again_ms) spaces the answers). Default 0, no limit; [`Settings::exposed`] sets one.
+    pub max_hellos_per_window: u32,
+    /// The length of the window `max_hellos_per_window` counts in, in the milliseconds of the `now_ms` given to [`Channel::open`]. Default 1 000.
+    pub hello_window_ms: u64,
 }
 
 impl Default for Settings {
@@ -150,6 +172,30 @@ impl Default for Settings {
             max_jump: 1 << 16,
             answer_unknown_keys: true,
             hello_again_ms: 250,
+            max_hellos_per_window: 0,
+            hello_window_ms: 1_000,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings for a peer a stranger can reach (a public UDP port, a relay, a coordinator): the safe values, so that taking them is the easy way.
+    ///
+    /// - [`answer_unknown_keys`](Self::answer_unknown_keys) is off: a forged source address cannot make this peer send a 3 kB reply to someone else.
+    ///   Reach a peer that restarted with [`Channel::rekey`] instead.
+    /// - [`hello_again_ms`](Self::hello_again_ms) is 1 000: a recorded hello played back draws at most one reply a second.
+    /// - [`max_hellos_per_window`](Self::max_hellos_per_window) is 64 a second: a flood costs a bounded amount of CPU.
+    ///
+    /// What a preset cannot do for you: keep [`Channel::hellos_seen_from`] across a restart (store it, give it back with
+    /// [`Channel::remember_hellos_from`]) so that a hello recorded in the last life is not answered in the next. And measure: 64 is a starting point
+    /// for a few hundred peers, not a number from your network.
+    #[must_use]
+    pub fn exposed() -> Self {
+        Self {
+            answer_unknown_keys: false,
+            hello_again_ms: 1_000,
+            max_hellos_per_window: 64,
+            ..Self::default()
         }
     }
 }
@@ -833,6 +879,10 @@ pub struct Channel {
     /// above every one the earlier life sent.
     hello_n: u64,
     rejected: u64,
+    /// Hellos refused for want of budget, and the window being counted.
+    shed: u64,
+    budget_from_ms: u64,
+    budget_used: u32,
     not_sent: u64,
 }
 
@@ -883,6 +933,9 @@ impl Channel {
             by_key: BTreeMap::new(),
             hello_n: wall_clock_micros(),
             rejected: 0,
+            shed: 0,
+            budget_from_ms: 0,
+            budget_used: 0,
             not_sent: 0,
         }
     }
@@ -1050,6 +1103,12 @@ impl Channel {
         self.rejected
     }
 
+    /// Hellos refused for want of budget so far ([`Settings::max_hellos_per_window`]). Also counted in [`rejected`](Self::rejected).
+    #[must_use]
+    pub fn hellos_shed(&self) -> u64 {
+        self.shed
+    }
+
     /// Messages not sealed so far: for a peer not trusted, or while no key was agreed yet.
     #[must_use]
     pub fn not_sent(&self) -> u64 {
@@ -1111,8 +1170,8 @@ impl Channel {
         }
     }
 
-    /// Take a frame that arrived in `peer`'s name. `now_ms` is any clock that does not go back: it spaces out the hellos sent in answer to frames that
-    /// cannot be opened, and dates new keys for [`key_age_ms`](Self::key_age_ms). See [`Opened`] for what comes back.
+    /// Take a frame that arrived in `peer`'s name. `now_ms` is **monotonic milliseconds since any fixed start** (the meaning of `church_resilience::Clock::now_ms`, or `Instant::elapsed`), never the wall clock, which can jump back and forward: it is only ever subtracted from an earlier `now_ms` given to this channel. It spaces out the hellos sent in answer to frames that
+    /// cannot be opened, counts the window of [`Settings::max_hellos_per_window`], and dates new keys for [`key_age_ms`](Self::key_age_ms). See [`Opened`] for what comes back.
     pub fn open(&mut self, peer: &str, frame: &[u8], now_ms: u64) -> Opened {
         let opened = match frame.first() {
             Some(&HELLO) => self.take_hello(peer, frame, now_ms).map(|reply| Opened {
@@ -1136,6 +1195,13 @@ impl Channel {
     /// Take a hello. `None` when it is not one the two identities could have made; otherwise the hello to answer with, if the peer still lacks
     /// something from this peer.
     fn take_hello(&mut self, from: &str, frame: &[u8], now_ms: u64) -> Option<Option<Vec<u8>>> {
+        if !self.peers.contains_key(from) {
+            return None;
+        }
+        if !self.hello_budget_allows(now_ms) {
+            self.shed += 1;
+            return None;
+        }
         let peer = self.peers.get_mut(from)?;
         if !hello_is_from(peer, from, &self.me, frame) {
             return None;
@@ -1216,6 +1282,28 @@ impl Channel {
         };
         self.index();
         Some(reply)
+    }
+
+    /// Whether one more hello may be looked at in this window. Counts it when it may.
+    fn hello_budget_allows(&mut self, now_ms: u64) -> bool {
+        let Settings {
+            max_hellos_per_window: max,
+            hello_window_ms: window,
+            ..
+        } = self.settings;
+        if max == 0 {
+            return true;
+        }
+        // a clock that went back starts a new window instead of freezing the old one
+        if now_ms < self.budget_from_ms || now_ms - self.budget_from_ms >= window {
+            self.budget_from_ms = now_ms;
+            self.budget_used = 0;
+        }
+        if self.budget_used >= max {
+            return false;
+        }
+        self.budget_used += 1;
+        true
     }
 
     /// Take a confirmation: the peer has these keys, so messages may now be sealed under them. Whether it was genuine.

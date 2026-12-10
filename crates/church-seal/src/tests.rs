@@ -71,6 +71,9 @@ fn stolen(c: &Channel) -> Channel {
         rng: Rng(Box::new(OsRng)),
         hello_n: c.hello_n,
         rejected: 0,
+        shed: 0,
+        budget_from_ms: 0,
+        budget_used: 0,
         not_sent: 0,
     }
 }
@@ -1099,4 +1102,106 @@ fn a_restarted_sender_numbers_its_hellos_above_its_earlier_life() {
     connect(&mut restarted, &mut b);
     assert_eq!(send(&mut restarted, &mut b, b"second life").len(), 1);
     drop(a);
+}
+
+fn exposed_pair(settings: Settings) -> (Channel, Channel) {
+    let mut a = Channel::with_settings("a", Identity::generate(), settings);
+    let mut b = Channel::with_settings("b", Identity::generate(), settings);
+    assert!(a.trust("b", &b.public()));
+    assert!(b.trust("a", &a.public()));
+    (a, b)
+}
+
+#[test]
+fn the_exposed_preset_is_the_safe_values_and_two_such_peers_still_talk() {
+    let s = Settings::exposed();
+    assert!(!s.answer_unknown_keys);
+    assert!(s.hello_again_ms > Settings::default().hello_again_ms);
+    assert!(s.max_hellos_per_window > 0);
+    assert_eq!(s.hello_window_ms, 1_000);
+    // the default stays what it was: no limit
+    assert_eq!(Settings::default().max_hellos_per_window, 0);
+    let (mut a, mut b) = exposed_pair(s);
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"hi"), [b"hi".to_vec()]);
+    // a frame under keys b does not know draws no 3 kB reply, whatever the source claims
+    let mut unknown = frame(&mut a, b"x");
+    unknown[3] ^= 0xFF;
+    assert!(b.open("a", &unknown, 5_000).reply.is_empty());
+}
+
+#[test]
+fn a_flood_of_hellos_costs_a_bounded_amount_of_work_and_the_real_ones_get_through_after_it() {
+    let settings = Settings {
+        max_hellos_per_window: 3,
+        hello_window_ms: 1_000,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = exposed_pair(settings);
+    // each of these has a hello's shape but is nobody's: refused, and only the first 3 are even looked at
+    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
+    for _ in 0..10 {
+        assert!(b.open("a", &junk, 10).rejected);
+    }
+    assert_eq!(b.hellos_shed(), 7);
+    // from an unknown name nothing is counted: a stranger cannot use up the budget
+    for _ in 0..10 {
+        assert!(b.open("nobody", &junk, 10).rejected);
+    }
+    assert_eq!(b.hellos_shed(), 7);
+    // the real handshake in the same window is delayed, not broken ...
+    let first = a.seal("b", b"").frames;
+    let reply = b.open("a", &first[0], 20);
+    assert!(reply.rejected, "no budget left in this window");
+    assert_eq!(b.hellos_shed(), 8);
+    // ... and goes through in the next one
+    let reply = b.open("a", &first[0], 1_010);
+    assert!(!reply.rejected && reply.reply.len() == 1);
+    // a clock that went back starts a window instead of freezing the old one
+    for _ in 0..3 {
+        let _ = b.open("a", &junk, 5);
+    }
+    assert_eq!(b.hellos_shed(), 8);
+}
+
+#[test]
+fn without_a_limit_every_hello_is_looked_at() {
+    let (_, mut b) = pair();
+    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
+    for _ in 0..200 {
+        assert!(b.open("a", &junk, 10).rejected);
+    }
+    assert_eq!(b.hellos_shed(), 0);
+}
+
+#[test]
+fn the_window_of_the_hello_budget_ends_exactly_when_it_is_long_and_not_before() {
+    let settings = Settings {
+        max_hellos_per_window: 2,
+        hello_window_ms: 1_000,
+        ..Settings::default()
+    };
+    let (_, mut b) = exposed_pair(settings);
+    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
+    let mut shed_at = |t: u64| {
+        let before = b.hellos_shed();
+        let _ = b.open("a", &junk, t);
+        b.hellos_shed() - before
+    };
+    // the very first moment, and a clock far from zero: the window counts the same
+    assert_eq!((shed_at(0), shed_at(0), shed_at(0)), (0, 0, 1));
+    assert_eq!(shed_at(999), 1, "still the same window");
+    assert_eq!(
+        shed_at(1_000),
+        0,
+        "a new window begins when the old one is as long as it is set"
+    );
+    assert_eq!((shed_at(1_500), shed_at(1_999)), (0, 1));
+    // a late start, far from zero: one window long, not shorter (a sum instead of a difference would end it at once)
+    assert_eq!(
+        (shed_at(50_000), shed_at(50_001), shed_at(50_002)),
+        (0, 0, 1)
+    );
+    assert_eq!(shed_at(50_999), 1);
+    assert_eq!(shed_at(51_000), 0);
 }

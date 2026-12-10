@@ -87,3 +87,45 @@ jobs:
       - name: Report crates built in several versions
         run: nu scripts/ci/extra_checks.nu duplicates
 
+  mutants:
+    name: cargo mutants (${{ matrix.crate }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [church-seal, church-stm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      - name: Switch each safeguard off, in turn; a test must fail every time
+        # the claim "every safeguard has a test that fails with it switched off" is checked here on every night, not once by hand
+        run: cargo mutants -p ${{ matrix.crate }} --in-place --no-shuffle
+      - name: Survivors
+        if: failure()
+        run: cat mutants.out/missed.txt || true
+
+  sbom:
+    name: SBOM (every crate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+      - name: A CycloneDX bill of materials of the crates that carry cryptography
+        run: cargo cyclonedx --format json --all-features
+      - name: Keep it
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: "crates/church-*/*.cdx.json"

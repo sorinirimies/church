@@ -6,7 +6,8 @@ use core::sync::atomic::Ordering;
 #[cfg(feature = "std")]
 use std::time::Instant;
 
-/// A source of milliseconds since some fixed moment.
+/// A source of milliseconds since some fixed moment. **Monotonic: it never goes back**, and it is not the wall clock (it says nothing about the date).
+/// `church_seal` takes the same kind of `now_ms`: give it this clock's reading, not the time of day.
 pub trait Clock: Send + Sync {
     /// Milliseconds since this clock started.
     fn now_ms(&self) -> u64;

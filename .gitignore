@@ -11,3 +11,7 @@
 interop/kotlin/build/
 interop/kotlin/.gradle/
 interop/kotlin/.kotlin/
+
+# cargo-mutants and cargo-cyclonedx output
+mutants.out*/
+*.cdx.json

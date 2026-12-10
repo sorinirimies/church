@@ -1,0 +1,5 @@
+# cargo-mutants: the nightly Security workflow runs it on the crates where a surviving mutant is a safeguard nobody tests (church-seal, church-stm).
+# A mutant that survives is a missing test or an equivalent change: fix the test, or say here why it is equivalent.
+exclude_globs = ["**/tests/**", "**/benches/**", "**/examples/**"]
+# fmt/Debug output and the like say nothing about behaviour
+exclude_re = ["impl (Debug|Display) for", "<impl Debug for", "<impl Display for"]
