@@ -4,6 +4,16 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.6.0](https://github.com/sorinirimies/church/compare/v0.5.2...v0.6.0) — 2026-12-10
+
+### 🐛 Bug fixes
+
+- **church-seal:** A recorded hello is refused unread, however often it is played ([`02a2c46`](https://github.com/sorinirimies/church/commit/02a2c4658e96d13ae74e6925f499689ce03a9d40))
+
+### 📦 Dependencies
+
+- Cargo update (what the Gitea nightlies picked up) ([`5a0a34e`](https://github.com/sorinirimies/church/commit/5a0a34e2456c6bb0266db2f91155ba97614e5823))
+
 ## [0.5.2](https://github.com/sorinirimies/church/compare/v0.5.1...v0.5.2) — 2026-12-09
 
 ### 🐛 Bug fixes
