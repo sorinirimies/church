@@ -31,6 +31,7 @@ pub mod node;
 #[cfg(feature = "secure")]
 mod secure;
 mod transport;
+mod udp;
 mod wire;
 
 pub use actor::{
@@ -56,6 +57,7 @@ pub use node::{
 #[cfg(feature = "secure")]
 pub use secure::Sealed;
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
+pub use udp::{SegmentError, Segmented, UdpError, UdpTransport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};
 
 /// The README's examples are compiled and run with the doc tests, so they cannot go stale.

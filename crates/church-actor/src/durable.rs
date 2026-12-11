@@ -349,3 +349,17 @@ where
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::checksum;
+
+    /// The checksum is part of the file format: a value that changes makes every file written before unreadable.
+    #[test]
+    fn the_checksum_is_the_fnv_1a_of_the_bytes_and_never_a_constant() {
+        assert_eq!(checksum(b""), 0x811c_9dc5);
+        assert_eq!(checksum(b"a"), 0xe40c_292c);
+        assert_eq!(checksum(b"foobar"), 0xbf9c_f968);
+        assert_ne!(checksum(b"ab"), checksum(b"ba"));
+    }
+}

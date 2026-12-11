@@ -23,7 +23,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Item | Crate | Note |
 |---|---|---|
 | The reliable-delivery core as a sans-io state machine (numbering, acks, resend, dedupe, ordering), `Node` wrapped around it | actor | The most reusable part; lets Noren carry control messages on its own datagrams |
-| `Segmented<T>`: a transport adapter that splits frames to an MTU | actor | UDP, LoRa, BLE; frames can be 1 MiB, datagrams 1.4 kB |
+| ~~`Segmented<T>`: a transport adapter that splits frames to an MTU~~ done, with `UdpTransport`; still open: pacing, so a frame of hundreds of segments does not overflow a receive buffer | actor | UDP, LoRa, BLE |
 | Watching a remote node (monitors): "tell me when X stops answering" | actor | The missing half of supervision across machines |
 | Timers in actors (`send_after`, `every`, cancellable), on church-schedule | actor | Every actor reinvents it |
 | Supervision strategies (one, all, escalate) with a backoff schedule; a poison-message limit and a dead-letter handler | actor | Today: a count and a fixed delay; the crashing message is lost |

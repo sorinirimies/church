@@ -19,7 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 church-stm = { workspace = true, features = ["std"] }
 church-schedule = { workspace = true, features = ["std", "runners"] }
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 stem-mqtt-client = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

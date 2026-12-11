@@ -322,3 +322,66 @@ fn rand_name() -> u64 {
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed)
 }
+
+#[test]
+fn a_flipped_byte_in_a_value_is_caught_by_the_checksum_not_read_as_another_value() {
+    let dir = temp("flip");
+    let m = Registry::open(dir.file(), false).unwrap();
+    m.insert("a".into(), "1".into()).unwrap();
+    m.insert("b".into(), "2".into()).unwrap();
+    drop(m);
+    let mut bytes = std::fs::read(dir.file()).unwrap();
+    let last_value = bytes.len() - 5; // the value of the last record, just before its checksum
+    bytes[last_value] ^= 0x01; // "2" becomes "3": a record that still makes sense
+    std::fs::write(dir.file(), &bytes).unwrap();
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert_eq!(sorted(&m), [("a".to_string(), "1".to_string())]);
+}
+
+#[test]
+fn a_path_that_cannot_be_read_is_an_error_and_not_a_new_empty_map() {
+    let dir = temp("unreadable");
+    std::fs::write(dir.0.join("plain"), b"x").unwrap();
+    // "plain" is a file, so nothing can be under it: not "not found", an error
+    assert!(Registry::open(dir.0.join("plain").join("inside"), false).is_err());
+    // a directory in place of the file cannot be read either
+    assert!(Registry::open(&dir.0, false).is_err());
+}
+
+#[test]
+fn is_empty_says_so_both_ways() {
+    let dir = temp("empty2");
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert!(m.is_empty());
+    m.insert("a".into(), "1".into()).unwrap();
+    assert!(!m.is_empty());
+}
+
+#[test]
+fn the_log_compacts_just_past_1024_records_and_just_past_four_times_what_it_holds() {
+    let dir = temp("thresholds");
+    let m = Registry::open(dir.file(), false).unwrap();
+    // one key: the ratio is always met, so only the 1 024 counts
+    for i in 0..1_024 {
+        m.insert("k".into(), format!("{i}")).unwrap();
+    }
+    assert_eq!(m.log_records(), 1_024, "not yet");
+    m.insert("k".into(), "last".into()).unwrap();
+    assert_eq!(m.log_records(), 1, "the 1 025th record compacts");
+    // 300 keys: 1 200 records is exactly four times, and is not past it
+    let dir = temp("thresholds2");
+    let m = Registry::open(dir.file(), false).unwrap();
+    for i in 0..300 {
+        m.insert(format!("key{i}"), "v".into()).unwrap();
+    }
+    for _ in 0..900 {
+        m.insert("key0".into(), "w".into()).unwrap();
+    }
+    assert_eq!(
+        m.log_records(),
+        1_200,
+        "four times, not more than four times"
+    );
+    m.insert("key0".into(), "x".into()).unwrap();
+    assert_eq!(m.log_records(), 300);
+}
