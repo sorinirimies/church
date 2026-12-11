@@ -39,7 +39,7 @@ hkdf = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 # Runtime-neutral async locks (smol's): the bulkhead's semaphore and the cache's single flight, on any executor and without std.
 async-lock = { version = "3", default-features = false }
-spin = { version = "0.10", default-features = false, features = ["once", "spin_mutex"] }
+spin = { version = "0.12", default-features = false, features = ["once", "spin_mutex"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
