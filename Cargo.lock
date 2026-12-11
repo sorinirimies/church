@@ -572,6 +572,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-clock"
+version = "0.7.0"
+
+[[package]]
 name = "church-integration"
 version = "0.7.0"
 dependencies = [
@@ -590,6 +594,7 @@ name = "church-resilience"
 version = "0.7.0"
 dependencies = [
  "async-lock",
+ "church-clock",
  "church-schedule",
  "church-stm",
  "criterion",
@@ -620,6 +625,7 @@ version = "0.7.0"
 dependencies = [
  "futures-core",
  "futures-util",
+ "proptest",
  "tokio",
 ]
 
@@ -628,6 +634,7 @@ name = "church-seal"
 version = "0.7.0"
 dependencies = [
  "chacha20poly1305",
+ "church-clock",
  "criterion",
  "hkdf",
  "hmac",

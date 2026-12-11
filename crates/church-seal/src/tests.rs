@@ -1404,3 +1404,38 @@ fn the_seeded_generator_of_the_tests_is_the_splitmix_it_says_it_is() {
     Seeded(0).try_fill_bytes(&mut x).expect("fills");
     assert_eq!(&x[..8], &0xE220_A839_7B1D_CDAFu64.to_le_bytes());
 }
+
+#[test]
+fn the_clock_forms_read_the_clock_and_agree_with_the_millisecond_forms() {
+    use church_clock::{Clock, ManualClock};
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let clock = ManualClock::new();
+    clock.set_ms(5_000);
+    assert_eq!(a.key_age_by("b", &clock), a.key_age_ms("b", 5_000));
+    clock.advance_ms(1_000);
+    assert_eq!(a.key_age_by("b", &clock), a.key_age_ms("b", 6_000));
+    assert_ne!(
+        a.key_age_by("b", &clock),
+        a.key_age_ms("b", 5_000),
+        "it reads the clock each time"
+    );
+    assert_eq!(a.key_age_by("nobody", &clock), None);
+    // open_by passes the clock's reading on as `now_ms`: a frame b cannot open is answered at most once per hello_again_ms, by that clock
+    let mut unknown = frame(&mut a, b"x");
+    unknown[3] ^= 0xFF;
+    clock.set_ms(10_000);
+    assert_eq!(b.open_by("a", &unknown, &clock).reply.len(), 1);
+    clock.advance_ms(100);
+    assert!(
+        b.open_by("a", &unknown, &clock).reply.is_empty(),
+        "100 ms later: not again"
+    );
+    clock.advance_ms(200);
+    assert_eq!(clock.now_ms(), 10_300);
+    assert_eq!(
+        b.open_by("a", &unknown, &clock).reply.len(),
+        1,
+        "250 ms have passed"
+    );
+}

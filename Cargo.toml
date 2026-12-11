@@ -45,6 +45,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
 # Without their default features: each member says what it needs (so a crate can take them without std or tokio).
 church-stm = { path = "crates/church-stm", version = "0.7.0", default-features = false }
+church-clock = { path = "crates/church-clock", version = "0.7.0", default-features = false }
 church-schedule = { path = "crates/church-schedule", version = "0.7.0", default-features = false }
 church-seal = { path = "crates/church-seal", version = "0.7.0" }
 

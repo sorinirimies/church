@@ -35,6 +35,7 @@ stream = ["runners", "dep:futures-core", "dep:futures-util"]
 
 [dev-dependencies]
 futures-util = { workspace = true }
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 
 [package.metadata.docs.rs]

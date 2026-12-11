@@ -1,0 +1,32 @@
+[package]
+name = "church-clock"
+description = "The one Clock trait of the church crates: monotonic milliseconds, passed in, never read behind your back (no_std, no dependencies)"
+readme = "README.md"
+documentation = "https://docs.rs/church-clock"
+keywords = ["clock", "time", "monotonic", "no-std", "testing"]
+categories = ["date-and-time", "no-std"]
+version.workspace = true
+edition.workspace = true
+# Lower than the workspace: only church-resilience needs 1.93. Checked by the MSRV job.
+rust-version = "1.90"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_clock"
+path = "src/lib.rs"
+
+[dependencies]
+
+[features]
+default = ["std"]
+# `SystemClock` (the real one) and `ManualClock` (for tests). Without it (`default-features = false`) the crate is the `Clock` trait alone, `no_std`,
+# for a chip that brings its own timer.
+std = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

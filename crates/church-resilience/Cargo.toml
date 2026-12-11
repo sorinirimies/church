@@ -25,6 +25,7 @@ tower-service = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 church-stm = { workspace = true }
+church-clock = { workspace = true }
 church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt"], optional = true }
 async-lock = { workspace = true }
@@ -35,7 +36,7 @@ spin = { workspace = true }
 default = ["std", "tokio"]
 # The standard library: the system and wall clocks, `catch_unwind` around listeners, std's locks and maps. Without it (`default-features = false`)
 # the crate is `no_std` with `alloc`: give it a timer with `set_timer`, and `system_clock()` is that timer's clock.
-std = ["church-stm/std", "church-schedule/std", "async-lock/std"]
+std = ["church-clock/std", "church-stm/std", "church-schedule/std", "async-lock/std"]
 # Tokio's timer, set as the timer of every policy without being asked, and the helpers that spawn (`Failover::start_health_probing`). Without it
 # the crate runs on any executor: call `set_timer` once at start-up with that executor's sleep.
 tokio = ["std", "dep:tokio"]

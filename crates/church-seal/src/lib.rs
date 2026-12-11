@@ -52,6 +52,8 @@
 //!
 //! # Time
 //!
+//! [`church_clock::Clock`] is the type for it: [`Channel::open_by`] and [`Channel::key_age_by`] take one.
+//!
 //! Every `now_ms` this crate takes is **monotonic milliseconds since any fixed start** (what `church_resilience::Clock::now_ms` gives, or
 //! `Instant::elapsed`), never the wall clock. It is only subtracted from an earlier one given to the same channel: for the spacing of answers, the age
 //! of keys and the window of the hello budget. The one wall-clock reading is internal and only with `std`: [`Channel::with`] numbers its first hello from
@@ -1169,6 +1171,17 @@ impl Channel {
             sealed: !frames.is_empty(),
             frames,
         }
+    }
+
+    /// [`open`](Self::open) with the time from a [`Clock`](church_clock::Clock): the type says what `now_ms` is (monotonic, not the wall clock).
+    pub fn open_by(&mut self, peer: &str, frame: &[u8], clock: &dyn church_clock::Clock) -> Opened {
+        self.open(peer, frame, clock.now_ms())
+    }
+
+    /// [`key_age_ms`](Self::key_age_ms) with the time from a [`Clock`](church_clock::Clock).
+    #[must_use]
+    pub fn key_age_by(&self, peer: &str, clock: &dyn church_clock::Clock) -> Option<u64> {
+        self.key_age_ms(peer, clock.now_ms())
     }
 
     /// Take a frame that arrived in `peer`'s name. `now_ms` is **monotonic milliseconds since any fixed start** (the meaning of `church_resilience::Clock::now_ms`, or `Instant::elapsed`), never the wall clock, which can jump back and forward: it is only ever subtracted from an earlier `now_ms` given to this channel. It spaces out the hellos sent in answer to frames that

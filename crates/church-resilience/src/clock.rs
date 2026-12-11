@@ -1,49 +1,16 @@
 //! Time as an argument: every pattern that looks at the clock takes a [`Clock`], so tests move it by hand instead of sleeping.
 
+#[cfg(not(feature = "std"))]
 use crate::sync::AtomicU64;
 use alloc::sync::Arc;
+#[cfg(not(feature = "std"))]
 use core::sync::atomic::Ordering;
-#[cfg(feature = "std")]
-use std::time::Instant;
 
-/// A source of milliseconds since some fixed moment. **Monotonic: it never goes back**, and it is not the wall clock (it says nothing about the date).
-/// `church_seal` takes the same kind of `now_ms`: give it this clock's reading, not the time of day.
-pub trait Clock: Send + Sync {
-    /// Milliseconds since this clock started.
-    fn now_ms(&self) -> u64;
-}
-
-/// The real clock: milliseconds since it was made.
+/// The one clock trait of the church crates, from `church-clock`: monotonic milliseconds, never the wall clock.
+pub use church_clock::Clock;
+/// The real clock (`Instant`), from `church-clock`.
 #[cfg(feature = "std")]
-#[derive(Debug, Clone)]
-pub struct SystemClock {
-    start: Instant,
-}
-
-#[cfg(feature = "std")]
-impl SystemClock {
-    /// A clock that starts now.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            start: Instant::now(),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "std")]
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
+pub use church_clock::SystemClock;
 
 /// The wall clock: milliseconds since the Unix epoch. For state shared between processes (a distributed limiter or breaker), where every instance must agree what time it
 /// is; the instances' clocks must be synchronised (NTP) to within the windows they use.
@@ -67,12 +34,18 @@ pub fn epoch_clock() -> SharedClock {
     Arc::new(EpochClock)
 }
 
-/// A clock you move by hand, for tests: shared between clones.
+/// A clock you move by hand, for tests: shared between clones (`church-clock`'s).
+#[cfg(feature = "std")]
+pub use church_clock::ManualClock;
+
+/// A clock you move by hand, for tests: shared between clones. Without `std` it is this one, on the crate's own 64-bit counter (a chip may have no 64-bit atomics).
+#[cfg(not(feature = "std"))]
 #[derive(Debug, Clone, Default)]
 pub struct ManualClock {
     now: Arc<AtomicU64>,
 }
 
+#[cfg(not(feature = "std"))]
 impl ManualClock {
     /// A clock at 0 ms.
     #[must_use]
@@ -91,6 +64,7 @@ impl ManualClock {
     }
 }
 
+#[cfg(not(feature = "std"))]
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
         self.now.load(Ordering::SeqCst)

@@ -18,6 +18,7 @@ export const NO_ATOMICS = "riscv32imc-unknown-none-elf"
 # Each crate, the cargo arguments that build it without the standard library, and whether it needs atomic compare-and-swap.
 export const CRATES = [
     [crate args needs_atomics];
+    [church-clock [--no-default-features] false]
     [church-stm [--no-default-features] true]
     [church-schedule [--no-default-features] true]
     [church-saga [] false]

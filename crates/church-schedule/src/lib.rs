@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+mod deadlines;
 #[cfg(feature = "runners")]
 mod repeat;
 #[cfg(feature = "runners")]
@@ -35,6 +36,7 @@ mod schedule;
 #[cfg(feature = "stream")]
 mod stream;
 
+pub use deadlines::{Deadlines, TimerId};
 #[cfg(feature = "runners")]
 pub use repeat::{
     ConditionNotMet, repeat, repeat_and_collect, repeat_or_else, repeat_until, repeat_while,
