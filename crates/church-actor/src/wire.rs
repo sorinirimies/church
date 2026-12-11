@@ -18,6 +18,30 @@ impl NodeId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A node named by what it **is**: the first 16 bytes of a fingerprint (for example `PublicIdentity::fingerprint()` of `church-seal`), in lower-case base 32: 26 characters,
+    /// the same every time, and no two identities share one in practice (128 bits). A name that cannot be chosen by someone else, so a node that trusts an identity knows
+    /// the name it will speak under. The cost against a binary id of 16 bytes is 10 bytes in each UDP datagram (a name goes in the datagram's header as text) and nothing in
+    /// a frame (a frame does not carry its sender): `NodeId` stays a string.
+    #[must_use]
+    pub fn from_fingerprint(fingerprint: &[u8]) -> Self {
+        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let bytes = &fingerprint[..fingerprint.len().min(16)];
+        let mut out = String::with_capacity(26);
+        let (mut buffer, mut bits) = (0u32, 0u32);
+        for byte in bytes {
+            buffer = (buffer << 8) | u32::from(*byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(char::from(ALPHABET[((buffer >> bits) & 31) as usize]));
+            }
+        }
+        if bits > 0 {
+            out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 31) as usize]));
+        }
+        Self::new(&out)
+    }
 }
 
 impl From<&str> for NodeId {
@@ -237,5 +261,95 @@ impl Frame {
             actor: actor.to_string(),
             payload: rest[name_len..].to_vec(),
         })
+    }
+}
+
+/// A [`Codec`] with a **version** in front of what it writes, and the means to read what older versions wrote: for a message whose shape changes while nodes of two
+/// versions are on the network (a rolling upgrade). The newest version is what is written; each old version has a function that turns its bytes into the **current**
+/// message. A version nobody knows is a [`CodecError`] (not a guess).
+///
+/// ```
+/// use church_actor::{Codec, FnCodec, Versioned};
+///
+/// // version 2 writes "name:age"; version 1 wrote only the name
+/// let v2 = FnCodec::new(
+///     |m: &(String, u8)| format!("{}:{}", m.0, m.1).into_bytes(),
+///     |b: &[u8]| {
+///         let s = String::from_utf8_lossy(b);
+///         let (name, age) = s.split_once(':').ok_or_else(|| church_actor::CodecError("no age".into()))?;
+///         Ok((name.to_string(), age.parse().map_err(|_| church_actor::CodecError("age".into()))?))
+///     },
+/// );
+/// let codec = Versioned::new(2, v2).older(1, |b| Ok((String::from_utf8_lossy(b).into_owned(), 0)));
+/// // what version 1 wrote is still read, with the age it did not have filled in
+/// assert_eq!(codec.decode(&[1, b'a', b'n', b'n']).unwrap(), ("ann".to_string(), 0));
+/// assert_eq!(codec.decode(&codec.encode(&("bob".to_string(), 7))).unwrap(), ("bob".to_string(), 7));
+/// ```
+pub struct Versioned<M> {
+    current: u8,
+    codec: Box<dyn Codec<M>>,
+    older: Vec<(u8, Upgrade<M>)>,
+}
+
+/// Turns what an older version wrote into the current message.
+type Upgrade<M> = Box<dyn Fn(&[u8]) -> Result<M, CodecError> + Send + Sync>;
+
+impl<M> std::fmt::Debug for Versioned<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Versioned")
+            .field("current", &self.current)
+            .field(
+                "older",
+                &self.older.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M: 'static> Versioned<M> {
+    /// `codec` is version `current`: what is written, and what is read when the version says so.
+    #[must_use]
+    pub fn new(current: u8, codec: impl Codec<M>) -> Self {
+        Self {
+            current,
+            codec: Box::new(codec),
+            older: Vec::new(),
+        }
+    }
+
+    /// Also read what `version` wrote, with `upgrade` turning those bytes (without the version byte) into the current message.
+    #[must_use]
+    pub fn older(
+        mut self,
+        version: u8,
+        upgrade: impl Fn(&[u8]) -> Result<M, CodecError> + Send + Sync + 'static,
+    ) -> Self {
+        self.older.retain(|(v, _)| *v != version);
+        self.older.push((version, Box::new(upgrade)));
+        self
+    }
+}
+
+impl<M: Send + Sync + 'static> Codec<M> for Versioned<M> {
+    fn encode(&self, message: &M) -> Vec<u8> {
+        let mut out = vec![self.current];
+        out.extend(self.codec.encode(message));
+        out
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<M, CodecError> {
+        let (version, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError("no version byte".into()))?;
+        if *version == self.current {
+            return self.codec.decode(rest);
+        }
+        match self.older.iter().find(|(v, _)| v == version) {
+            Some((_, upgrade)) => upgrade(rest),
+            None => Err(CodecError(format!(
+                "a message of version {version}, which this node does not read (it reads {})",
+                self.current
+            ))),
+        }
     }
 }

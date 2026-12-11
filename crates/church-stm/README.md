@@ -58,6 +58,10 @@ waker back from every variable it read. **Containers:** `TQueue` is two persiste
 cheap however big the map gets); adding or removing a key copies its bucket's list of keys, not the values. Both are checked against `VecDeque` and `HashMap` by property tests.
 **Checked** with stress tests, a model-based property test, a fuzz target and loom (exhaustive interleavings). `unsafe` is forbidden.
 
+## Waiting with a limit, and seeing the cost
+
+`atomically_timeout(timer, f)` (async: any future is the timer) and `atomically_timeout_blocking(limit, f)` give up with `None` when a retry waits too long. A `Site` counts attempts, commits, conflicts, waits and runs alone for the transactions it runs, so you can see whether STM is the bottleneck. `cargo bench -p church-stm --bench uncontended` measures a transaction against a `Mutex`: about 36 ns to read one variable against 4 ns.
+
 ## Without the standard library
 
 `default-features = false` makes it `no_std` (with `alloc`), for chips with atomic compare-and-swap (ESP32-C6, S3, P4,

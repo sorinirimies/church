@@ -39,6 +39,8 @@ let reply = retry(&schedule, || async { fetch().await }).await;
 | `a.and(b)`, `a.or(b)` | both must continue (longer delay) / either may (shorter delay) |
 | `take(n)`, `within(budget)` | at most `n` more rounds / at most this much waiting in total |
 | `jittered(f)`, `jittered_seeded(f, seed)` | spread each delay by up to `f` either way; the seeded form repeats exactly |
+| `full_jittered(..)`, `equal_jittered(..)` (each with `_seeded`) | a delay anywhere from 0 to itself; or half fixed and half random |
+| `Schedule::decorrelated(base, cap)` (and `_seeded`) | each delay is random between `base` and three times the last, capped: the AWS "decorrelated jitter" |
 | `capped(max)`, `map_delay(f)` | no delay above `max` / change every delay |
 | `while_input(p)`, `until_input(p)`, `delay_from_input(f)` | stop or choose the delay from what the last round produced (a server's `Retry-After`) |
 

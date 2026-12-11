@@ -90,6 +90,15 @@ on; the next life of the node sends what is left.
 - **Order between different senders.**
 - **Agreement.** This is message passing, not a distributed transaction: nothing here makes two nodes agree.
 
+### Pools, failover, versions, deadlines
+
+- `Pool` sends to one of several local actors (round robin, least loaded, or by key, so one key always meets the same member). `RemotePool` does the same for questions to other nodes: a member that fails is passed over within the one time budget, and a member a monitor calls down is not asked.
+- `Failover` joins two transports: the second carries the frames while the first fails, and the first is tried again after a sticky time.
+- `Versioned` writes the current version of a message and reads older ones.
+- `Asker::ask_by(question, deadline)` carries what is left of the budget to the other node; `Reply::remaining()` shows it, and an expired question gets `RemoteAskError::Expired`.
+- `NodeConfig::dedupe_store` keeps the receiver's memory of what it has handled across a restart (`FileDedupeStore`). Handlers should still be idempotent: handing over and recording are two steps.
+- `NodeId::from_fingerprint` makes a name nobody else can choose from a public identity's fingerprint.
+
 ## Limits and trust
 
 **What a peer can make a node hold is bounded.**

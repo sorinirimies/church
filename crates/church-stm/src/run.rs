@@ -1,5 +1,6 @@
 //! Running a transaction: again after a conflict, asleep after a retry.
 
+use crate::site::Counters;
 use crate::tvar::{Erased, waiter_id};
 use crate::tx::{Alone, Kind, Stm, Tx};
 use alloc::sync::Arc;
@@ -31,7 +32,7 @@ const STARVED_AFTER: u32 = 24;
 #[cfg(loom)]
 const STARVED_AFTER: u32 = 1;
 
-struct Run<F, T> {
+pub(crate) struct Run<F, T> {
     f: F,
     /// Whether a result is to be committed. A failed result of [`atomically_try`] is returned as it is and its writes are dropped.
     keep: fn(&T) -> bool,
@@ -41,18 +42,33 @@ struct Run<F, T> {
     watched: Vec<Arc<dyn Erased>>,
     /// Attempts lost to other transactions since it last got anywhere (a result, or a wait).
     lost: u32,
+    /// Where to count what happens, when it runs at a named [`Site`](crate::Site).
+    counters: Option<Arc<Counters>>,
 }
 
 impl<F, T> Unpin for Run<F, T> {}
 
 impl<F, T> Run<F, T> {
-    fn new(f: F, keep: fn(&T) -> bool) -> Self {
+    pub(crate) fn new(f: F, keep: fn(&T) -> bool) -> Self {
         Self {
             f,
             keep,
             waiter: None,
             watched: Vec::new(),
             lost: 0,
+            counters: None,
+        }
+    }
+
+    pub(crate) fn counted(f: F, keep: fn(&T) -> bool, counters: Arc<Counters>) -> Self {
+        let mut run = Self::new(f, keep);
+        run.counters = Some(counters);
+        run
+    }
+
+    fn count(&self, what: impl FnOnce(&Counters)) {
+        if let Some(c) = &self.counters {
+            what(c);
         }
     }
 
@@ -87,13 +103,21 @@ where
         loop {
             // starved: this attempt runs with no commit beside it, so nothing it reads can change under it
             let alone = (this.lost >= STARVED_AFTER).then(Alone::claim).flatten();
+            this.count(|c| {
+                c.attempt();
+                if alone.is_some() {
+                    c.alone();
+                }
+            });
             let mut tx = Tx::begin();
             let attempt = (this.f)(&mut tx);
             match attempt {
                 Ok(value) => {
                     if !(this.keep)(&value) || tx.commit() {
+                        this.count(Counters::commit);
                         return Poll::Ready(value);
                     }
+                    this.count(Counters::conflict);
                     conflicts += 1;
                     this.lost += 1;
                     #[cfg(loom)]
@@ -106,6 +130,7 @@ where
                         "church-stm: a transaction retried without reading any TVar, so nothing could ever wake it"
                     );
                     this.lost = 0;
+                    this.count(Counters::wait);
                     let waiter = *this.waiter.get_or_insert_with(waiter_id);
                     if let Some(watched) = tx.watch(waiter, cx.waker()) {
                         this.watched = watched;
@@ -116,6 +141,7 @@ where
                     loom::thread::yield_now();
                 }
                 Err(_) => {
+                    this.count(Counters::conflict);
                     conflicts += 1;
                     this.lost += 1;
                 }
@@ -212,7 +238,7 @@ impl Wake for ThreadWaker {
 
 /// Run a future to its end on this thread, parked while it waits.
 #[cfg(any(loom, feature = "std"))]
-fn block_on<T>(future: impl Future<Output = T>) -> T {
+pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut future = pin!(future);
@@ -259,4 +285,64 @@ where
     F: FnMut(&mut Tx) -> Stm<Result<T, E>>,
 {
     block_on(atomically_try(f))
+}
+
+/// [`atomically`], but give up when `timer` finishes first: `None` is the answer then, and nothing the transaction wrote is kept. The timer is a future **you** make
+/// (`tokio::time::sleep(limit)`, a hardware timer), so this needs no runtime. A transaction that can finish in the poll the timer fires in does (it is tried first).
+///
+/// Use it to wait for a condition for a while, such as an item in a queue: `atomically_timeout(sleep(limit), |tx| queue.pop(tx)).await`.
+pub async fn atomically_timeout<T, F, Timer>(timer: Timer, f: F) -> Option<T>
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+    Timer: Future<Output = ()>,
+{
+    let mut run = Run::new(f, |_| true);
+    let mut timer = core::pin::pin!(timer);
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = Pin::new(&mut run).poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            // a transaction asleep in a retry takes its waker back
+            run.stop_watching();
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// [`atomically_timeout`] for plain threads: waits at most `limit`, the calling thread parked meanwhile. `None` when the time ran out.
+///
+/// ```
+/// # use church_stm::{atomically_timeout_blocking, TVar};
+/// # use std::time::Duration;
+/// let ready = TVar::new(false);
+/// // nothing ever sets it: this waits 10 ms and gives up
+/// let got = atomically_timeout_blocking(Duration::from_millis(10), |tx| {
+///     if !tx.read(&ready)? { return tx.retry(); }
+///     Ok(())
+/// });
+/// assert_eq!(got, None);
+/// ```
+#[cfg(all(not(loom), feature = "std"))]
+pub fn atomically_timeout_blocking<T, F>(limit: core::time::Duration, f: F) -> Option<T>
+where
+    F: FnMut(&mut Tx) -> Stm<T>,
+{
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut run = Run::new(f, |_| true);
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Poll::Ready(v) = Pin::new(&mut run).poll(&mut cx) {
+            return Some(v);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            run.stop_watching();
+            return None;
+        }
+        thread::park_timeout(deadline - now);
+    }
 }

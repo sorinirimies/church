@@ -71,9 +71,14 @@ fn session() -> Vec<Line> {
     ];
     let (pa, pb) = (alice.public(), bob.public());
     // the hello numbers are fixed too: 1 for the first of each
-    let mut a =
-        Channel::with("alice", alice, Settings::default(), Stream(1)).numbering_hellos_from(0);
-    let mut b = Channel::with("bob", bob, Settings::default(), Stream(2)).numbering_hellos_from(0);
+    // resumption is on: it changes nothing in the first session, and the second part of the vectors is a resumption of it
+    let settings = Settings {
+        resume: true,
+        ..Settings::default()
+    };
+    let (alice_secret, bob_secret) = (alice.secret_bytes(), bob.secret_bytes());
+    let mut a = Channel::with("alice", alice, settings, Stream(1)).numbering_hellos_from(0);
+    let mut b = Channel::with("bob", bob, settings, Stream(2)).numbering_hellos_from(0);
     assert!(a.trust("bob", &pb) && b.trust("alice", &pa));
 
     // alice's first message finds no keys: a hello goes instead
@@ -117,6 +122,53 @@ fn session() -> Vec<Line> {
     let data4 = b.seal("alice", b"").frames.remove(0);
     lines.push(("7 bob -> alice data \"\"".into(), data4.clone()));
     assert_eq!(a.open("bob", &data4, 0).message.as_deref(), Some(&b""[..]));
+
+    // a restart that kept the identities and the sessions (one root per peer), and a resumption: 33, 49 and 25 bytes
+    let (sessions_a, sessions_b) = (a.export_sessions(), b.export_sessions());
+    lines.push(("8 alice sessions (secret)".into(), sessions_a.clone()));
+    lines.push(("9 bob sessions (secret)".into(), sessions_b.clone()));
+    let mut a2 = Channel::with(
+        "alice",
+        Identity::from_secret_bytes(&alice_secret),
+        settings,
+        Stream(3),
+    )
+    .numbering_hellos_from(100);
+    let mut b2 = Channel::with(
+        "bob",
+        Identity::from_secret_bytes(&bob_secret),
+        settings,
+        Stream(4),
+    )
+    .numbering_hellos_from(200);
+    assert!(a2.trust("bob", &pb) && b2.trust("alice", &pa));
+    a2.import_sessions(&sessions_a).expect("alice's sessions");
+    b2.import_sessions(&sessions_b).expect("bob's sessions");
+    let request = a2.seal("bob", b"resumed").frames.remove(0);
+    lines.push(("10 alice -> bob resume request".into(), request.clone()));
+    let ack = b2.open("alice", &request, 0).reply.remove(0);
+    lines.push(("11 bob -> alice resume answer".into(), ack.clone()));
+    let confirm = a2.open("bob", &ack, 0).reply.remove(0);
+    lines.push(("12 alice -> bob confirm".into(), confirm.clone()));
+    assert!(b2.open("alice", &confirm, 0).reply.is_empty());
+    let data5 = a2.seal("bob", b"hello again").frames.remove(0);
+    lines.push((
+        "13 alice -> bob data \"hello again\" under the resumed keys".into(),
+        data5.clone(),
+    ));
+    assert_eq!(
+        b2.open("alice", &data5, 0).message.as_deref(),
+        Some(&b"hello again"[..])
+    );
+    let data6 = b2.seal("alice", b"welcome back").frames.remove(0);
+    lines.push((
+        "14 bob -> alice data \"welcome back\"".into(),
+        data6.clone(),
+    ));
+    assert_eq!(
+        a2.open("bob", &data6, 0).message.as_deref(),
+        Some(&b"welcome back"[..])
+    );
     lines
 }
 
@@ -174,4 +226,11 @@ fn the_session_is_the_same_every_time_and_its_sizes_are_the_ones_the_spec_states
     assert_eq!(size("1 alice"), 1 + 8 + 2_304 + 16 + 1 + 16);
     // with an answer to the peer's offer: + the 1 088-byte ciphertext
     assert_eq!(size("2 bob"), 1 + 8 + 2_304 + 16 + 1 + 1_088 + 16);
+    // a resumption: 33 + 49 + 25 bytes, against the handshake's 2 346 + 3 434 + 3 434 + 25
+    assert_eq!(
+        (size("10 alice"), size("11 bob"), size("12 alice")),
+        (33, 49, 25)
+    );
+    // the sessions: framing 4 + 4 + 8, one peer (2 + 3 + 1) and one root of 32
+    assert_eq!(size("8 alice sessions"), 4 + 4 + (2 + 3 + 1 + 32) + 8);
 }

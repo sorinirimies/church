@@ -609,3 +609,255 @@ async fn the_hello_budget_of_a_channel_is_visible_through_the_sealed_transport()
     assert_eq!(sealed_b.rejected(), 3, "the shed ones are also refused");
     let _ = ida;
 }
+
+/// A store in memory that can be told to fail.
+#[derive(Default)]
+struct MemStore {
+    bytes: Mutex<Option<Vec<u8>>>,
+    fail_load: std::sync::atomic::AtomicBool,
+    fail_save: std::sync::atomic::AtomicBool,
+    saves: std::sync::atomic::AtomicU32,
+}
+
+impl church_actor::StateStore for MemStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.fail_load.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("unreadable".into());
+        }
+        Ok(self.bytes.lock().expect("a store").clone())
+    }
+    fn save(&self, state: &[u8]) -> Result<(), String> {
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("full".into());
+        }
+        self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.bytes.lock().expect("a store") = Some(state.to_vec());
+        Ok(())
+    }
+}
+
+/// A recorded hello of "a" to "b", and how many of "b"'s frames a replay of it draws, with b's state kept in `store` (or not).
+async fn replay_after_restart(store: Option<Arc<MemStore>>) -> (usize, u64) {
+    let net = MemoryNetwork::new();
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let b_secret = ib.secret_bytes();
+    // the recording: a hello a makes for b
+    let mut channel_a = church_actor::Channel::new("a", ia);
+    assert!(channel_a.trust("b", &pb));
+    let recorded = channel_a.seal("b", b"x").frames.remove(0);
+    let raw_a = net.endpoint(&NodeId::new("a"));
+    let make_b = |identity: Identity| {
+        let b = Sealed::new(net.endpoint(&idb()), &idb(), identity);
+        assert!(b.trust(&NodeId::new("a"), &pa));
+        match &store {
+            Some(s) => b.with_store(s.clone()),
+            None => b,
+        }
+    };
+    // life one takes the hello
+    let first = make_b(Identity::from_secret_bytes(&b_secret));
+    raw_a.send(&idb(), recorded.clone()).await.expect("sent");
+    let _ = tokio::time::timeout(Duration::from_millis(50), first.receive()).await;
+    assert!(
+        raw_a.receive().await.expect("b answered").is_some(),
+        "the hello is answered once, in the first life"
+    );
+    drop(first);
+    // life two: the attacker plays the recording again
+    let second = make_b(Identity::from_secret_bytes(&b_secret));
+    raw_a.send(&idb(), recorded).await.expect("sent");
+    let _ = tokio::time::timeout(Duration::from_millis(50), second.receive()).await;
+    let mut answers = 0;
+    while let Ok(Ok(Some(_))) =
+        tokio::time::timeout(Duration::from_millis(50), raw_a.receive()).await
+    {
+        answers += 1;
+    }
+    (answers, second.rejected())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_with_a_store_refuses_a_recorded_hello_after_a_restart_and_one_without_answers_it() {
+    let (without, rejected_without) = replay_after_restart(None).await;
+    assert_eq!(
+        (without, rejected_without),
+        (1, 0),
+        "forgotten: the recording is answered once, with a 3 kB reply"
+    );
+    let store = Arc::new(MemStore::default());
+    let (with, rejected_with) = replay_after_restart(Some(Arc::clone(&store))).await;
+    assert_eq!(
+        (with, rejected_with),
+        (0, 1),
+        "kept: refused unread, nothing sent back"
+    );
+    assert!(store.saves.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_fails_to_load_holds_damage_or_cannot_be_written_is_counted_and_the_node_goes_on()
+ {
+    let net = MemoryNetwork::new();
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let pb = ib.public();
+    // damaged state: ignored, counted
+    let damaged = Arc::new(MemStore::default());
+    *damaged.bytes.lock().expect("a store") = Some(b"not state at all".to_vec());
+    let s = Sealed::new(
+        net.endpoint(&NodeId::new("a")),
+        &NodeId::new("a"),
+        Identity::from_secret_bytes(&ia.secret_bytes()),
+    )
+    .with_store(damaged);
+    assert_eq!(s.state_errors(), 1);
+    // unreadable
+    let unreadable = Arc::new(MemStore::default());
+    unreadable
+        .fail_load
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let s = Sealed::new(
+        net.endpoint(&NodeId::new("a2")),
+        &NodeId::new("a2"),
+        Identity::from_secret_bytes(&ia.secret_bytes()),
+    )
+    .with_store(unreadable);
+    assert_eq!(s.state_errors(), 1);
+    // unwritable: the node still talks, the failures are counted
+    let full = Arc::new(MemStore::default());
+    full.fail_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let s = Sealed::new(net.endpoint(&NodeId::new("a3")), &NodeId::new("a3"), ia).with_store(full);
+    assert!(
+        s.state_errors() >= 1,
+        "the first save, at construction, failed"
+    );
+    assert!(s.trust(&NodeId::new("b"), &pb));
+    let before = s.state_errors();
+    let _ = s.send(&NodeId::new("b"), b"x".to_vec()).await;
+    assert!(
+        s.state_errors() > before,
+        "and so did the one after the hello was made"
+    );
+    assert_eq!(
+        s.not_sent(),
+        1,
+        "the frame went as a hello: the node carries on"
+    );
+}
+
+/// A node "name" whose channel has resumption on and whose roots are in `sessions`.
+fn resuming_node(
+    net: &MemoryNetwork,
+    wire: &Wire,
+    name: &str,
+    identity: Identity,
+    peer: (&str, &PublicIdentity),
+    sessions: &Arc<MemStore>,
+) -> SealedNode {
+    let id = NodeId::new(name);
+    let tap = Tap {
+        inner: net.endpoint(&id),
+        wire: Arc::clone(wire),
+    };
+    let mut channel = church_actor::Channel::with_settings(
+        name,
+        identity,
+        church_actor::SealSettings {
+            resume: true,
+            ..church_actor::SealSettings::default()
+        },
+    );
+    assert!(channel.trust(peer.0, peer.1));
+    let sealed = Arc::new(Sealed::with_channel(tap, channel).with_session_store(sessions.clone()));
+    (Node::new(id, Arc::clone(&sealed), quick()), sealed)
+}
+
+fn bytes_on(wire: &Wire) -> usize {
+    wire.lock()
+        .expect("the tap")
+        .iter()
+        .map(|(_, f)| f.len())
+        .sum()
+}
+
+#[tokio::test(start_paused = true)]
+async fn nodes_that_keep_their_sessions_resume_after_a_restart_with_a_tenth_of_the_bytes() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (sa, sb, pa, pb) = (
+        ia.secret_bytes(),
+        ib.secret_bytes(),
+        ia.public(),
+        ib.public(),
+    );
+    let (store_a, store_b) = (Arc::new(MemStore::default()), Arc::new(MemStore::default()));
+    // first life: the full handshake, then a message
+    let first_bytes;
+    {
+        let (net, wire) = (MemoryNetwork::new(), Wire::default());
+        let a = resuming_node(
+            &net,
+            &wire,
+            "a",
+            Identity::from_secret_bytes(&sa),
+            ("b", &pb),
+            &store_a,
+        );
+        let (tx, mut out) = mpsc::unbounded_channel();
+        let b = resuming_node(
+            &net,
+            &wire,
+            "b",
+            Identity::from_secret_bytes(&sb),
+            ("a", &pa),
+            &store_b,
+        );
+        let actor = spawn(Sink(tx), 8);
+        b.0.expose("sink", &actor.addr(), text());
+        let (_ra, _rb) = (a.0.start(), b.0.start());
+        let to_b = a.0.remote(&idb(), "sink", text());
+        assert_eq!(
+            to_b.send_confirmed(&"first life".to_string()).await,
+            Ok(Confirmation::Delivered)
+        );
+        assert_eq!(out.recv().await.as_deref(), Some("first life"));
+        // the roots were saved as they were proven
+        assert!(store_a.saves.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        first_bytes = bytes_on(&wire);
+    }
+    assert!(first_bytes > 8_000, "the full handshake: {first_bytes}");
+    // second life: both nodes start again, from their identities and their stores
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let a = resuming_node(
+        &net,
+        &wire,
+        "a",
+        Identity::from_secret_bytes(&sa),
+        ("b", &pb),
+        &store_a,
+    );
+    let (tx, mut out) = mpsc::unbounded_channel();
+    let b = resuming_node(
+        &net,
+        &wire,
+        "b",
+        Identity::from_secret_bytes(&sb),
+        ("a", &pa),
+        &store_b,
+    );
+    let actor = spawn(Sink(tx), 8);
+    b.0.expose("sink", &actor.addr(), text());
+    let (_ra, _rb) = (a.0.start(), b.0.start());
+    let to_b = a.0.remote(&idb(), "sink", text());
+    assert_eq!(
+        to_b.send_confirmed(&"second life".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+    assert_eq!(out.recv().await.as_deref(), Some("second life"));
+    let second_bytes = bytes_on(&wire);
+    assert!(
+        second_bytes * 10 < first_bytes,
+        "a resumption costs a tenth of the handshake: {second_bytes} against {first_bytes}"
+    );
+    assert_eq!(a.1.state_errors() + b.1.state_errors(), 0);
+}

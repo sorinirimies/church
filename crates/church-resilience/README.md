@@ -55,6 +55,12 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 
 Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` runs a fallback when the *policy* (not the operation) refuses.
 
+## Metrics, deadlines and reload
+
+- `policy.metered("name", metrics)` reports each outcome to a `Metrics` implementation (`RecordingMetrics` for tests); `report_bulkhead`, `report_circuit_breaker`, `report_rate_limiter`, `report_time_limiter` and `report_cache` sample the state of a policy.
+- `DeadlineLimit` and `Retry::execute_by(deadline, &clock, op)` stop work when a `church_clock::Deadline` has passed, whatever the retries would do.
+- `ConfigHandle` loads a TOML file, and `reload` / `reload_if_changed` / `watch` swap in a new configuration: policies that did not change keep their state, and a file that does not parse keeps the old one and counts a failure.
+
 ## Runtimes
 
 Policies need two things from an async runtime: to sleep, and to know how much time has passed. Everything else is runtime-neutral (the state is

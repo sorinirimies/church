@@ -260,3 +260,67 @@ fn a_retry_after_or_else_that_read_something_is_fine_and_waits() {
     });
     t.join().unwrap();
 }
+
+#[test]
+fn a_transaction_over_many_variables_behaves_the_same_as_one_over_few() {
+    // more reads than the logs search in order (16): the index takes over, and everything must still be found, ordered and committed
+    for count in [1usize, 15, 16, 17, 40, 200] {
+        let vars: Vec<TVar<usize>> = (0..count).map(TVar::new).collect();
+        // different versions for different variables, so that a mix-up between two of them is seen
+        for (i, v) in vars.iter().enumerate() {
+            for _ in 0..=(i % 5) {
+                v.modify_atomic(|n| n);
+            }
+        }
+        let sum = atomically_blocking(|tx| {
+            let mut sum = 0;
+            for v in &vars {
+                sum += tx.read(v)?;
+                sum += tx.read(v)?; // a second read is found in the log, not added to it
+            }
+            Ok(sum)
+        });
+        assert_eq!(sum, 2 * (0..count).sum::<usize>(), "{count}");
+        // write in the reverse order, then read back through the transaction, then commit
+        atomically_blocking(|tx| {
+            for (i, v) in vars.iter().enumerate().rev() {
+                tx.write(v, i + 1000);
+            }
+            for (i, v) in vars.iter().enumerate() {
+                assert_eq!(tx.read(v)?, i + 1000, "own write seen");
+            }
+            // writing the same variable again replaces, not adds
+            tx.write(&vars[0], 7);
+            Ok(())
+        });
+        let now: Vec<usize> = vars.iter().map(TVar::read_atomic).collect();
+        let want: Vec<usize> = (0..count)
+            .map(|i| if i == 0 { 7 } else { i + 1000 })
+            .collect();
+        assert_eq!(now, want, "{count}");
+    }
+}
+
+#[test]
+fn a_read_that_is_changed_under_a_big_transaction_makes_it_run_again() {
+    let vars: Vec<TVar<u32>> = (0..40).map(|_| TVar::new(0)).collect();
+    let target = TVar::new(0u32);
+    let attempts = AtomicU32::new(0);
+    let done = atomically_blocking(|tx| {
+        let n = attempts.fetch_add(1, Ordering::SeqCst);
+        for v in &vars {
+            tx.read(v)?;
+        }
+        if n == 0 {
+            // someone else commits over a variable already read (the 30th: found through the index)
+            vars[30].write_atomic(5);
+        }
+        tx.write(&target, 1);
+        Ok(n)
+    });
+    assert_eq!(
+        done, 1,
+        "the first attempt was thrown away and the second succeeded"
+    );
+    assert_eq!(target.read_atomic(), 1);
+}

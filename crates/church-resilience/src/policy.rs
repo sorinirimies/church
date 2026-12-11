@@ -99,6 +99,18 @@ pub trait PolicyExt: Policy + Sized {
         }
     }
 
+    /// `self`, counting every call by how it ended (`church_calls_total`, labelled `policy` = `name` and `outcome`) and timing it (`church_call_duration`) in `metrics`.
+    /// A shorthand for [`observed`](Self::observed) with a [`Metrics`](crate::Metrics).
+    fn metered(
+        self,
+        name: &'static str,
+        metrics: Arc<dyn crate::Metrics>,
+    ) -> Observed<Self, impl Fn(Outcome, core::time::Duration) + Send + Sync> {
+        self.observed(move |outcome, elapsed| {
+            crate::metrics::record_call(&*metrics, name, outcome, elapsed)
+        })
+    }
+
     /// This policy behind a pointer, with its type erased: see [`DynPolicy`].
     fn boxed(self) -> DynPolicy
     where

@@ -246,3 +246,106 @@ fn a_seeded_generator_repeats_stays_in_range_and_a_zero_seed_still_works() {
     }
     assert!(seen.len() > 990);
 }
+
+fn draws(s: &Schedule<()>, n: usize) -> Vec<Duration> {
+    let mut step = s.start();
+    (0..n).map(|_| step(&()).expect("a delay")).collect()
+}
+
+#[test]
+fn full_jitter_is_anywhere_between_nothing_and_the_delay_and_uses_the_whole_range() {
+    let d = draws(
+        &Schedule::constant(ms(1_000)).full_jittered_seeded(1),
+        2_000,
+    );
+    assert!(d.iter().all(|x| *x <= ms(1_000)));
+    assert!(
+        d.iter().any(|x| *x < ms(100)) && d.iter().any(|x| *x > ms(900)),
+        "the whole range is used"
+    );
+    let mean = d.iter().map(Duration::as_secs_f64).sum::<f64>() / 2_000.0;
+    assert!((0.45..0.55).contains(&mean), "about half: {mean}");
+    assert_eq!(
+        d,
+        draws(
+            &Schedule::constant(ms(1_000)).full_jittered_seeded(1),
+            2_000
+        ),
+        "a seed repeats"
+    );
+    assert_ne!(
+        d,
+        draws(
+            &Schedule::constant(ms(1_000)).full_jittered_seeded(2),
+            2_000
+        )
+    );
+}
+
+#[test]
+fn equal_jitter_keeps_at_least_half_the_delay_and_never_more_than_all_of_it() {
+    let d = draws(
+        &Schedule::constant(ms(1_000)).equal_jittered_seeded(3),
+        2_000,
+    );
+    assert!(
+        d.iter().all(|x| *x >= ms(500) && *x <= ms(1_000)),
+        "{:?} {:?}",
+        d.iter().min(),
+        d.iter().max()
+    );
+    assert!(d.iter().any(|x| *x < ms(520)) && d.iter().any(|x| *x > ms(980)));
+    // it follows the schedule under it
+    let g = draws(
+        &Schedule::exponential(ms(100), 2.0).equal_jittered_seeded(3),
+        6,
+    );
+    for (i, x) in g.iter().enumerate() {
+        let full = 100u64 << i;
+        assert!(
+            *x >= ms(full / 2) && *x <= ms(full),
+            "step {i}: {x:?} of {full} ms"
+        );
+    }
+    // the unseeded forms differ from one run to the next
+    assert_ne!(
+        draws(&Schedule::constant(ms(1_000)).full_jittered(), 20),
+        draws(&Schedule::constant(ms(1_000)).full_jittered(), 20)
+    );
+    assert_ne!(
+        draws(&Schedule::constant(ms(1_000)).equal_jittered(), 20),
+        draws(&Schedule::constant(ms(1_000)).equal_jittered(), 20)
+    );
+}
+
+#[test]
+fn decorrelated_jitter_grows_from_the_base_never_passes_the_cap_and_each_step_is_within_three_times_the_last()
+ {
+    let (base, cap) = (ms(100), ms(10_000));
+    let d = draws(&Schedule::decorrelated_seeded(base, cap, 7), 500);
+    assert!(d.iter().all(|x| *x >= base && *x <= cap));
+    for w in d.windows(2) {
+        assert!(w[1] <= (w[0] * 3).min(cap), "{:?} then {:?}", w[0], w[1]);
+    }
+    assert!(
+        d.iter().any(|x| *x > ms(5_000)),
+        "it reaches up towards the cap: {:?}",
+        d.iter().max()
+    );
+    assert!(
+        d.windows(2).any(|w| w[1] < w[0]),
+        "and is not monotonic: that is the point"
+    );
+    assert_eq!(d, draws(&Schedule::decorrelated_seeded(base, cap, 7), 500));
+    assert_ne!(d, draws(&Schedule::decorrelated_seeded(base, cap, 8), 500));
+    // a cap below the base is the base; it can be bounded like any schedule
+    assert!(
+        draws(&Schedule::decorrelated_seeded(ms(100), ms(10), 1), 20)
+            .iter()
+            .all(|x| *x == ms(100))
+    );
+    let mut step = Schedule::<()>::decorrelated(base, cap).take(3).start();
+    assert!(
+        step(&()).is_some() && step(&()).is_some() && step(&()).is_some() && step(&()).is_none()
+    );
+}

@@ -74,6 +74,10 @@ fn stolen(c: &Channel) -> Channel {
         shed: 0,
         budget_from_ms: 0,
         budget_used: 0,
+        pending_roots: BTreeMap::new(),
+        last_sessions: Vec::new(),
+        pending_seen: BTreeMap::new(),
+        last_state: Vec::new(),
         not_sent: 0,
     }
 }
@@ -1914,4 +1918,760 @@ fn the_key_schedule_of_the_spec_reproduces_the_keys_of_a_real_session() {
     assert_eq!(link.recv.chain.key, key(b"second to first"));
     // and the spec's claim that both directions follow the names: from b's side they are the other way round
     let _ = after;
+}
+
+#[test]
+fn a_sub_identity_is_the_same_for_the_same_label_and_unrelated_for_another() {
+    let parent = Identity::from_secret_bytes(&[9; 96]);
+    let (a1, a2, b) = (
+        parent.derive("vpn"),
+        parent.derive("vpn"),
+        parent.derive("chat"),
+    );
+    assert_eq!(a1.secret_bytes(), a2.secret_bytes());
+    assert_eq!(a1.public().to_bytes(), a2.public().to_bytes());
+    assert_ne!(a1.secret_bytes(), b.secret_bytes());
+    assert_ne!(a1.public().fingerprint(), b.public().fingerprint());
+    // and not the parent, and not another parent's
+    assert_ne!(a1.secret_bytes(), parent.secret_bytes());
+    assert_ne!(a1.public().fingerprint(), parent.public().fingerprint());
+    assert_ne!(
+        parent.derive("vpn").secret_bytes(),
+        Identity::from_secret_bytes(&[8; 96])
+            .derive("vpn")
+            .secret_bytes()
+    );
+    // the empty label and a label that differs by one byte are different identities too
+    assert_ne!(
+        parent.derive("").secret_bytes(),
+        parent.derive("\0").secret_bytes()
+    );
+    // none of the three parts (x25519, the two ML-KEM seeds) repeats another: they are 96 bytes of one HKDF output
+    let sec = a1.secret_bytes();
+    assert!(sec[..32] != sec[32..64] && sec[32..64] != sec[64..]);
+}
+
+#[test]
+fn two_sub_identities_of_one_secret_can_talk_and_the_parent_is_not_one_of_them() {
+    let parent = Identity::from_secret_bytes(&[3; 96]);
+    let other = Identity::generate();
+    let (sub, po) = (parent.derive("device-1"), other.public());
+    let mut a = Channel::new("a", sub.derive("x")); // a sub-identity of a sub-identity is one too
+    let mut b = Channel::new("b", other);
+    assert!(a.trust("b", &po) && b.trust("a", &a.public()));
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"hi"), [b"hi".to_vec()]);
+    // a peer that trusts the parent's public identity does not accept the sub-identity's
+    let mut c = Channel::new("c", Identity::generate());
+    assert!(c.trust("a", &parent.public()));
+    assert!(a.trust("c", &c.public()));
+    let hello = a.seal("c", b"x").frames;
+    assert_eq!(hello.len(), 1, "a hello goes");
+    assert!(
+        c.open("a", &hello[0], 0).rejected,
+        "c knows the parent's identity, not the sub-identity's"
+    );
+}
+
+#[test]
+fn state_is_the_hello_numbers_and_never_a_key() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let state = b.export_state();
+    assert!(state.starts_with(b"CSS1"));
+    // nothing secret: no key id, header key or chain key of the session appears in it
+    let link = &b.peers["a"].links[0];
+    for secret in [
+        &link.kid[..],
+        &link.header[..],
+        &link.send.key[..],
+        &link.recv.chain.key[..],
+    ] {
+        assert!(
+            !state.windows(secret.len()).any(|w| w == secret),
+            "a key is in the state"
+        );
+    }
+    // 4 magic + 8 own number + 4 count + one peer (2 + 1 name + 8 number) + 8 checksum
+    assert_eq!(state.len(), 4 + 8 + 4 + (2 + 1 + 8) + 8);
+}
+
+#[test]
+fn a_recorded_hello_is_refused_even_the_first_time_after_a_restart_when_the_state_was_kept() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let b_secret = ib.secret_bytes();
+    let mut a = Channel::new("a", ia);
+    let mut b = Channel::new("b", ib);
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    let recorded = a.seal("b", b"x").frames.remove(0);
+    assert!(
+        !b.open("a", &recorded, 0).rejected,
+        "the hello is taken once"
+    );
+    let state = b
+        .take_state_if_changed()
+        .expect("a hello was taken: new state");
+
+    // without the state, a restarted b answers the recording once
+    let mut fresh = Channel::new("b", Identity::from_secret_bytes(&b_secret));
+    assert!(fresh.trust("a", &pa));
+    assert!(
+        !fresh.open("a", &recorded, 0).rejected,
+        "forgotten: the replay is answered"
+    );
+
+    // with it, refused unread
+    let mut restarted = Channel::new("b", Identity::from_secret_bytes(&b_secret));
+    assert!(restarted.trust("a", &pa));
+    restarted.import_state(&state).expect("state");
+    assert!(
+        restarted.open("a", &recorded, 0).rejected,
+        "the replay is refused: it is not newer than what was seen"
+    );
+    assert_eq!(restarted.hellos_seen_from("a"), b.hellos_seen_from("a"));
+    // a genuinely newer hello is taken
+    let newer = a.rekey("b").remove(0);
+    assert!(!restarted.open("a", &newer, 0).rejected);
+}
+
+#[test]
+fn state_saved_for_a_peer_not_trusted_yet_applies_when_it_is() {
+    let (mut a, mut b) = pair();
+    let hello = a.seal("b", b"x").frames.remove(0);
+    assert!(!b.open("a", &hello, 0).rejected);
+    let state = b.export_state();
+    let mut c = Channel::new("b", Identity::from_secret_bytes(&b.identity.secret_bytes()));
+    c.import_state(&state).expect("state");
+    assert_eq!(
+        c.hellos_seen_from("a"),
+        None,
+        "not trusted: nothing to say yet"
+    );
+    assert!(
+        c.export_state().len() > 4 + 8 + 4 + 8,
+        "but it is kept, and exported again"
+    );
+    assert!(c.trust("a", &a.public()));
+    assert_eq!(c.hellos_seen_from("a"), b.hellos_seen_from("a"));
+    assert!(c.open("a", &hello, 0).rejected);
+}
+
+#[test]
+fn importing_never_lowers_what_the_channel_already_has_and_numbers_the_channels_own_hellos_above_the_saved_ones()
+ {
+    let (mut a, mut b) = pair();
+    // the numbers of the two pairs are set, not taken from the clock: the older state must really be the lower
+    a.hello_n = 10_000;
+    let h1 = a.seal("b", b"x").frames.remove(0);
+    let h2 = a.rekey("b").remove(0);
+    assert!(!b.open("a", &h1, 0).rejected && !b.open("a", &h2, 0).rejected);
+    let high = b.hellos_seen_from("a").expect("seen");
+    // an older state does not lower it
+    let (mut x, mut y) = pair();
+    x.hello_n = 5;
+    let old = x.seal("b", b"x").frames.remove(0);
+    assert!(!y.open("a", &old, 0).rejected);
+    let older_state = y.export_state();
+    b.import_state(&older_state).expect("state");
+    assert_eq!(b.hellos_seen_from("a"), Some(high));
+    // own numbering: a device with no clock (starts at 0) takes up above what it had made
+    let mut device = Channel::new("d", Identity::generate()).numbering_hellos_from(0);
+    let peer = Identity::generate().public();
+    assert!(device.trust("p", &peer));
+    for _ in 0..3 {
+        let _ = device.rekey("p");
+    }
+    let saved = device.export_state();
+    let mut again = Channel::new("d", Identity::generate()).numbering_hellos_from(0);
+    again.import_state(&saved).expect("state");
+    assert!(
+        again.hello_n >= 3 + 1_000_000,
+        "above what the earlier life made, with room: {}",
+        again.hello_n
+    );
+    let _ = (&mut a, &mut x);
+}
+
+#[test]
+fn state_that_is_cut_short_damaged_or_of_another_kind_is_refused_and_changes_nothing() {
+    let (mut a, mut b) = pair();
+    let hello = a.seal("b", b"x").frames.remove(0);
+    assert!(!b.open("a", &hello, 0).rejected);
+    let good = b.export_state();
+    let before = b.export_state();
+    assert_eq!(
+        b.import_state(&good[..good.len() - 1]),
+        Err(StateError::Damaged)
+    );
+    assert_eq!(b.import_state(&[]), Err(StateError::Format));
+    assert_eq!(
+        b.import_state(b"nonsense that is long enough"),
+        Err(StateError::Format)
+    );
+    let mut flipped = good.clone();
+    flipped[10] ^= 1;
+    assert_eq!(b.import_state(&flipped), Err(StateError::Damaged));
+    // a record whose count says more peers than there are bytes
+    let mut lying = good[..good.len() - 8].to_vec();
+    lying[12] = 9;
+    let sum = Sha256::digest(&lying);
+    lying.extend_from_slice(&sum[..8]);
+    assert_eq!(b.import_state(&lying), Err(StateError::Damaged));
+    // bytes left over after the peers
+    let mut extra = good[..good.len() - 8].to_vec();
+    extra.push(0);
+    let sum = Sha256::digest(&extra);
+    extra.extend_from_slice(&sum[..8]);
+    assert_eq!(b.import_state(&extra), Err(StateError::Damaged));
+    assert_eq!(b.export_state(), before, "nothing changed");
+    assert_eq!(StateError::Damaged.to_string(), "channel state damaged");
+    assert_eq!(
+        StateError::Format.to_string(),
+        "channel state in another format"
+    );
+}
+
+#[test]
+fn the_state_is_handed_out_only_when_it_changed() {
+    let (mut a, mut b) = pair();
+    assert!(
+        b.take_state_if_changed().is_some(),
+        "the first time there is something to keep"
+    );
+    assert!(b.take_state_if_changed().is_none(), "and then nothing new");
+    let hello = a.seal("b", b"x").frames.remove(0);
+    assert!(!b.open("a", &hello, 0).rejected);
+    let s1 = b.take_state_if_changed().expect("a hello number moved");
+    assert!(b.take_state_if_changed().is_none());
+    let _ = b.rekey("a");
+    let s2 = b
+        .take_state_if_changed()
+        .expect("making a hello moves the own numbering");
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn a_file_store_keeps_state_across_a_new_handle_replaces_it_whole_and_reports_what_it_cannot_do() {
+    let dir = std::env::temp_dir().join(format!("church-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let path = dir.join("channel.state");
+    let store = FileStateStore::new(&path);
+    assert_eq!(store.load(), Ok(None), "nothing saved yet is not an error");
+    store.save(b"one").expect("saved");
+    store.save(b"two, and longer").expect("saved");
+    assert_eq!(
+        FileStateStore::new(&path).load(),
+        Ok(Some(b"two, and longer".to_vec()))
+    );
+    store.save(b"x").expect("saved");
+    assert_eq!(
+        store.load(),
+        Ok(Some(b"x".to_vec())),
+        "replaced, not appended to"
+    );
+    assert!(!dir.join("channel.saving").exists(), "no leftover");
+    // a directory where the file should be cannot be read as one; a path under a file cannot be written
+    assert!(FileStateStore::new(&dir).load().is_err());
+    assert!(FileStateStore::new(path.join("inside")).save(b"x").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a quantum computer that breaks X25519 gets: the classical half of an identity (its static X25519 secret). With it the hello tags can be forged (they come from
+/// the X25519 agreement), so a forged hello is **taken and answered**; but the keys also need the ML-KEM identity secret, which it does not have, so it never gets keys
+/// and nothing it sends opens. The design relies on this: the hello tag is a cheap pre-filter, and authentication is in the key schedule.
+#[test]
+fn someone_with_the_classical_secret_of_a_peer_forges_hellos_but_never_gets_working_keys() {
+    let (real_a, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (real_a.public(), ib.public());
+    // the attacker has a's X25519 secret (the first 32 bytes) and its own ML-KEM seeds
+    let mut stolen = real_a.secret_bytes();
+    stolen[32..].copy_from_slice(&Identity::generate().secret_bytes()[32..]);
+    let attacker_identity = Identity::from_secret_bytes(&stolen);
+    assert_eq!(
+        attacker_identity.public().to_bytes()[..32],
+        pa.to_bytes()[..32],
+        "the same X25519 key"
+    );
+    assert_ne!(
+        attacker_identity.public().to_bytes()[32..],
+        pa.to_bytes()[32..],
+        "but not the ML-KEM key"
+    );
+    let mut attacker = Channel::new("a", attacker_identity);
+    let mut b = Channel::new("b", ib);
+    assert!(attacker.trust("b", &pb));
+    assert!(b.trust("a", &pa)); // b trusts the real a: its full public identity
+
+    // the forged hello passes b's tag (the agreement is the same), and b answers it
+    let hello1 = attacker.seal("b", b"x").frames.remove(0);
+    let reply = b.open("a", &hello1, 0);
+    assert!(
+        !reply.rejected,
+        "the classical tag is forged: b takes the hello"
+    );
+    assert_eq!(reply.reply.len(), 1);
+    // b's answer to the attacker's keys is made for a's real ML-KEM identity: the attacker cannot take it
+    let after = attacker.open("b", &reply.reply[0], 0);
+    let mut messages = 0;
+    let mut to_b: Vec<Vec<u8>> = after.reply;
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for f in std::mem::take(&mut to_b) {
+            let o = b.open("a", &f, 1);
+            messages += usize::from(o.message.is_some());
+            for r in o.reply {
+                next.extend(attacker.open("b", &r, 1).reply);
+            }
+        }
+        to_b = next;
+    }
+    // whatever it sends under whatever keys it made does not open at b
+    let data = attacker.seal("b", b"let me in");
+    for f in &data.frames {
+        assert!(
+            b.open("a", f, 2).message.is_none(),
+            "nothing the attacker seals opens"
+        );
+    }
+    assert_eq!(messages, 0);
+    // and the real a, with both secrets, talks to b as normal
+    let (mut a2, mut b2) = (
+        Channel::new("a", real_a),
+        Channel::new("b", Identity::generate()),
+    );
+    let pb2 = b2.public();
+    assert!(a2.trust("b", &pb2) && b2.trust("a", &pa));
+    connect(&mut a2, &mut b2);
+    assert_eq!(send(&mut a2, &mut b2, b"hi"), [b"hi".to_vec()]);
+}
+
+// ---- session resumption ----
+
+fn resume_settings() -> Settings {
+    Settings {
+        resume: true,
+        ..Settings::default()
+    }
+}
+
+struct Duo {
+    a: Channel,
+    b: Channel,
+    sa: [u8; 96],
+    sb: [u8; 96],
+    pa: PublicIdentity,
+    pb: PublicIdentity,
+}
+
+/// Two peers with resumption on that have had a session (a handshake and a message each way proven).
+fn resumed_duo(settings: Settings) -> Duo {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (sa, sb, pa, pb) = (
+        ia.secret_bytes(),
+        ib.secret_bytes(),
+        ia.public(),
+        ib.public(),
+    );
+    let (mut a, mut b) = (
+        Channel::with_settings("a", ia, settings),
+        Channel::with_settings("b", ib, settings),
+    );
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"one"), [b"one".to_vec()]);
+    assert_eq!(answer_back(&mut b, &mut a, b"two"), [b"two".to_vec()]);
+    Duo {
+        a,
+        b,
+        sa,
+        sb,
+        pa,
+        pb,
+    }
+}
+
+/// "a" and "b" after a restart that kept nothing but identities and the sessions given.
+fn restarted(
+    d: &Duo,
+    settings: Settings,
+    sessions_a: Option<&[u8]>,
+    sessions_b: Option<&[u8]>,
+) -> (Channel, Channel) {
+    let mut a = Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), settings);
+    let mut b = Channel::with_settings("b", Identity::from_secret_bytes(&d.sb), settings);
+    assert!(a.trust("b", &d.pb) && b.trust("a", &d.pa));
+    if let Some(s) = sessions_a {
+        a.import_sessions(s).expect("sessions");
+    }
+    if let Some(s) = sessions_b {
+        b.import_sessions(s).expect("sessions");
+    }
+    (a, b)
+}
+
+/// Carry frames both ways until nothing more is said; every frame is counted.
+fn carry_all(
+    a: &mut Channel,
+    b: &mut Channel,
+    from_a: Vec<Vec<u8>>,
+    now: u64,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
+    let (mut to_b, mut to_a, mut bytes) = (from_a, Vec::new(), 0);
+    let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+    for _ in 0..12 {
+        if to_a.is_empty() && to_b.is_empty() {
+            break;
+        }
+        for f in std::mem::take(&mut to_b) {
+            bytes += f.len();
+            let o = b.open("a", &f, now);
+            got_b.extend(o.message);
+            to_a.extend(o.reply);
+        }
+        for f in std::mem::take(&mut to_a) {
+            bytes += f.len();
+            let o = a.open("b", &f, now);
+            got_a.extend(o.message);
+            to_b.extend(o.reply);
+        }
+    }
+    (got_a, got_b, bytes)
+}
+
+#[test]
+fn a_restarted_pair_resumes_with_two_small_frames_and_new_keys_and_talks_both_ways() {
+    let mut d = resumed_duo(resume_settings());
+    let (sa, sb) = (d.a.export_sessions(), d.b.export_sessions());
+    let old_kid = d.a.peers["b"].links[0].kid;
+    let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), Some(&sb));
+    assert!(a.can_resume("b") && b.can_resume("a"));
+    // a's message finds no keys: a request (33 bytes) goes, not the 9 kB handshake
+    let first = a.seal("b", b"x");
+    assert!(!first.sealed);
+    assert_eq!(
+        (
+            first.frames.len(),
+            first.frames[0].len(),
+            first.frames[0][0]
+        ),
+        (1, 33, 4)
+    );
+    let (_, _, bytes) = carry_all(&mut a, &mut b, first.frames, 10);
+    // the whole resumption: request 33, answer 49, confirm 25
+    assert_eq!(
+        bytes,
+        33 + 49 + 25,
+        "107 bytes where the handshake is about 9 200"
+    );
+    assert_ne!(a.peers["b"].links[0].kid, old_kid, "new keys, not the old");
+    assert_eq!(a.peers["b"].links[0].kid, b.peers["a"].links[0].kid);
+    // and they work, both ways, with b having been told the keys are good by the confirm
+    assert_eq!(
+        send(&mut a, &mut b, b"after resuming"),
+        [b"after resuming".to_vec()]
+    );
+    assert_eq!(
+        answer_back(&mut b, &mut a, b"and back"),
+        [b"and back".to_vec()]
+    );
+    // once proven the old keys' root is gone: one root on each side, the new one, the same on both
+    assert_eq!(a.peers["b"].roots.len(), 1);
+    assert_eq!(a.peers["b"].roots, b.peers["a"].roots);
+    let _ = &mut d;
+}
+
+#[test]
+fn resumption_is_off_by_default_and_then_a_restart_pays_the_full_handshake_and_nothing_is_kept() {
+    let d = resumed_duo(Settings::default());
+    let sessions = d.a.export_sessions();
+    assert_eq!(
+        sessions.len(),
+        4 + 4 + 8,
+        "no peer has a root: only the framing"
+    );
+    let (mut a, _b) = restarted(&d, Settings::default(), Some(&sessions), None);
+    assert!(!a.can_resume("b"));
+    let first = a.seal("b", b"x");
+    assert_eq!(first.frames[0][0], 1, "a hello");
+    assert!(first.frames[0].len() > 2_000);
+    // and a request for a resumption is not understood by a peer that has it off
+    let on = Settings {
+        resume: true,
+        ..Settings::default()
+    };
+    let (mut c, mut e) = restarted(&resumed_duo(on), on, None, None);
+    let mut off = Channel::with_settings("b", Identity::generate(), Settings::default());
+    assert!(off.trust("a", &c.public()) && c.trust("b", &off.public()));
+    let _ = &mut e;
+    let fake_request = vec![4u8; 33];
+    assert!(off.open("a", &fake_request, 0).rejected);
+}
+
+#[test]
+fn a_peer_that_lost_its_root_is_given_up_on_after_the_attempts_and_the_full_handshake_takes_over() {
+    let d = resumed_duo(resume_settings());
+    let sa = d.a.export_sessions();
+    // b restarts and keeps no sessions; it is exposed: it answers nothing it does not know
+    let exposed = Settings {
+        resume: true,
+        answer_unknown_keys: false,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = restarted(&d, exposed, Some(&sa), None);
+    for attempt in 1..=3 {
+        let f = a.seal("b", b"x");
+        assert_eq!(f.frames[0][0], 4, "request {attempt}");
+        let (.., bytes) = carry_all(&mut a, &mut b, f.frames, 10 * attempt);
+        assert_eq!(bytes, 33, "unanswered: b knows no such root");
+    }
+    assert!(a.can_resume("b"), "still held until the attempts are used");
+    let f = a.seal("b", b"x");
+    assert_eq!(f.frames[0][0], 1, "the fourth is a hello");
+    assert!(!a.can_resume("b"), "the root is dropped");
+    carry_all(&mut a, &mut b, f.frames, 100);
+    assert_eq!(
+        send(&mut a, &mut b, b"through the full handshake"),
+        [b"through the full handshake".to_vec()]
+    );
+}
+
+#[test]
+fn a_peer_that_answers_unknown_keys_turns_a_request_it_cannot_resume_into_a_handshake_at_once() {
+    let d = resumed_duo(resume_settings());
+    let sa = d.a.export_sessions();
+    let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), None);
+    let f = a.seal("b", b"x");
+    let (.., bytes) = carry_all(&mut a, &mut b, f.frames, 10);
+    assert!(
+        bytes > 5_000,
+        "b answered with a hello and the handshake ran: {bytes}"
+    );
+    assert_eq!(
+        send(&mut a, &mut b, b"hello again"),
+        [b"hello again".to_vec()]
+    );
+}
+
+#[test]
+fn a_recorded_request_a_forged_one_and_one_with_the_wrong_length_or_an_unknown_root_are_refused() {
+    let d = resumed_duo(resume_settings());
+    let (sa, sb) = (d.a.export_sessions(), d.b.export_sessions());
+    let strict = Settings {
+        resume: true,
+        answer_unknown_keys: false,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = restarted(&d, strict, Some(&sa), Some(&sb));
+    let request = a.seal("b", b"x").frames.remove(0);
+    let answered = b.open("a", &request, 1);
+    assert!(!answered.rejected && answered.reply.len() == 1);
+    // the same frame again: a recording
+    assert!(b.open("a", &request, 2).rejected, "a replay: refused");
+    // a tag that is wrong, a number changed (the tag covers it), the root named changed, a frame cut short, a frame too long
+    let mut forged = a.seal("b", b"y").frames.remove(0);
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    assert!(b.open("a", &forged, 3).rejected);
+    let mut renumbered = a.seal("b", b"y").frames.remove(0);
+    renumbered[9] ^= 0x40;
+    assert!(b.open("a", &renumbered, 3).rejected);
+    let mut other_root = a.seal("b", b"y").frames.remove(0);
+    other_root[1] ^= 1;
+    assert!(b.open("a", &other_root, 3).rejected);
+    let fresh = a.seal("b", b"y").frames.remove(0);
+    assert!(b.open("a", &fresh[..32], 3).rejected);
+    assert!(b.open("a", &[fresh.clone(), vec![0]].concat(), 3).rejected);
+    // a request from a name that is not trusted
+    assert!(b.open("mallory", &fresh, 3).rejected);
+    // the right frame still works after all that
+    assert!(!b.open("a", &fresh, 4).rejected);
+}
+
+#[test]
+fn an_answer_is_taken_only_for_the_request_that_was_made_and_only_once() {
+    let d = resumed_duo(resume_settings());
+    let (sa, sb) = (d.a.export_sessions(), d.b.export_sessions());
+    let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), Some(&sb));
+    let r1 = a.seal("b", b"x").frames.remove(0);
+    let ack1 = b.open("a", &r1, 1).reply.remove(0);
+    // a asks again (the first answer seemed lost): a new number
+    let r2 = a.seal("b", b"x").frames.remove(0);
+    let ack2 = b.open("a", &r2, 2).reply.remove(0);
+    // the answer to the first request is not the answer to the one pending
+    assert!(
+        a.open("b", &ack1, 3).rejected,
+        "an answer to an older request"
+    );
+    // a damaged answer
+    let mut bad = ack2.clone();
+    bad[20] ^= 1;
+    assert!(a.open("b", &bad, 3).rejected);
+    assert!(a.open("b", &ack2[..40], 3).rejected);
+    // the right one is taken, and a second copy is not
+    assert!(!a.open("b", &ack2, 4).rejected);
+    assert!(
+        a.open("b", &ack2, 5).rejected,
+        "nothing is pending any more"
+    );
+    assert!(a.peers["b"].links.iter().any(|l| l.send_ok));
+    // a peer with nothing pending refuses any answer
+    let (mut lone, _) = restarted(&d, resume_settings(), Some(&sa), None);
+    assert!(lone.open("b", &ack2, 6).rejected);
+}
+
+#[test]
+fn a_root_stolen_before_a_resumption_cannot_resume_after_it() {
+    let mut d = resumed_duo(resume_settings());
+    let before = d.a.export_sessions();
+    let sb = d.b.export_sessions();
+    // b is an exposed peer: it does not answer a root it does not hold (answering would be a 3 kB reply to a 33-byte request)
+    let strict = Settings {
+        resume: true,
+        answer_unknown_keys: false,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = restarted(&d, strict, Some(&d.a.export_sessions()), Some(&sb));
+    // a resumes and the new keys are proven
+    let f = a.seal("b", b"x").frames;
+    carry_all(&mut a, &mut b, f, 10);
+    assert_eq!(send(&mut a, &mut b, b"proven"), [b"proven".to_vec()]);
+    // someone who copied a's sessions earlier tries to resume as a
+    let strict = Settings {
+        resume: true,
+        answer_unknown_keys: false,
+        ..Settings::default()
+    };
+    let mut thief = Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), strict);
+    assert!(thief.trust("b", &d.pb));
+    thief.import_sessions(&before).expect("sessions");
+    let request = thief.seal("b", b"x").frames.remove(0);
+    assert_eq!(request[0], 4);
+    let o = b.open("a", &request, 20);
+    assert!(
+        o.rejected && o.reply.is_empty(),
+        "the old root is gone from b: nothing answers"
+    );
+    let _ = &mut d;
+}
+
+#[test]
+fn if_the_answer_is_lost_the_request_is_made_again_with_the_same_root_and_succeeds() {
+    let d = resumed_duo(resume_settings());
+    let (sa, sb) = (d.a.export_sessions(), d.b.export_sessions());
+    let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), Some(&sb));
+    let r1 = a.seal("b", b"x").frames.remove(0);
+    let _lost = b.open("a", &r1, 1); // b made keys and answered, the answer never arrived
+    assert!(
+        b.peers["a"].roots.len() >= 2,
+        "b keeps the old root until the new keys are proven"
+    );
+    let r2 = a.seal("b", b"x").frames.remove(0);
+    let (.., bytes) = carry_all(&mut a, &mut b, vec![r2], 5);
+    assert!(bytes < 200);
+    assert_eq!(send(&mut a, &mut b, b"got there"), [b"got there".to_vec()]);
+    assert_eq!(
+        b.peers["a"].roots.len(),
+        1,
+        "settled on one root once the keys were proven"
+    );
+}
+
+#[test]
+fn two_peers_that_ask_to_resume_at_the_same_moment_end_with_working_keys_and_a_shared_root() {
+    let d = resumed_duo(resume_settings());
+    let (sa, sb) = (d.a.export_sessions(), d.b.export_sessions());
+    let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), Some(&sb));
+    let from_a = a.seal("b", b"x").frames.remove(0);
+    let from_b = b.seal("a", b"y").frames.remove(0);
+    let ack_from_b = b.open("a", &from_a, 1).reply;
+    let ack_from_a = a.open("b", &from_b, 1).reply;
+    let mut to_b = Vec::new();
+    for f in ack_from_b {
+        to_b.extend(a.open("b", &f, 2).reply);
+    }
+    let mut to_a = Vec::new();
+    for f in ack_from_a {
+        to_a.extend(b.open("a", &f, 2).reply);
+    }
+    for f in to_b {
+        let _ = b.open("a", &f, 3);
+    }
+    for f in to_a {
+        let _ = a.open("b", &f, 3);
+    }
+    assert_eq!(send(&mut a, &mut b, b"from a"), [b"from a".to_vec()]);
+    assert_eq!(answer_back(&mut b, &mut a, b"from b"), [b"from b".to_vec()]);
+    assert!(
+        (1..=2).contains(&a.peers["b"].roots.len()),
+        "one root, or two when each side proved a different set"
+    );
+    let (ra, rb) = (&a.peers["b"].roots, &b.peers["a"].roots);
+    assert!(
+        ra.iter().any(|r| rb.contains(r)),
+        "they share a root to resume from, whichever set of keys each proved"
+    );
+}
+
+#[test]
+fn the_sessions_are_exported_only_when_changed_taken_back_with_checks_and_applied_when_the_peer_is_trusted()
+ {
+    let mut d = resumed_duo(resume_settings());
+    assert!(d.a.take_sessions_if_changed().is_some());
+    assert!(d.a.take_sessions_if_changed().is_none(), "nothing new");
+    let sessions = d.a.export_sessions();
+    assert_eq!(
+        sessions.len(),
+        4 + 4 + 2 + 1 + 1 + 32 + 8,
+        "one peer called b, one root"
+    );
+    // the non-secret state has no root in it, and the sessions have no hello number
+    let state = d.a.export_state();
+    let root = d.a.peers["b"].roots[0];
+    assert!(!state.windows(32).any(|w| w == root));
+    assert!(sessions.windows(32).any(|w| w == root));
+    // taken back for a peer not trusted yet
+    let mut c = Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), resume_settings());
+    c.import_sessions(&sessions).expect("sessions");
+    assert!(!c.can_resume("b"));
+    assert!(
+        c.export_sessions().len() > 4 + 4 + 8,
+        "kept for when b is trusted"
+    );
+    assert!(c.trust("b", &d.pb));
+    assert!(c.can_resume("b"));
+    // bad bytes
+    assert_eq!(
+        c.import_sessions(&sessions[..sessions.len() - 1]),
+        Err(StateError::Damaged)
+    );
+    assert_eq!(c.import_sessions(b""), Err(StateError::Format));
+    assert_eq!(
+        c.import_sessions(b"CSS1 not sessions at all"),
+        Err(StateError::Format)
+    );
+    let mut flipped = sessions.clone();
+    flipped[12] ^= 1;
+    assert_eq!(c.import_sessions(&flipped), Err(StateError::Damaged));
+    // a lying count and left-over bytes
+    let mut lying = sessions[..sessions.len() - 8].to_vec();
+    lying[4] = 7;
+    let sum = Sha256::digest(&lying);
+    lying.extend_from_slice(&sum[..8]);
+    assert_eq!(c.import_sessions(&lying), Err(StateError::Damaged));
+    let mut extra = sessions[..sessions.len() - 8].to_vec();
+    extra.push(1);
+    let sum = Sha256::digest(&extra);
+    extra.extend_from_slice(&sum[..8]);
+    assert_eq!(c.import_sessions(&extra), Err(StateError::Damaged));
+    // with resumption off, importing keeps nothing
+    let mut off =
+        Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), Settings::default());
+    assert!(off.trust("b", &d.pb));
+    off.import_sessions(&sessions).expect("sessions");
+    assert!(!off.can_resume("b"));
+    // forgetting the keys forgets the root too
+    assert!(d.a.expire("b"));
+    assert!(!d.a.can_resume("b"));
 }

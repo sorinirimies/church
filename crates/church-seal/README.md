@@ -99,6 +99,15 @@ And for a long-running system:
 A `Channel` is a plain value with `&mut self` methods. Put it behind a lock or in an actor to share it. It never sends, receives, sleeps or reads
 the time: `now_ms` is any counter that does not go backwards.
 
+### Surviving a restart
+
+A peer that restarts forgets which hellos it has seen and which keys it held. Two things persist that, through the `StateStore` trait (`FileStateStore` is one):
+
+- `Sealed::with_store` keeps the hello numbers, so a replayed hello is still refused after a restart.
+- `Settings { resume: true, .. }` with `Sealed::with_session_store` keeps the session roots, so two peers that knew each other continue with a 33-byte request and a 49-byte answer instead of the 9 kB handshake. The stored state is a key: keep the file private. A peer that lost it falls back to the full handshake. Section 6A of [the spec](../../docs/church-seal-spec.md) has the exact messages and what a stolen classical key can and cannot do.
+
+`Identity::derive(label)` gives separate identities for separate protocols from one stored secret.
+
 ## What it gives
 
 - **Secrecy and integrity.** Every message is sealed with ChaCha20-Poly1305 under a key of its own.

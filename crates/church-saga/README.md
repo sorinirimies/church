@@ -39,8 +39,12 @@ as `Any` and casts.) A compensation receives what its step produced, so the id t
 compensation means something is left undone and a person or a retry must deal with it; `OnCompensationFailure::Stop` ends the rollback at the first one, the default continues.
 `StepFailure` and `CompensationFailure` are errors (`Display`, and `Error` with your error as the source), so they go into `anyhow` or a log line as they are.
 
-**Cancellation:** a saga future dropped mid-way leaves its compensations unrun (there is no async drop in Rust). Run it to the end, or in a task you do not cancel.
+**Cancellation:** a saga future dropped mid-way leaves its compensations unrun with `run` (there is no async drop in Rust): run it to the end, or in a task you do not cancel. `run_guarded(input, |rollback| ...)` (with `std`) does better: when the future is dropped half way (a timeout, a `select!`), the compensations of the steps that had succeeded are handed to your callback as a `Rollback`, which you run on a task (`|r| { tokio::spawn(r.run()); }`). The step that was running when the drop came is not compensated, because it did not finish: make steps safe to cancel.
 Compensations are not retried: wrap them with `church-resilience`'s `Retry` if they can fail transiently.
+
+## Dropped halfway
+
+A saga whose future is dropped stops where it is. `run_guarded(input, on_cancel)` hands what was done to `on_cancel` as a `Rollback` instead (`steps()` names them, `run()` compensates): spawn it, or log it. The step that was running when the future was dropped is not compensated, because nobody knows how far it got.
 
 ## Without the standard library
 

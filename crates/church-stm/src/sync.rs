@@ -32,6 +32,20 @@ pub(crate) use core::sync::atomic::AtomicU64;
 pub(crate) struct AtomicU64(Mutex<u64>);
 
 #[cfg(all(not(loom), not(target_has_atomic = "64")))]
+impl core::fmt::Debug for AtomicU64 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.load(Ordering::Relaxed), f)
+    }
+}
+
+#[cfg(all(not(loom), not(target_has_atomic = "64")))]
+impl Default for AtomicU64 {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+#[cfg(all(not(loom), not(target_has_atomic = "64")))]
 impl AtomicU64 {
     pub(crate) const fn new(v: u64) -> Self {
         Self(Mutex::new(v))

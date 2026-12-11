@@ -99,6 +99,10 @@ pub struct NodeConfig {
     /// Where messages are written down until they are delivered, so that a node that stops and starts again still sends them ([`Node::recover`]). Applies to
     /// [`Remote::send`] and [`Remote::send_confirmed`]; questions and answers are not kept (whoever asked is gone with the node).
     pub journal: Option<Arc<dyn Journal>>,
+    /// Where the receiver's memory of which messages it has seen is kept, so that a message acknowledged before a restart is not handed over again when its sender
+    /// sends it once more ([`DedupeStore`](crate::DedupeStore)). Saved **before** the acknowledgement is sent. Off by default; see the module [`dedupe`](crate::DedupeStore) for what
+    /// it narrows and what it cannot remove.
+    pub dedupe_store: Option<Arc<dyn crate::DedupeStore>>,
 }
 
 impl std::fmt::Debug for NodeConfig {
@@ -111,6 +115,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("accept_from", &self.accept_from)
             .field("ordered", &self.ordered)
             .field("journal", &self.journal.is_some())
+            .field("dedupe_store", &self.dedupe_store.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -143,6 +148,7 @@ impl Default for NodeConfig {
             accept_from: None,
             ordered: false,
             journal: None,
+            dedupe_store: None,
         }
     }
 }
@@ -171,6 +177,8 @@ pub struct NodeStats {
     pub stale: u64,
     /// Writes to the journal that failed (a message that could not be crossed out may be sent again after a restart).
     pub journal_errors: u64,
+    /// Times the receiver's memory ([`NodeConfig::dedupe_store`]) could not be read, taken back or saved.
+    pub dedupe_errors: u64,
     /// Frames dropped by a limit: too large, from a node not in [`NodeConfig::accept_from`], or from one sender more than [`NodeConfig::max_senders`].
     pub refused: u64,
     /// Messages that arrived but did not decode (acknowledged and dropped).
@@ -187,6 +195,7 @@ pub struct NodeStats {
 #[derive(Default)]
 struct Counters {
     journal_errors: AtomicU64,
+    dedupe_errors: AtomicU64,
     transport_errors: AtomicU64,
 }
 
@@ -211,6 +220,9 @@ type Route = Arc<dyn Fn(&NodeId, &[u8]) -> Delivery + Send + Sync>;
 const REPLY_ROUTE: &str = "\u{0}reply";
 /// Every node accepts and acknowledges what is sent to this name and does nothing with it: what a [`Monitor`](crate::Monitor) sends to know a node is there.
 pub(crate) const PING_ROUTE: &str = "\u{0}ping";
+/// What follows an actor's name for the route of questions that carry a deadline ([`Asker::ask_by`]). A node that does not know it has no such route: such a question is
+/// not acknowledged and the asker gives up at its deadline, rather than the question being read wrongly.
+const BY: &str = "\u{0}by";
 
 /// The bytes before a question and before its answer: the asker's session and the question's number.
 const TOKEN: usize = 16;
@@ -224,6 +236,8 @@ enum Answered {
     NoReply,
     /// The node refused the question.
     Denied,
+    /// The question arrived with no time left.
+    Expired,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -346,7 +360,20 @@ impl<T: Transport> Node<T> {
     pub fn new(id: NodeId, transport: T, config: NodeConfig) -> Self {
         let room = Arc::new(Semaphore::new(config.max_outstanding.max(1)));
         let session = new_session();
-        let core = Core::new(id.clone(), session, config.core_config());
+        let mut core = Core::new(id.clone(), session, config.core_config());
+        let counters = Counters::default();
+        if let Some(store) = &config.dedupe_store {
+            // what an earlier life of this node had seen: taken back before the first frame
+            match store.load() {
+                Ok(Some(bytes)) => {
+                    if core.import_dedupe(&bytes).is_err() {
+                        bump(&counters.dedupe_errors);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => bump(&counters.dedupe_errors),
+            }
+        }
         Self {
             inner: Arc::new(Inner {
                 id,
@@ -365,7 +392,7 @@ impl<T: Transport> Node<T> {
                 routes: TMap::new(),
                 asks: TMap::new(),
                 next_ask: AtomicU64::new(1),
-                counters: Counters::default(),
+                counters,
             }),
         }
     }
@@ -394,6 +421,7 @@ impl<T: Transport> Node<T> {
             stale: core.stale,
             refused: core.refused,
             journal_errors: get(&own.journal_errors),
+            dedupe_errors: get(&own.dedupe_errors),
             undecodable: core.undecodable,
             denied: core.denied,
             bad_frames: core.bad_frames,
@@ -483,62 +511,100 @@ impl<T: Transport> Node<T> {
         Q: Send + 'static,
         R: Send + 'static,
     {
-        let addr = addr.clone();
-        let answer = Arc::new(answer);
-        // weak: the route lives inside the node, and must not keep it alive
+        let (addr, question, answer) = (addr.clone(), Arc::new(question), Arc::new(answer));
+        let (allow, make) = (Arc::new(allow), Arc::new(make));
+        // weak: the routes live inside the node, and must not keep it alive
         let node: Weak<Inner<T>> = Arc::downgrade(&self.inner);
-        let route: Route = Arc::new(move |from: &NodeId, bytes: &[u8]| {
-            // the asker's token (its session and the question's number) is sent back as it came
-            let Some((id, body)) = bytes.split_first_chunk::<TOKEN>() else {
-                return Delivery::Undecodable;
-            };
-            let Ok(q) = question.decode(body) else {
-                return Delivery::Undecodable;
-            };
-            if !allow(from, &q) {
-                // told at once, so the asker need not wait out its time
-                let (node, from, id) = (node.clone(), from.clone(), *id);
+        // one route for questions as they have always been, one for questions that carry the time the asker has left: `name` and `name` + BY
+        for by in [false, true] {
+            let (addr, question, answer, allow, make, node) = (
+                addr.clone(),
+                Arc::clone(&question),
+                Arc::clone(&answer),
+                Arc::clone(&allow),
+                Arc::clone(&make),
+                node.clone(),
+            );
+            let route: Route = Arc::new(move |from: &NodeId, bytes: &[u8]| {
+                // the asker's token (its session and the question's number) is sent back as it came
+                let Some((id, body)) = bytes.split_first_chunk::<TOKEN>() else {
+                    return Delivery::Undecodable;
+                };
+                // a question with a deadline has the time left, in milliseconds, before the question
+                let (deadline, body) = if by {
+                    let Some((ms, rest)) = body.split_first_chunk::<4>() else {
+                        return Delivery::Undecodable;
+                    };
+                    let ms = u32::from_le_bytes(*ms);
+                    (
+                        Some(tokio::time::Instant::now() + Duration::from_millis(u64::from(ms))),
+                        rest,
+                    )
+                } else {
+                    (None, body)
+                };
+                let Ok(q) = question.decode(body) else {
+                    return Delivery::Undecodable;
+                };
+                let reply_code = |code: u8| {
+                    // told at once, so the asker need not wait out its time
+                    let (node, from, id) = (node.clone(), from.clone(), *id);
+                    tokio::spawn(async move {
+                        let mut payload = id.to_vec();
+                        payload.push(code);
+                        if let Some(inner) = node.upgrade() {
+                            let _ = Node { inner }
+                                .post(&from, REPLY_ROUTE, payload, Keep::No)
+                                .await;
+                        }
+                    });
+                };
+                if deadline.is_some_and(|d| d <= tokio::time::Instant::now()) {
+                    // no time left: the actor never sees it (what it would do is of no use to anyone)
+                    reply_code(3);
+                    return Delivery::Denied;
+                }
+                if !allow(from, &q) {
+                    reply_code(2);
+                    return Delivery::Denied;
+                }
+                let (reply, answered) = Reply::channel_by(deadline);
+                match addr.try_send(make(q, reply)) {
+                    Ok(()) => {}
+                    Err(SendError::Full(_)) => return Delivery::Full,
+                    Err(SendError::Closed(_)) => return Delivery::Closed,
+                }
+                let (node, answer, from, id) =
+                    (node.clone(), Arc::clone(&answer), from.clone(), *id);
                 tokio::spawn(async move {
                     let mut payload = id.to_vec();
-                    payload.push(2);
+                    match answered.await {
+                        Ok(r) => {
+                            payload.push(1);
+                            payload.extend(answer.encode(&r));
+                        }
+                        // the actor dropped the reply (or crashed): say so, the asker need not wait out its time
+                        Err(_) => payload.push(0),
+                    }
                     if let Some(inner) = node.upgrade() {
                         let _ = Node { inner }
                             .post(&from, REPLY_ROUTE, payload, Keep::No)
                             .await;
                     }
                 });
-                return Delivery::Denied;
-            }
-            let (reply, answered) = Reply::channel();
-            match addr.try_send(make(q, reply)) {
-                Ok(()) => {}
-                Err(SendError::Full(_)) => return Delivery::Full,
-                Err(SendError::Closed(_)) => return Delivery::Closed,
-            }
-            let (node, answer, from, id) = (node.clone(), Arc::clone(&answer), from.clone(), *id);
-            tokio::spawn(async move {
-                let mut payload = id.to_vec();
-                match answered.await {
-                    Ok(r) => {
-                        payload.push(1);
-                        payload.extend(answer.encode(&r));
-                    }
-                    // the actor dropped the reply (or crashed): say so, the asker need not wait out its time
-                    Err(_) => payload.push(0),
-                }
-                if let Some(inner) = node.upgrade() {
-                    let _ = Node { inner }
-                        .post(&from, REPLY_ROUTE, payload, Keep::No)
-                        .await;
-                }
+                Delivery::Delivered
             });
-            Delivery::Delivered
-        });
-        atomically_blocking(|tx| {
-            self.inner
-                .routes
-                .insert(tx, name.to_string(), Arc::clone(&route))
-        });
+            let route_name = if by {
+                format!("{name}{BY}")
+            } else {
+                name.to_string()
+            };
+            atomically_blocking(|tx| {
+                self.inner
+                    .routes
+                    .insert(tx, route_name.clone(), Arc::clone(&route))
+            });
+        }
     }
 
     /// A way to ask actor `actor` of node `peer` (exposed there with [`expose_ask`](Self::expose_ask)): questions are encoded with `question`, answers decoded with `answer`.
@@ -751,6 +817,7 @@ impl<T: Transport> Node<T> {
         let answer = match rest.split_first() {
             Some((1, body)) => Answered::Reply(Arc::from(body)),
             Some((2, _)) => Answered::Denied,
+            Some((3, _)) => Answered::Expired,
             _ => Answered::NoReply,
         };
         let waiting = atomically_blocking(|tx| {
@@ -801,12 +868,24 @@ impl<T: Transport> Node<T> {
     }
 
     async fn on_frame(&self, from: &NodeId, bytes: &[u8]) {
-        {
+        let remembered = {
             // frames are handled one at a time (by the receiving task), and the core's handlers run inside it: they must not call back into the node's sending
             let mut shared = locked(&self.inner.shared);
             shared
                 .core
                 .on_frame(self.now_ms(), from, bytes, &mut RouteInbox { node: self });
+            self.inner
+                .config
+                .dedupe_store
+                .as_ref()
+                .and_then(|_| shared.core.take_dedupe_if_changed())
+        };
+        // record, then acknowledge: what changed is saved before the acknowledgements that are in the core go on the wire (in the flush below). A save that fails is
+        // counted and the acknowledgements go anyway: a duplicate after a restart is the worse case, not a message that is never acknowledged.
+        if let (Some(store), Some(bytes)) = (&self.inner.config.dedupe_store, remembered)
+            && store.save(&bytes).is_err()
+        {
+            bump(&self.inner.counters.dedupe_errors);
         }
         // acknowledgements for what arrived, and the outcome of what was acknowledged
         self.flush().await;
@@ -959,6 +1038,8 @@ pub enum RemoteAskError {
     Undecodable(CodecError),
     /// The node asked refused the question: the authorizer of the exposed name ([`Node::expose_ask_if`]) said this node may not ask it.
     Denied,
+    /// The question reached the node with no time left of the deadline it carried ([`Asker::ask_by`]): it was not given to the actor.
+    Expired,
 }
 
 impl std::fmt::Display for RemoteAskError {
@@ -969,6 +1050,7 @@ impl std::fmt::Display for RemoteAskError {
             Self::NoReply => f.write_str("the actor did not answer"),
             Self::TimedOut => f.write_str("no answer in time"),
             Self::Denied => f.write_str("the question was refused"),
+            Self::Expired => f.write_str("the question arrived with no time left"),
             Self::Undecodable(e) => write!(f, "the answer: {e}"),
         }
     }
@@ -1019,12 +1101,45 @@ impl<T: Transport> Drop for Forget<'_, T> {
 }
 
 impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
+    /// The node this asks.
+    #[must_use]
+    pub fn peer(&self) -> &NodeId {
+        &self.peer
+    }
+
     /// Ask `question` and wait up to `wait` for the answer. The question is delivered like any message (resent until acknowledged, asked once); so is the answer.
     ///
     /// # Errors
     ///
     /// A [`RemoteAskError`]: see its variants.
     pub async fn ask(&self, question: &Q, wait: Duration) -> Result<R, RemoteAskError> {
+        self.ask_inner(question, wait, false).await
+    }
+
+    /// [`ask`](Self::ask), but with a **deadline** that goes with the question: the node asked is told how much time is left, never gives the question to its actor when
+    /// none is (it answers [`RemoteAskError::Expired`] at once), and its actor can read the deadline ([`Reply::deadline`]) and ask **by the same deadline** whatever it needs
+    /// from others to answer, so a chain of nodes shares one budget instead of each adding its own timeout. The time in transit is not subtracted: the node asked counts
+    /// from the moment the question reaches it, so it may use a little more than is left here.
+    ///
+    /// Needs the node asked to have this feature (it exposes the question under a second name, `name` + `"\0by"`): one that does not is not acknowledging, and this gives up
+    /// at the deadline.
+    ///
+    /// # Errors
+    ///
+    /// A [`RemoteAskError`]: [`Expired`](RemoteAskError::Expired) when `deadline` has already passed, or the node asked says so; otherwise as [`ask`](Self::ask).
+    pub async fn ask_by(
+        &self,
+        question: &Q,
+        deadline: tokio::time::Instant,
+    ) -> Result<R, RemoteAskError> {
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if wait.is_zero() {
+            return Err(RemoteAskError::Expired);
+        }
+        self.ask_inner(question, wait, true).await
+    }
+
+    async fn ask_inner(&self, question: &Q, wait: Duration, by: bool) -> Result<R, RemoteAskError> {
         let inner = &self.node.inner;
         let id = inner.next_ask.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, mut answer_rx) = watch::channel(Answered::Waiting);
@@ -1040,11 +1155,24 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
         };
         let mut payload = inner.session.to_le_bytes().to_vec();
         payload.extend(id.to_le_bytes());
+        if by {
+            // the time left, in milliseconds, that the node asked counts from the moment this reaches it
+            payload.extend(
+                u32::try_from(wait.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
+        }
         payload.extend(self.question.encode(question));
+        let actor = if by {
+            format!("{}{BY}", self.actor)
+        } else {
+            self.actor.clone()
+        };
         let answered = async {
             let mut delivery = self
                 .node
-                .post(&self.peer, &self.actor, payload, Keep::No)
+                .post(&self.peer, &actor, payload, Keep::No)
                 .await
                 .map_err(|_| RemoteAskError::Closed)?;
             let mut delivering = true;
@@ -1054,6 +1182,7 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
                     Answered::Reply(bytes) => return Ok(bytes),
                     Answered::NoReply => return Err(RemoteAskError::NoReply),
                     Answered::Denied => return Err(RemoteAskError::Denied),
+                    Answered::Expired => return Err(RemoteAskError::Expired),
                     Answered::Waiting => {}
                 }
                 tokio::select! {

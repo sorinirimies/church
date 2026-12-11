@@ -203,18 +203,43 @@ impl std::error::Error for AskError {}
 
 /// The way to answer an [`Addr::ask`]: put one in the message and call [`send`](Reply::send).
 #[derive(Debug)]
-pub struct Reply<R>(oneshot::Sender<R>);
+pub struct Reply<R> {
+    tx: oneshot::Sender<R>,
+    deadline: Option<tokio::time::Instant>,
+}
 
 impl<R> Reply<R> {
     /// A reply and the place its answer arrives.
     pub(crate) fn channel() -> (Self, oneshot::Receiver<R>) {
+        Self::channel_by(None)
+    }
+
+    /// A reply for a question that must be answered by `deadline`.
+    pub(crate) fn channel_by(
+        deadline: Option<tokio::time::Instant>,
+    ) -> (Self, oneshot::Receiver<R>) {
         let (tx, rx) = oneshot::channel();
-        (Self(tx), rx)
+        (Self { tx, deadline }, rx)
     }
 
     /// Answer. `false` when the asker is no longer waiting.
     pub fn send(self, value: R) -> bool {
-        self.0.send(value).is_ok()
+        self.tx.send(value).is_ok()
+    }
+
+    /// When the asker stops waiting, for a question that came with a deadline ([`Asker::ask_by`](crate::Asker::ask_by)): an answer after it is of no use, and what the
+    /// actor asks of others on the way to answering should be asked **by this time** too (`ask_by(.., reply.deadline())`), not with a fresh timeout of its own. `None` for
+    /// a question without one.
+    #[must_use]
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    /// The time left until [`deadline`](Self::deadline), now; zero when it has passed. `None` when there is no deadline.
+    #[must_use]
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
     }
 }
 

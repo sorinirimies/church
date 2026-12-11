@@ -120,3 +120,54 @@ fn a_codec_from_two_functions_works_both_ways_and_reports_bad_bytes() {
     assert!(err.to_string().contains("2 bytes, not 4"));
     assert!(format!("{codec:?}").contains("FnCodec"));
 }
+
+#[test]
+fn a_node_named_from_a_fingerprint_has_a_short_fixed_name_the_same_every_time_and_a_different_one_for_a_different_fingerprint()
+ {
+    use church_actor::NodeId;
+    let fp: Vec<u8> = (0..32).collect();
+    let id = NodeId::from_fingerprint(&fp);
+    assert_eq!(id.as_str().len(), 26, "128 bits in base 32");
+    assert!(
+        id.as_str()
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    );
+    assert_eq!(id, NodeId::from_fingerprint(&fp), "the same every time");
+    let mut other = fp.clone();
+    other[15] ^= 1;
+    assert_ne!(
+        id,
+        NodeId::from_fingerprint(&other),
+        "the last byte that counts changes the name"
+    );
+    // only the first 16 bytes count: the rest of a 32-byte fingerprint is not part of the name
+    let mut tail = fp;
+    tail[31] ^= 0xFF;
+    assert_eq!(id, NodeId::from_fingerprint(&tail));
+    // the same as RFC 4648 base 32 of the first 16 bytes (checked against Python base64.b32encode), lower-case, without padding
+    assert_eq!(id.as_str(), "aaaqeayeaudaocajbifqydiob4");
+    // shorter input is still a name, and an empty one is the empty name
+    assert_eq!(NodeId::from_fingerprint(&[0xFF]).as_str(), "74");
+    assert_eq!(NodeId::from_fingerprint(&[]).as_str(), "");
+}
+
+#[test]
+fn the_cost_of_a_long_node_name_is_in_the_datagram_header_and_not_in_the_frame() {
+    use church_actor::{Frame, NodeId};
+    // a frame is the same size whoever sends it: it does not carry its sender
+    let frame = Frame::data(1, 1, "sink", vec![0; 10]).encode();
+    assert_eq!(frame.len(), 1 + 1 + 1 + 8 + 8 + 8 + 2 + 4 + 10);
+    // a UDP datagram has the sender's name before the frame: 1 length byte and the name
+    let (short, long, binary_equivalent) = (
+        NodeId::new("a").as_str().len(),
+        NodeId::from_fingerprint(&[7; 16]).as_str().len(),
+        16,
+    );
+    assert_eq!((1 + short, 1 + long, 1 + binary_equivalent), (2, 27, 17));
+    assert_eq!(
+        long - binary_equivalent,
+        10,
+        "ten bytes a datagram against a 16-byte binary id, of about 80 for the frame and its seal"
+    );
+}

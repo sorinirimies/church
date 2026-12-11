@@ -213,6 +213,74 @@ impl<I: 'static> Schedule<I> {
         })
     }
 
+    /// **Full jitter**: each delay becomes a random time between 0 and itself. The widest spread (a retry may come at once), which is what separates a crowd of clients
+    /// that failed together best. Different every run; [`full_jittered_seeded`](Self::full_jittered_seeded) repeats.
+    #[must_use]
+    pub fn full_jittered(self) -> Self {
+        self.spread_with(0.0, None)
+    }
+
+    /// [`full_jittered`](Self::full_jittered) with a fixed seed.
+    #[must_use]
+    pub fn full_jittered_seeded(self, seed: u64) -> Self {
+        self.spread_with(0.0, Some(seed))
+    }
+
+    /// **Equal jitter**: each delay becomes half of itself plus a random time up to the other half. Never shorter than half the backoff, never longer than all of it.
+    #[must_use]
+    pub fn equal_jittered(self) -> Self {
+        self.spread_with(0.5, None)
+    }
+
+    /// [`equal_jittered`](Self::equal_jittered) with a fixed seed.
+    #[must_use]
+    pub fn equal_jittered_seeded(self, seed: u64) -> Self {
+        self.spread_with(0.5, Some(seed))
+    }
+
+    /// Each delay is `keep` of itself plus a random part of the rest: `keep` 0 is full jitter, 0.5 equal jitter, 1 none.
+    fn spread_with(self, keep: f64, seed: Option<u64>) -> Self {
+        let keep = if keep.is_finite() {
+            keep.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self::from_fn(move || {
+            let mut inner = self.start();
+            let mut rng = seed.map_or_else(Rng::from_entropy, Rng::seeded);
+            Box::new(move |i| inner(i).map(|d| stretched(d, keep + rng.next_f64() * (1.0 - keep))))
+        })
+    }
+
+    /// **Decorrelated jitter** (the AWS "exponential backoff and jitter" variant): each delay is a random time between `base` and three times the one before it, never
+    /// above `cap`. Delays grow like a backoff but do not follow a fixed curve, so clients that failed together drift apart. It stands alone: it does not take
+    /// another schedule's delays (stop it with [`take`](Self::take)). Different every run; [`decorrelated_seeded`](Self::decorrelated_seeded) repeats.
+    #[must_use]
+    pub fn decorrelated(base: Duration, cap: Duration) -> Self {
+        Self::decorrelated_with(base, cap, None)
+    }
+
+    /// [`decorrelated`](Self::decorrelated) with a fixed seed.
+    #[must_use]
+    pub fn decorrelated_seeded(base: Duration, cap: Duration, seed: u64) -> Self {
+        Self::decorrelated_with(base, cap, Some(seed))
+    }
+
+    fn decorrelated_with(base: Duration, cap: Duration, seed: Option<u64>) -> Self {
+        let cap = cap.max(base);
+        Self::from_fn(move || {
+            let mut rng = seed.map_or_else(Rng::from_entropy, Rng::seeded);
+            let mut previous = base;
+            Box::new(move |_| {
+                let high = previous.saturating_mul(3).min(cap);
+                // between base and three times the last, then capped
+                let next = base + stretched(high.saturating_sub(base), rng.next_f64());
+                previous = next;
+                Some(next.min(cap))
+            })
+        })
+    }
+
     /// No delay longer than `max`.
     #[must_use]
     pub fn capped(self, max: Duration) -> Self {

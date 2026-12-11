@@ -177,6 +177,28 @@ impl Retry {
         self.run(op, |e| retry_this(e)).await
     }
 
+    /// [`execute`](Policy::execute) under a [`Deadline`](church_clock::Deadline): no attempt is started after it, each attempt is dropped when it runs out, and a retry
+    /// that would begin only after the deadline is not waited for: the last failure is returned at once (a caller that has given up is not kept waiting for a retry that could
+    /// not help). With no time left at all the call is not made ([`Rejected::TimedOut`]).
+    ///
+    /// # Errors
+    ///
+    /// The operation's last failure, [`Rejected::TimedOut`] when the deadline ended it, or a refusal from a policy further in.
+    pub async fn execute_by<T, E, F, Fut>(
+        &self,
+        deadline: church_clock::Deadline,
+        clock: &crate::clock::SharedClock,
+        op: F,
+    ) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send,
+        E: Send + Sync,
+    {
+        self.run_by(op, |_| true, Some((deadline, clock))).await
+    }
+
     async fn run<T, E, F, Fut>(
         &self,
         op: F,
@@ -188,9 +210,36 @@ impl Retry {
         T: Send,
         E: Send + Sync,
     {
+        self.run_by(op, retry_this, None).await
+    }
+
+    async fn run_by<T, E, F, Fut>(
+        &self,
+        op: F,
+        retry_this: impl Fn(&E) -> bool + Send + Sync,
+        by: Option<(church_clock::Deadline, &crate::clock::SharedClock)>,
+    ) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send,
+        E: Send + Sync,
+    {
         let mut step = self.schedule.start();
         loop {
-            match op().await {
+            let attempt = match by {
+                None => op().await,
+                Some((deadline, clock)) => {
+                    let left = deadline.remaining(&**clock);
+                    if left.is_zero() {
+                        return Err(Rejected::TimedOut);
+                    }
+                    crate::runtime::timeout(left, op())
+                        .await
+                        .unwrap_or(Err(Rejected::TimedOut))
+                }
+            };
+            match attempt {
                 Ok(v) => {
                     if let Some(b) = &self.budget {
                         b.record_success();
@@ -202,6 +251,12 @@ impl Retry {
                     let Some(delay) = step(&()) else {
                         return Err(e);
                     };
+                    // a retry that would begin after the deadline is not waited for
+                    if let Some((deadline, clock)) = by
+                        && deadline.remaining(&**clock) <= delay
+                    {
+                        return Err(e);
+                    }
                     if let Some(b) = &self.budget
                         && !b.try_withdraw()
                     {

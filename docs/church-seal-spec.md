@@ -202,6 +202,31 @@ Defaults: `max_skipped` 256, `max_jump` 65 536.
 - A frame for **unknown keys** MAY be answered with a hello (so a restarted peer is reached again). This costs a reply of about 3.4 kB to a few hundred bytes of input, so on an open endpoint it is **off** (`Settings::exposed()`): a forged source address could aim that reply at someone else. A peer that holds keys the other dropped then retries into silence; the sender notices by **sending and hearing nothing for `silent_rekey_ms`** and starts new keys itself.
 - A hello costs key agreement (about 300 µs). Hellos are checked in this order, cheapest first: **a known name; the tag; the number against the highest taken**; only then is a **budget** of at most `max_hellos_per_window` per `hello_window_ms` (all peers together) spent, and over it a hello is refused unread **without being marked taken**, so the peer's next try is looked at. A flood of forged hellos therefore uses none of the budget and cannot lock a real peer out.
 
+## 6A. Resumption (optional extension)
+
+Off unless `Settings::resume` is on; additive to version 2 (a peer that does not know the frames ignores them, and the full handshake is what happens when resuming cannot). It gives two peers that had keys **new** keys from a secret they both kept, in two frames of 33 and 49 bytes and the usual 25-byte confirm, instead of the 9 kB handshake: for devices that sleep and for restarts.
+
+**The root.** Every set of keys made by the handshake also gets a 32-byte `root` = `key("resumption")` of the key schedule of 5.2. When keys are **proven** (a data frame under them opened) the peer keeps the roots of them and of any set made as recently (two peers that resume at once each prove a different one), at most 4, newest first, and discards every older root. The roots are **secret**: whoever holds one can resume as that peer, as whoever holds the identity can. They are exported (`export_sessions`) separately from the hello numbers (`export_state`, not secret) and a store must keep them as it keeps secrets.
+
+```
+ REQ  (A -> B)   0x04 | rid (8) | n (8, u64le) | tag (16)                         33 bytes
+ ACK  (B -> A)   0x05 | rid (8) | n (8) | nonce_b (16) | tag (16)                  49 bytes
+ then            CONFIRM under the new keys (4.3), from A                         25 bytes
+```
+
+- `rid = HMAC-SHA256(root, "resume id")[..8]`: which root.
+- `n` is a hello number of A's (it must be above every one B has taken from A, and B records it): a recorded REQ is refused before any key is made.
+- `nonce_b` is 16 fresh random bytes from B.
+- `tag_key = HMAC-SHA256(root, "resume tag")`. The REQ tag is `tag(tag_key, REQ-bytes || names(A, B))`; the ACK tag is `tag(tag_key, ACK-bytes || names(B, A))` (names as in section 2, the sender first).
+
+**Keys.** Both sides compute `prk = HKDF-Extract(salt "church-seal v2 resume", ikm = root || n || nonce_b)` and, with the context `names(first, second) || rid` (first and second as in 5.2), the same labelled outputs as 5.2 (`first to second`, `second to first`, `key id`, `header`) and a **new root** (`resumption`). B makes its keys when it answers; A when the ACK arrives (A then knows B has them: A may seal at once, and its CONFIRM tells B). The new keys are **not** in use until a data frame under them opens, as for any keys (5.3).
+
+**A peer that cannot resume.** A sends a REQ when it has no keys and holds a root, instead of a hello. B, if it holds no root named by `rid`, answers with a hello (the full handshake) when it answers unknown keys, and says nothing otherwise (an exposed peer: a 3.4 kB answer to a 33-byte request is what it refuses to give). A that gets no ACK sends another REQ (a new `n`, and the next root if it holds several), and after `resume_attempts` (3) unanswered drops its roots and falls back to the hello.
+
+**Forward secrecy.** The root of a resumed session is new, and the old root is discarded once the new keys are proven: a root stolen at one time does not open sessions resumed before it, and a copy of a root taken before a resumption cannot start another one after it (tested). What a stolen root does give is the **next** resumption (it can be the peer), exactly as a stolen identity can; and the resumed chains start fresh, but nothing here makes a resumption as strong as a full handshake against someone who has the root: the full handshake needs both ML-KEM secrets of the identity, a resumption needs only the root. Use it where that trade is wanted.
+
+**Not claimed.** Like the rest of this document it has had no review. The REQ/ACK pair has no formal model; its replay protection (the hello numbers) and its key separation (HKDF with `n` and `nonce_b`, the names and `rid` in the context) are the author's reasoning.
+
 ## 7. Test vectors
 
 `crates/church-seal/tests/vectors.json`. Inputs:
@@ -230,6 +255,8 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 ## 9. Reasoning, and what is not claimed
 
 **Why a hybrid.** The session keys are an HKDF over the X25519 agreement of the static keys, the ML-KEM secret to the static identity, an ephemeral X25519 agreement, and the ML-KEM secrets of both answers. Breaking the session keys needs all of the classical and the post-quantum secrets of a kind: a quantum computer that breaks X25519 still faces ML-KEM, and a flaw found in ML-KEM still faces X25519.
+
+**Post-quantum authentication, and what is not.** The hello tag (4.2) comes from the X25519 agreement of the static keys and the pre-shared key, so against someone who can break X25519 (and so recover a peer's static X25519 secret) the tag is **forged easily**: a forged hello is accepted and answered, and costs the receiver key agreement. That is a denial-of-service exposure, bounded by the budget of 6.3, and a pre-shared key (which is not quantum-exposed) removes it. It is **not** an authentication break: the session keys (5.2) also need the ML-KEM secret of the peer's identity (the secret in the peer's `ct_id` is only known to someone who can decapsulate it, and the answer to the peer's offer is made to the peer's identity key too), which the attacker does not have, so it never gets working keys and nothing it seals opens (tested: `someone_with_the_classical_secret_of_a_peer_forges_hellos_but_never_gets_working_keys`). A post-quantum tag for the hello would need a secret both sides already share, which is what a pre-shared key is; deriving one from a KEM would cost a round trip, and the key schedule already provides the authentication.
 
 **Authentication** comes from the static identities: only a holder of the peer's **two** secret keys can decapsulate `ct_id` (so only it can derive `s_id`), and only the pair can make a hello tag (it needs `agreed`). Possession is also provable alone: `PublicIdentity::challenge` and `Identity::prove` give a challenge only the holder of both secrets can answer.
 

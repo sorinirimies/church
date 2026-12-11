@@ -28,6 +28,7 @@
 mod actor;
 #[cfg(feature = "auth")]
 mod auth;
+mod dedupe;
 pub mod delivery;
 mod durable;
 mod journal;
@@ -35,6 +36,7 @@ mod monitor;
 #[cfg(feature = "mqtt")]
 mod mqtt;
 pub mod node;
+mod pool;
 #[cfg(feature = "secure")]
 mod secure;
 mod transport;
@@ -49,7 +51,11 @@ pub use actor::{
 #[cfg(feature = "auth")]
 pub use auth::Authenticated;
 #[cfg(feature = "secure")]
-pub use church_seal::{Channel, Identity, PublicIdentity, Settings as SealSettings};
+pub use church_seal::FileStateStore;
+#[cfg(feature = "secure")]
+pub use church_seal::{Channel, Identity, PublicIdentity, Settings as SealSettings, StateStore};
+pub use dedupe::{DedupeStore, FileDedupeStore};
+pub use delivery::DedupeError;
 pub use durable::{DurableMap, Persist, Recovery};
 pub use journal::{Entry, FileJournal, Journal};
 pub use monitor::{Monitor, MonitorConfig, PeerState};
@@ -63,11 +69,12 @@ pub use node::{
     Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteAskError,
     RemoteError, Undelivered, UndeliveredHook,
 };
+pub use pool::{Failover, FailoverError, Pick, Pool, RemotePool};
 #[cfg(feature = "secure")]
 pub use secure::Sealed;
 pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
 pub use udp::{SegmentError, Segmented, UdpError, UdpTransport};
-pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId};
+pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId, Versioned};
 
 /// The README's examples are compiled and run with the doc tests, so they cannot go stale.
 #[cfg(doctest)]

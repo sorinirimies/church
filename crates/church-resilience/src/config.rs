@@ -453,6 +453,90 @@ impl ResilienceConfig {
         Self::from_toml(&text)
     }
 
+    /// Build the patterns for `self` **from those of `previous`** (built for `previous_config`): a pattern whose settings did not change is the same instance, with its
+    /// state, and only what was added or changed is built new. What a reload does; see [`Reload`] for the report.
+    #[must_use]
+    pub fn build_from(
+        &self,
+        previous_config: &Self,
+        previous: &ResilienceInstances,
+    ) -> (ResilienceInstances, Reload) {
+        let mut r = Reload::default();
+        let instances = ResilienceInstances {
+            circuit_breakers: merged(
+                "circuit_breakers",
+                &previous_config.circuit_breakers,
+                &previous.circuit_breakers,
+                &self.circuit_breakers,
+                |s| CircuitBreaker::new(s.to_config(), system_clock()),
+                &mut r,
+            ),
+            bulkheads: merged(
+                "bulkheads",
+                &previous_config.bulkheads,
+                &previous.bulkheads,
+                &self.bulkheads,
+                |s| Bulkhead::new(s.to_config()),
+                &mut r,
+            ),
+            rate_limiters: merged(
+                "rate_limiters",
+                &previous_config.rate_limiters,
+                &previous.rate_limiters,
+                &self.rate_limiters,
+                |s| {
+                    if s.wait {
+                        RateLimiter::waiting(s.to_config(), system_clock())
+                    } else {
+                        RateLimiter::refusing(s.to_config(), system_clock())
+                    }
+                },
+                &mut r,
+            ),
+            time_limiters: merged(
+                "time_limiters",
+                &previous_config.time_limiters,
+                &previous.time_limiters,
+                &self.time_limiters,
+                |s| TimeLimiter::new(s.timeout),
+                &mut r,
+            ),
+            sliding_window_circuit_breakers: merged(
+                "sliding_window_circuit_breakers",
+                &previous_config.sliding_window_circuit_breakers,
+                &previous.sliding_window_circuit_breakers,
+                &self.sliding_window_circuit_breakers,
+                |s| SlidingWindowCircuitBreaker::new(s.to_config(), system_clock()),
+                &mut r,
+            ),
+            adaptive_limiters: merged(
+                "adaptive_limiters",
+                &previous_config.adaptive_limiters,
+                &previous.adaptive_limiters,
+                &self.adaptive_limiters,
+                |s| AdaptiveLimiter::new(s.to_config(), system_clock()),
+                &mut r,
+            ),
+            retries: merged(
+                "retries",
+                &previous_config.retries,
+                &previous.retries,
+                &self.retries,
+                |s| Retry::new(s.to_config()),
+                &mut r,
+            ),
+            hedges: merged(
+                "hedges",
+                &previous_config.hedges,
+                &previous.hedges,
+                &self.hedges,
+                |s| Hedge::new(s.to_config()),
+                &mut r,
+            ),
+        };
+        (instances, r)
+    }
+
     /// Build the patterns (on the real clock).
     #[must_use]
     pub fn build(&self) -> ResilienceInstances {
@@ -479,6 +563,63 @@ impl ResilienceConfig {
             hedges: built(&self.hedges, |s| Hedge::new(s.to_config())),
         }
     }
+}
+
+/// What a reload changed, by `kind/name` (for example `circuit_breakers/payments`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reload {
+    /// In the new configuration and not in the old: built new.
+    pub added: Vec<String>,
+    /// In the old and not in the new: dropped (calls already holding one go on with it).
+    pub removed: Vec<String>,
+    /// In both with different settings: built new, so its state (a breaker's failures, a limiter's tokens) starts afresh.
+    pub changed: Vec<String>,
+    /// In both with the same settings: **the same instance as before**, with its state.
+    pub kept: Vec<String>,
+}
+
+impl Reload {
+    /// Whether anything is different from before.
+    #[must_use]
+    pub fn is_change(&self) -> bool {
+        !(self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty())
+    }
+}
+
+/// The patterns of one kind for a new configuration: an instance whose settings did not change is carried over (it keeps its state), the others are built.
+fn merged<S: PartialEq, P: Clone>(
+    kind: &str,
+    old_settings: &BTreeMap<String, S>,
+    old: &BTreeMap<String, P>,
+    new_settings: &BTreeMap<String, S>,
+    make: impl Fn(&S) -> P,
+    report: &mut Reload,
+) -> BTreeMap<String, P> {
+    let mut out = BTreeMap::new();
+    for (name, settings) in new_settings {
+        let label = format!("{kind}/{name}");
+        match (old_settings.get(name), old.get(name)) {
+            (Some(was), Some(instance)) if was == settings => {
+                report.kept.push(label);
+                out.insert(name.clone(), instance.clone());
+            }
+            (Some(_), _) => {
+                report.changed.push(label);
+                out.insert(name.clone(), make(settings));
+            }
+            _ => {
+                report.added.push(label);
+                out.insert(name.clone(), make(settings));
+            }
+        }
+    }
+    for name in old_settings
+        .keys()
+        .filter(|n| !new_settings.contains_key(*n))
+    {
+        report.removed.push(format!("{kind}/{name}"));
+    }
+    out
 }
 
 /// The patterns built from a [`ResilienceConfig`], by name. Clones of what it hands out share state with it.

@@ -86,6 +86,12 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+
+mod resume;
+mod state;
+#[cfg(feature = "std")]
+pub use state::FileStateStore;
+pub use state::{StateError, StateStore};
 #[cfg(feature = "std")]
 extern crate std;
 
@@ -124,6 +130,12 @@ const HELLO: u8 = 1;
 const DATA: u8 = 2;
 /// "I have the keys you made with me": sent once a handshake is done on this side, so the other side starts using them.
 const CONFIRM: u8 = 3;
+/// A request to make new keys from a kept root, and its answer: see [`resume`].
+const RESUME_REQ: u8 = 4;
+const RESUME_ACK: u8 = 5;
+/// The sizes of those frames.
+const REQ_LEN: usize = 1 + 8 + 8 + TAG;
+const ACK_LEN: usize = 1 + 8 + 8 + 16 + TAG;
 /// The bytes of a hash that names an offer.
 const HASH: usize = 16;
 /// The bytes that name a pair's keys on the wire.
@@ -170,6 +182,12 @@ pub struct Settings {
     /// that dropped the keys (it restarted, or it is an exposed peer that does not answer frames under keys it does not know) is silent in a way that
     /// looks like a slow network from here; new keys are the way back. 0 is never (the default: a caller that has its own timer need not use it).
     pub silent_rekey_ms: u64,
+    /// Make new keys from a kept secret instead of the full handshake when a peer has no keys and one is held (see the specification, section 6A): two small frames, not 9 kB. Off by
+    /// default. The secret is a key: store [`Channel::export_sessions`] where secrets are stored. A peer that does not know it ignores the frames, and the full
+    /// handshake happens when resuming cannot.
+    pub resume: bool,
+    /// Requests to resume that may go unanswered before the secret is dropped and the full handshake is used (the peer has lost it). Default 3.
+    pub resume_attempts: u32,
 }
 
 impl Default for Settings {
@@ -182,6 +200,8 @@ impl Default for Settings {
             max_hellos_per_window: 0,
             hello_window_ms: 1_000,
             silent_rekey_ms: 0,
+            resume: false,
+            resume_attempts: 3,
         }
     }
 }
@@ -271,6 +291,25 @@ impl Identity {
             dk,
             public,
         }
+    }
+
+    /// A **sub-identity** for `label`: a full identity (both key pairs) made from this one's secret with HKDF-SHA256 (salt `"church-seal v2 derive"`, info the label), so
+    /// that one stored secret gives a separate identity per protocol, device or purpose. The same secret and label always give the same sub-identity; another label gives
+    /// one with nothing in common, and nothing about the parent or a sibling can be worked out from it (HKDF is one way). The sub-identity is trusted by its peers
+    /// like any other: give them `derive(label).public()`, not the parent's.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: 96 bytes is far below what HKDF-SHA256 can give.
+    #[must_use]
+    pub fn derive(&self, label: &str) -> Self {
+        let mut seed = [0u8; 96];
+        Hkdf::<Sha256>::new(Some(b"church-seal v2 derive"), &self.seed)
+            .expand(label.as_bytes(), &mut seed)
+            .expect("96 bytes is within what HKDF-SHA256 can give");
+        let identity = Self::from_secret_bytes(&seed);
+        seed.zeroize();
+        identity
     }
 
     /// The 96 secret bytes, to store where secrets are stored.
@@ -535,10 +574,13 @@ struct Link {
     /// Whether the peer is known to have these keys (it said so, or a frame under them came from it). Only then are messages sealed under them, so the
     /// peer never gets one message under two sets of keys.
     send_ok: bool,
+    /// What a resumption starts from ([`Settings::resume`]): derived with the keys, kept only when the keys are proven.
+    root: [u8; 32],
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.root.zeroize();
         self.header.zeroize();
     }
 }
@@ -636,10 +678,18 @@ struct Peer {
     heard_at: Option<u64>,
     silent_since: Option<u64>,
     rekeyed_at: Option<u64>,
+    /// The roots a resumption may start from, newest first ([`Settings::resume`]).
+    roots: Vec<[u8; 32]>,
+    /// The request for a resumption that is waiting for its answer: its number and the root it was made with, and how many have gone unanswered.
+    resume_pending: Option<(u64, [u8; 32])>,
+    resume_tries: u32,
 }
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        for root in &mut self.roots {
+            root.zeroize();
+        }
         self.agreed.zeroize();
         self.psk.zeroize();
     }
@@ -826,6 +876,7 @@ fn make_link(
         made_ms: now_ms,
         order: 0,
         send_ok: false,
+        root: key(b"resumption")?,
     })
 }
 
@@ -898,6 +949,14 @@ pub struct Channel {
     budget_from_ms: u64,
     budget_used: u32,
     not_sent: u64,
+    /// Hello numbers read from saved state for peers not trusted yet: applied when they are.
+    pending_seen: BTreeMap<String, u64>,
+    /// Roots read from saved sessions for peers not trusted yet.
+    pending_roots: BTreeMap<String, Vec<[u8; 32]>>,
+    /// The sessions last handed out by [`take_sessions_if_changed`](Self::take_sessions_if_changed).
+    last_sessions: Vec<u8>,
+    /// The state last handed out by [`take_state_if_changed`](Self::take_state_if_changed).
+    last_state: Vec<u8>,
 }
 
 /// Never shows a secret.
@@ -951,6 +1010,10 @@ impl Channel {
             budget_from_ms: 0,
             budget_used: 0,
             not_sent: 0,
+            pending_seen: BTreeMap::new(),
+            pending_roots: BTreeMap::new(),
+            last_sessions: Vec::new(),
+            last_state: Vec::new(),
         }
     }
 
@@ -977,6 +1040,58 @@ impl Channel {
         };
         p.hello_seen = Some(p.hello_seen.map_or(n, |seen| seen.max(n)));
         true
+    }
+
+    /// The state worth keeping across a restart as bytes: the highest hello number taken from each peer and this channel's own hello numbering. Not secret (no key is in
+    /// it). See [`StateStore`].
+    #[must_use]
+    pub fn export_state(&self) -> Vec<u8> {
+        let seen: Vec<(&str, u64)> = self
+            .peers
+            .iter()
+            .filter_map(|(name, p)| p.hello_seen.map(|n| (name.as_str(), n)))
+            .chain(
+                self.pending_seen
+                    .iter()
+                    .map(|(name, n)| (name.as_str(), *n)),
+            )
+            .collect();
+        state::encode(self.hello_n, &seen)
+    }
+
+    /// [`export_state`](Self::export_state), but only when it differs from what this was last called with: `None` means there is nothing new to store. Call it after
+    /// each [`open`](Self::open) and [`seal`](Self::seal) and save what it gives.
+    pub fn take_state_if_changed(&mut self) -> Option<Vec<u8>> {
+        let now = self.export_state();
+        if now == self.last_state {
+            return None;
+        }
+        self.last_state.clone_from(&now);
+        Some(now)
+    }
+
+    /// Take back state from [`export_state`](Self::export_state) after a restart: hello numbers from each peer are refused up to what was saved (for a peer not
+    /// trusted yet, as soon as it is), and this channel's own hello numbering starts well above the saved one (it may have made more hellos after the last save).
+    /// Never lowers anything. What is applied is the highest of what the channel has and what was saved.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not state of this version, or are damaged. Nothing is changed then.
+    pub fn import_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let saved = state::decode(bytes)?;
+        self.hello_n = self
+            .hello_n
+            .max(saved.hello_n.saturating_add(state::HELLO_HEADROOM));
+        for (name, n) in saved.seen {
+            match self.peers.get_mut(&name) {
+                Some(p) => p.hello_seen = Some(p.hello_seen.map_or(n, |seen| seen.max(n))),
+                None => {
+                    let e = self.pending_seen.entry(name).or_insert(n);
+                    *e = (*e).max(n);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// This peer's public identity.
@@ -1028,9 +1143,19 @@ impl Channel {
                 heard_at: None,
                 silent_since: None,
                 rekeyed_at: None,
+                roots: Vec::new(),
+                resume_pending: None,
+                resume_tries: 0,
                 next_order: 0,
             },
         );
+        resume::adopt_pending(&mut self.peers, &mut self.pending_roots, peer);
+        // a hello number saved for this peer before it was trusted
+        if let Some(n) = self.pending_seen.remove(peer)
+            && let Some(p) = self.peers.get_mut(peer)
+        {
+            p.hello_seen = Some(n);
+        }
         self.index();
         true
     }
@@ -1091,6 +1216,11 @@ impl Channel {
         p.theirs.clear();
         p.links.clear();
         p.confirmed = None;
+        for root in &mut p.roots {
+            root.zeroize();
+        }
+        p.roots.clear();
+        p.resume_pending = None;
         self.index();
         true
     }
@@ -1189,8 +1319,20 @@ impl Channel {
             return Sealing::default();
         };
         if state.links.is_empty() {
-            // no key yet: say hello
             self.not_sent += 1;
+            // no key yet, but a secret kept from before: ask to resume (33 bytes) instead of the full handshake (9 kB)
+            if self.settings.resume
+                && let Some(request) = self.resume_request(peer)
+            {
+                return Sealing {
+                    frames: vec![request],
+                    sealed: false,
+                };
+            }
+            let Some(state) = self.peers.get_mut(peer) else {
+                return Sealing::default();
+            };
+            // no key yet: say hello
             return Sealing {
                 frames: vec![hello(&self.me, peer, state, next_hello(&mut self.hello_n))],
                 sealed: false,
@@ -1249,6 +1391,8 @@ impl Channel {
             }),
             Some(&DATA) => Some(self.take_data(peer, frame, now_ms)),
             Some(&CONFIRM) => self.take_confirm(peer, frame).then(Opened::default),
+            Some(&RESUME_REQ) => self.take_resume_req(peer, frame, now_ms),
+            Some(&RESUME_ACK) => self.take_resume_ack(peer, frame, now_ms),
             _ => None,
         }
         .unwrap_or(Opened {
@@ -1492,6 +1636,23 @@ impl Channel {
                 })
                 .unwrap_or(order);
             peer.links.retain(|l| l.order >= keep_from);
+            if settings.resume {
+                // these keys are proven: a resumption starts from theirs, or from another set made as new as theirs (two peers that resumed at once each prove
+                // a different one). The roots of anything older are gone, so a root copied before is of no use.
+                let mut kept: Vec<(u64, [u8; 32])> = peer
+                    .links
+                    .iter()
+                    .filter(|l| l.order >= order)
+                    .map(|l| (l.order, l.root))
+                    .collect();
+                kept.sort_by_key(|(o, _)| core::cmp::Reverse(*o));
+                for old in &mut peer.roots {
+                    old.zeroize();
+                }
+                peer.roots = kept.into_iter().map(|(_, r)| r).take(4).collect();
+                peer.resume_pending = None;
+                peer.resume_tries = 0;
+            }
             peer.theirs.retain(|t| t.link == Some(kid));
             for theirs in &mut peer.theirs {
                 theirs.answer_secret.zeroize();

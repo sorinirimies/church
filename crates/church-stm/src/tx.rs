@@ -8,7 +8,6 @@
 use crate::map::HashMap;
 use crate::sync::{Arc, AtomicU64, Ordering};
 use crate::tvar::{Erased, TVar};
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::task::Waker;
@@ -138,6 +137,7 @@ pub fn check(condition: bool) -> Stm<()> {
 pub type Stm<T> = Result<T, Abort>;
 
 struct ReadEntry {
+    id: u64,
     var: Arc<dyn Erased>,
     version: u64,
 }
@@ -148,22 +148,84 @@ struct WriteEntry {
     value: Arc<dyn Any + Send + Sync>,
 }
 
+/// Up to this many variables a transaction's logs are searched in order: a handful of comparisons beat hashing, and nothing is allocated until the first entry.
+const LINEAR: usize = 16;
+
+/// The variables a transaction has read, in the order they were first read. Found by a search in order while there are few, by an index when there are many.
+struct Reads {
+    list: Vec<ReadEntry>,
+    index: Option<HashMap<u64, usize>>,
+}
+
+impl Reads {
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<&ReadEntry> {
+        match &self.index {
+            None => self.list.iter().find(|r| r.id == id),
+            Some(index) => index.get(&id).map(|&i| &self.list[i]),
+        }
+    }
+
+    fn push(&mut self, entry: ReadEntry) {
+        if let Some(index) = &mut self.index {
+            index.insert(entry.id, self.list.len());
+        }
+        self.list.push(entry);
+        if self.index.is_none() && self.list.len() > LINEAR {
+            self.index = Some(
+                self.list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (r.id, i))
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// The writes of a transaction, sorted by variable id (the order commits lock in).
+#[derive(Clone, Default)]
+struct Writes(Vec<(u64, WriteEntry)>);
+
+impl Writes {
+    fn find(&self, id: u64) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |(i, _)| *i)
+    }
+
+    fn get(&self, id: u64) -> Option<&WriteEntry> {
+        self.find(id).ok().map(|i| &self.0[i].1)
+    }
+
+    fn insert(&mut self, id: u64, entry: WriteEntry) {
+        match self.find(id) {
+            Ok(i) => self.0[i].1 = entry,
+            Err(i) => self.0.insert(i, (id, entry)),
+        }
+    }
+}
+
 /// One attempt of a transaction. Obtained inside [`atomically`](crate::atomically); every read and write of a [`TVar`] goes through it.
 ///
 /// The closure that gets a `Tx` may run more than once and must not have effects of its own (no printing, no sending, no I/O): only the writes made
 /// through the `Tx` are undone when an attempt is thrown away.
 pub struct Tx {
     read_version: u64,
-    reads: HashMap<u64, ReadEntry>,
-    writes: BTreeMap<u64, WriteEntry>,
+    reads: Reads,
+    writes: Writes,
 }
 
 impl core::fmt::Debug for Tx {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Tx")
             .field("read_version", &self.read_version)
-            .field("reads", &self.reads.len())
-            .field("writes", &self.writes.len())
+            .field("reads", &self.reads.list.len())
+            .field("writes", &self.writes.0.len())
             .finish()
     }
 }
@@ -172,8 +234,8 @@ impl Tx {
     pub(crate) fn begin() -> Self {
         Self {
             read_version: CLOCK.load(Ordering::SeqCst),
-            reads: HashMap::new(),
-            writes: BTreeMap::new(),
+            reads: Reads::new(),
+            writes: Writes::default(),
         }
     }
 
@@ -186,7 +248,7 @@ impl Tx {
     where
         T: Clone + Send + Sync + 'static,
     {
-        if let Some(w) = self.writes.get(&var.id()) {
+        if let Some(w) = self.writes.get(var.id()) {
             return match (*w.value).downcast_ref::<T>() {
                 Some(v) => Ok(v.clone()),
                 None => Err(Abort::conflict()),
@@ -199,16 +261,15 @@ impl Tx {
         if version > self.read_version {
             return Err(Abort::conflict());
         }
-        let seen = self
-            .reads
-            .entry(var.id())
-            .or_insert_with(|| ReadEntry {
+        match self.reads.get(var.id()) {
+            // read before: it must still be the version first seen
+            Some(seen) if seen.version != version => return Err(Abort::conflict()),
+            Some(_) => {}
+            None => self.reads.push(ReadEntry {
+                id: var.id(),
                 var: var.erased(),
                 version,
-            })
-            .version;
-        if seen != version {
-            return Err(Abort::conflict());
+            }),
         }
         Ok((*value).clone())
     }
@@ -295,7 +356,7 @@ impl Tx {
     /// (see [`Alone`]) knows when none is left. With the locks held the reads are checked again, a new version is drawn from the clock, and
     /// every write is installed with it.
     pub(crate) fn commit(self) -> bool {
-        if self.writes.is_empty() {
+        if self.writes.0.is_empty() {
             // everything it read was committed before it began: it is a consistent snapshot, nothing to install
             return true;
         }
@@ -303,8 +364,13 @@ impl Tx {
         let Some(_in_flight) = InFlight::enter() else {
             return false;
         };
-        let mut held: Vec<&Arc<dyn Erased>> = Vec::with_capacity(self.writes.len());
-        for w in self.writes.values() {
+        // the writes are sorted, so the locks held at any moment are the first `held` of them: no list is kept to know which to give back
+        let release = |held: usize| {
+            self.writes.0[..held]
+                .iter()
+                .for_each(|(_, w)| w.var.unlock())
+        };
+        for (held, (_, w)) in self.writes.0.iter().enumerate() {
             // a lock is held only for the few instructions of an install: a short spin usually gets it, and avoids a whole attempt run again
             let mut got = w.var.try_lock();
             for _ in 0..SPINS {
@@ -314,16 +380,14 @@ impl Tx {
                 core::hint::spin_loop();
                 got = w.var.try_lock();
             }
-            if got {
-                held.push(&w.var);
-            } else {
-                held.iter().for_each(|v| v.unlock());
+            if !got {
+                release(held);
                 return false;
             }
         }
         // a read that is also a write is locked by us: its version cannot change under us, but it must still be the one we read
-        let valid = self.reads.iter().all(|(id, r)| {
-            if self.writes.contains_key(id) {
+        let valid = self.reads.list.iter().all(|r| {
+            if self.writes.find(r.id).is_ok() {
                 // our own lock hides the version from `version()`: compare through the slot instead
                 r.var.locked_version() == r.version
             } else {
@@ -331,14 +395,15 @@ impl Tx {
             }
         });
         if !valid {
-            held.iter().for_each(|v| v.unlock());
+            release(self.writes.0.len());
             return false;
         }
         let version = CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
         let woken: Vec<Waker> = self
             .writes
-            .into_values()
-            .flat_map(|w| w.var.install(w.value, version))
+            .0
+            .into_iter()
+            .flat_map(|(_, w)| w.var.install(w.value, version))
             .collect();
         for w in woken {
             w.wake();
@@ -348,14 +413,14 @@ impl Tx {
 
     /// Whether the attempt has read anything: a retry that has not cannot ever be woken.
     pub(crate) fn has_reads(&self) -> bool {
-        !self.reads.is_empty()
+        !self.reads.list.is_empty()
     }
 
     /// After a retry: arrange for `waiter` to be woken when something read changes, and return the variables it now waits on (to be
     /// [`unwatch`](Erased::unwatch)ed when the wait is over). `None`: something has changed already, run again now (nothing is left registered).
     pub(crate) fn watch(self, waiter: u64, waker: &Waker) -> Option<Vec<Arc<dyn Erased>>> {
-        let mut watched: Vec<Arc<dyn Erased>> = Vec::with_capacity(self.reads.len());
-        for r in self.reads.into_values() {
+        let mut watched: Vec<Arc<dyn Erased>> = Vec::with_capacity(self.reads.list.len());
+        for r in self.reads.list {
             if !r.var.watch(r.version, waiter, waker) {
                 watched.iter().for_each(|v| v.unwatch(waiter));
                 return None;

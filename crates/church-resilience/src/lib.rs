@@ -25,12 +25,16 @@ mod circuit_breaker;
 mod clock;
 #[cfg(feature = "config")]
 mod config;
+mod deadline;
 mod failover;
 mod hedge;
+mod metrics;
 mod policy;
 mod rate_limiter;
 #[cfg(feature = "redis")]
 mod redis_store;
+#[cfg(feature = "config")]
+mod reload;
 mod retry;
 mod runtime;
 mod shared_state;
@@ -49,6 +53,7 @@ pub use cache::{
     LoadingCache,
 };
 pub use chaos::{Chaos, ChaosConfig, ChaosError};
+pub use church_clock::Deadline;
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, StateListener};
 pub use clock::{Clock, ManualClock, SharedClock, system_clock};
 #[cfg(feature = "std")]
@@ -56,9 +61,10 @@ pub use clock::{EpochClock, SystemClock, epoch_clock};
 #[cfg(feature = "config")]
 pub use config::{
     AdaptiveLimiterSettings, BulkheadSettings, CircuitBreakerSettings, ConfigError, HedgeSettings,
-    RateLimiterSettings, ResilienceConfig, ResilienceInstances, RetrySettings,
+    RateLimiterSettings, Reload, ResilienceConfig, ResilienceInstances, RetrySettings,
     SlidingWindowSettings, TimeLimiterSettings,
 };
+pub use deadline::DeadlineLimit;
 #[cfg(feature = "tokio")]
 pub use failover::HealthProbe;
 pub use failover::{
@@ -66,6 +72,12 @@ pub use failover::{
     FailoverExhausted, FailoverRegistry, ProviderStatistics,
 };
 pub use hedge::{Hedge, HedgeConfig};
+#[cfg(feature = "std")]
+pub use metrics::RecordingMetrics;
+pub use metrics::{
+    Metrics, report_bulkhead, report_cache, report_circuit_breaker, report_rate_limiter,
+    report_time_limiter,
+};
 pub use policy::{
     BoxFuture, DynPolicy, Identity, Observed, Outcome, Policy, PolicyExt, Rejected, Then,
 };
@@ -75,6 +87,8 @@ pub use rate_limiter::{
 };
 #[cfg(feature = "redis")]
 pub use redis_store::RedisSharedStateStore;
+#[cfg(feature = "config")]
+pub use reload::ConfigHandle;
 pub use retry::{Retry, RetryBudget, RetryBudgetConfig, RetryConfig};
 #[cfg(feature = "tokio")]
 pub use runtime::TokioTimer;

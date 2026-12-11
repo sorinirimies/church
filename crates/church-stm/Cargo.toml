@@ -32,13 +32,17 @@ std = []
 no-std = []
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
 proptest = { workspace = true }
 criterion = { workspace = true }
 async-stm = { workspace = true }
 
 [[bench]]
 name = "contention"
+harness = false
+
+[[bench]]
+name = "uncontended"
 harness = false
 
 [target.'cfg(loom)'.dependencies]

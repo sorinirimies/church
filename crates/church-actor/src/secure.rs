@@ -2,7 +2,8 @@
 
 use crate::transport::Transport;
 use crate::wire::NodeId;
-use church_seal::{Channel, Identity, PublicIdentity};
+use church_seal::{Channel, Identity, PublicIdentity, StateStore};
+use std::sync::Arc;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::time::Instant;
@@ -23,6 +24,12 @@ pub struct Sealed<T> {
     /// run twice must not, and it is never held across an await.
     channel: Mutex<Channel>,
     started: Instant,
+    /// Where the channel's state (hello numbers) is kept across restarts, when it is.
+    store: Option<Arc<dyn StateStore>>,
+    /// Where the secret roots of resumable sessions are kept, when they are (see [`with_session_store`](Self::with_session_store)).
+    session_store: Option<Arc<dyn StateStore>>,
+    /// Saves of the state that failed.
+    store_errors: std::sync::atomic::AtomicU64,
 }
 
 impl<T> std::fmt::Debug for Sealed<T> {
@@ -41,6 +48,9 @@ impl<T> Sealed<T> {
             inner,
             channel: Mutex::new(Channel::new(me.as_str(), identity)),
             started: Instant::now(),
+            store: None,
+            session_store: None,
+            store_errors: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -52,6 +62,87 @@ impl<T> Sealed<T> {
             inner,
             channel: Mutex::new(channel),
             started: Instant::now(),
+            store: None,
+            session_store: None,
+            store_errors: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Keep the channel's state (the highest hello number taken from each peer, and the channel's own hello numbering) in `store`: what is saved there is taken back now
+    /// (so a recorded hello is refused even the first time after a restart, and a device with no clock numbers above its earlier life), and every change is saved
+    /// as it happens. Call it **before** trusting the peers or after: both orders work. A store that cannot be read or holds damaged state is ignored (the node starts
+    /// as if it had none) and counted in [`state_errors`](Self::state_errors); one that cannot be written is counted too, and the node goes on.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn StateStore>) -> Self {
+        match store.load() {
+            Ok(Some(bytes)) => {
+                if self.channel().import_state(&bytes).is_err() {
+                    self.store_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.store_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.store = Some(store);
+        self.save_state();
+        self
+    }
+
+    /// Keep the **secret roots** of resumable sessions ([`church_seal::Settings::resume`]) in `store`, so that after a restart a pair makes new keys with two small
+    /// frames instead of the 9 kB handshake. What is saved is a key: whoever reads it can resume as this node, so give a store that is as safe as the identity's
+    /// (encrypted at rest). Taken back now; saved **before** the frame that came with each change is sent, so a root that was used is never lost. Failures are
+    /// counted in [`state_errors`](Self::state_errors) and the node goes on (a root not kept only costs a full handshake).
+    #[must_use]
+    pub fn with_session_store(mut self, store: Arc<dyn StateStore>) -> Self {
+        match store.load() {
+            Ok(Some(bytes)) => {
+                if self.channel().import_sessions(&bytes).is_err() {
+                    self.store_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.store_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.session_store = Some(store);
+        self.save_state();
+        self
+    }
+
+    /// Times the state could not be read, taken back or saved.
+    #[must_use]
+    pub fn state_errors(&self) -> u64 {
+        self.store_errors.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Save what changed in the channel since the last save: the hello numbers, and the roots of resumable sessions.
+    fn save_state(&self) {
+        // taken under the lock, written outside it
+        let (state, sessions) = {
+            let mut channel = self.channel();
+            (
+                self.store
+                    .as_ref()
+                    .and_then(|_| channel.take_state_if_changed()),
+                self.session_store
+                    .as_ref()
+                    .and_then(|_| channel.take_sessions_if_changed()),
+            )
+        };
+        for (store, bytes) in [(&self.store, state), (&self.session_store, sessions)] {
+            if let (Some(store), Some(bytes)) = (store, bytes)
+                && store.save(&bytes).is_err()
+            {
+                self.store_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -154,6 +245,7 @@ impl<T: Transport> Transport for Sealed<T> {
             };
             (sealing, rekey)
         };
+        self.save_state();
         for hello in rekey {
             self.inner.send(to, hello).await?;
         }
@@ -170,6 +262,7 @@ impl<T: Transport> Transport for Sealed<T> {
             };
             let now_ms = self.now_ms();
             let opened = self.channel().open(from.as_str(), &bytes, now_ms);
+            self.save_state();
             for reply in opened.reply {
                 // a lost hello is said again when the next frame cannot be opened
                 let _ = self.inner.send(&from, reply).await;

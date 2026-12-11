@@ -1,0 +1,336 @@
+//! Session resumption: a peer pair that has had keys can make **new** keys from a secret they both kept, with two frames of 33 and 49 bytes instead of the 9 kB
+//! handshake. For phones and microcontrollers that sleep, and for a peer that restarts and kept its [`export_sessions`](Channel::export_sessions).
+//!
+//! It is **off** unless [`Settings::resume`](crate::Settings::resume) is on, and it is additive: a peer that does not know it ignores the frames (they are kinds 4 and 5), and the full handshake
+//! is what happens when resuming cannot.
+//!
+//! # The secret is a key
+//!
+//! The thing kept between runs, the **root**, is secret: whoever holds it can resume as that peer, exactly as whoever holds the identity can. Store it where secrets are
+//! stored (and encrypted at rest). Each resumption makes a **new root** from the old one and fresh numbers from both sides, so a root stolen at one time does not
+//! give the keys of sessions that were resumed before it; the old root is dropped as soon as the new keys are proven (a message under them opened).
+//!
+//! # The protocol
+//!
+//! ```text
+//! A -> B   REQ  = 4 | rid(8) | n(8) | tag                         33 bytes
+//! B -> A   ACK  = 5 | rid(8) | n(8) | nonce_b(16) | tag           49 bytes
+//! A -> B   CONFIRM (the usual one, under the new keys)            25 bytes
+//! ```
+//!
+//! `rid` is 8 bytes of `HMAC(root, "resume id")` naming which root; `n` is a hello number of A's (it must be above every one B has taken from A, so a recorded REQ
+//! is refused); `nonce_b` is fresh from B; the tags are `HMAC-SHA256(HMAC(root, "resume tag"), frame || names(sender, receiver))[..16]`. Both sides then derive,
+//! with `HKDF-SHA256(salt "church-seal v2 resume", ikm = root || n || nonce_b)`, the same labelled keys as the handshake (`first to second`, `second to first`, `key id`,
+//! `header`) and a **new root** (`resumption`), with the context `names(first, second) || rid`.
+
+use super::{
+    ACK_LEN, Chain, Channel, Hkdf, Link, Opened, Peer, REQ_LEN, RESUME_ACK, RESUME_REQ, Receiving,
+    Sha256, TAG, confirm, derive, hello, names, next_hello, short, tag, tag_is_right,
+};
+use crate::state::StateError;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use rand_core::RngCore;
+use sha2::Digest;
+use zeroize::Zeroize;
+
+/// How many roots a peer keeps: the newest, and those a resumption in doubt may still need (a lost ACK, or two peers resuming at once).
+const MAX_ROOTS: usize = 4;
+const MAGIC: &[u8; 4] = b"CSR1";
+const SUM: usize = 8;
+
+fn rid(root: &[u8; 32]) -> [u8; 8] {
+    short(&derive(root, b"resume id"))
+}
+
+fn resume_key(root: &[u8; 32]) -> [u8; 32] {
+    derive(root, b"resume tag")
+}
+
+/// The keys of a resumed session, and its new root. Both sides compute the same from the same root, number and nonce.
+fn resumed_link(
+    me: &str,
+    node: &str,
+    root: &[u8; 32],
+    n: u64,
+    nonce_b: &[u8; 16],
+    now_ms: u64,
+) -> Option<Link> {
+    let i_am_first = me < node;
+    let mut ikm = [root.as_slice(), &n.to_le_bytes(), nonce_b].concat();
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2 resume"), &ikm);
+    ikm.zeroize();
+    let (first, second) = if i_am_first { (me, node) } else { (node, me) };
+    let context = [names(first, second), rid(root).to_vec()].concat();
+    let key = |label: &[u8]| -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
+        Some(out)
+    };
+    let (f2s, s2f) = (key(b"first to second")?, key(b"second to first")?);
+    let (send, recv) = if i_am_first { (f2s, s2f) } else { (s2f, f2s) };
+    Some(Link {
+        kid: short(&key(b"key id")?),
+        header: key(b"header")?,
+        send: Chain { key: send, next: 0 },
+        recv: Receiving {
+            chain: Chain { key: recv, next: 0 },
+            skipped: BTreeMap::new(),
+        },
+        made_ms: now_ms,
+        order: 0,
+        send_ok: false,
+        root: key(b"resumption")?,
+    })
+}
+
+fn remember(peer: &mut Peer, root: [u8; 32]) {
+    peer.roots.retain(|r| *r != root);
+    peer.roots.insert(0, root);
+    peer.roots.truncate(MAX_ROOTS);
+}
+
+impl Channel {
+    /// Whether a resumption could be tried with `peer` now: resuming is on and a root is held.
+    #[must_use]
+    pub fn can_resume(&self, peer: &str) -> bool {
+        self.settings.resume && self.peers.get(peer).is_some_and(|p| !p.roots.is_empty())
+    }
+
+    /// The first frame of a resumption, when there are no keys and a root is held: what [`seal`](Self::seal) sends instead of a hello. After
+    /// [`Settings::resume_attempts`] of them with no answer the root is dropped and the full handshake takes over.
+    pub(crate) fn resume_request(&mut self, peer: &str) -> Option<Vec<u8>> {
+        if !self.settings.resume {
+            return None;
+        }
+        let state = self.peers.get_mut(peer)?;
+        // the newest root first, and on each retry the next: a peer that made two sets of keys at once may know only one of them
+        let root = *state
+            .roots
+            .get(state.resume_tries as usize % state.roots.len().max(1))?;
+        if state.resume_tries >= self.settings.resume_attempts {
+            // the peer does not answer: it has lost the root. The full handshake is the way back.
+            for r in &mut state.roots {
+                r.zeroize();
+            }
+            state.roots.clear();
+            state.resume_tries = 0;
+            state.resume_pending = None;
+            return None;
+        }
+        state.resume_tries += 1;
+        let n = next_hello(&mut self.hello_n);
+        state.resume_pending = Some((n, root));
+        let body = [&[RESUME_REQ][..], &rid(&root), &n.to_le_bytes()].concat();
+        let tag = tag(&resume_key(&root), &[&body, &names(&self.me, peer)]);
+        Some([body.as_slice(), &tag].concat())
+    }
+
+    /// A resumption asked for by `from`: `None` when it is not one this peer can answer (the frame is refused).
+    pub(crate) fn take_resume_req(
+        &mut self,
+        from: &str,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Option<Opened> {
+        if !self.settings.resume || frame.len() != REQ_LEN {
+            return None;
+        }
+        let peer = self.peers.get_mut(from)?;
+        let (body, their_tag) = frame.split_last_chunk::<TAG>()?;
+        let id: [u8; 8] = body.get(1..9)?.try_into().ok()?;
+        let n = u64::from_le_bytes(body.get(9..17)?.try_into().ok()?);
+        let Some(root) = peer.roots.iter().find(|r| rid(r) == id).copied() else {
+            // a root this peer does not hold (it lost it, or never had it): the full handshake, when answering unknown keys is allowed
+            if self.settings.answer_unknown_keys {
+                let reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
+                return Some(Opened {
+                    reply,
+                    rejected: true,
+                    ..Opened::default()
+                });
+            }
+            return None;
+        };
+        if !tag_is_right(
+            &resume_key(&root),
+            &[body, &names(from, &self.me)],
+            their_tag,
+        ) {
+            return None;
+        }
+        // a recorded request is a request numbered no higher than one taken: refused before any key is made
+        if peer.hello_seen.is_some_and(|seen| n <= seen) {
+            return None;
+        }
+        peer.hello_seen = Some(n);
+        let mut nonce_b = [0u8; 16];
+        self.rng.fill_bytes(&mut nonce_b);
+        let mut link = resumed_link(&self.me, from, &root, n, &nonce_b, now_ms)?;
+        link.order = peer.next_order;
+        peer.next_order += 1;
+        remember(peer, link.root);
+        peer.links.push(link);
+        let ack = [&[RESUME_ACK][..], &rid(&root), &n.to_le_bytes(), &nonce_b].concat();
+        let tag = tag(&resume_key(&root), &[&ack, &names(&self.me, from)]);
+        self.index();
+        Some(Opened {
+            reply: vec![[ack.as_slice(), &tag].concat()],
+            ..Opened::default()
+        })
+    }
+
+    /// The answer to a resumption this peer asked for.
+    pub(crate) fn take_resume_ack(
+        &mut self,
+        from: &str,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> Option<Opened> {
+        if !self.settings.resume || frame.len() != ACK_LEN {
+            return None;
+        }
+        let peer = self.peers.get_mut(from)?;
+        let (body, their_tag) = frame.split_last_chunk::<TAG>()?;
+        let id: [u8; 8] = body.get(1..9)?.try_into().ok()?;
+        let n = u64::from_le_bytes(body.get(9..17)?.try_into().ok()?);
+        let nonce_b: [u8; 16] = body.get(17..33)?.try_into().ok()?;
+        let (pending_n, root) = peer.resume_pending?;
+        if n != pending_n || id != rid(&root) {
+            return None;
+        }
+        if !tag_is_right(
+            &resume_key(&root),
+            &[body, &names(from, &self.me)],
+            their_tag,
+        ) {
+            return None;
+        }
+        let mut link = resumed_link(&self.me, from, &root, n, &nonce_b, now_ms)?;
+        link.order = peer.next_order;
+        peer.next_order += 1;
+        // the peer made these keys before it answered: it has them
+        link.send_ok = true;
+        remember(peer, link.root);
+        peer.resume_pending = None;
+        peer.resume_tries = 0;
+        let confirmation = confirm(&link);
+        peer.links.push(link);
+        self.index();
+        Some(Opened {
+            reply: vec![confirmation],
+            ..Opened::default()
+        })
+    }
+
+    /// The roots kept for resuming, as bytes. **Secret**: store them where secrets are stored (see the specification, section 6A).
+    #[must_use]
+    pub fn export_sessions(&self) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        let kept: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.roots.is_empty())
+            .map(|(name, p)| (name.as_str(), &p.roots))
+            .chain(
+                self.pending_roots
+                    .iter()
+                    .map(|(name, roots)| (name.as_str(), roots)),
+            )
+            .collect();
+        out.extend_from_slice(&u32::try_from(kept.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for (name, roots) in kept {
+            let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
+            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            out.extend_from_slice(name);
+            out.push(u8::try_from(roots.len()).unwrap_or(u8::MAX));
+            for root in roots {
+                out.extend_from_slice(root);
+            }
+        }
+        let sum = Sha256::digest(&out);
+        out.extend_from_slice(&sum[..SUM]);
+        out
+    }
+
+    /// [`export_sessions`](Self::export_sessions), only when it differs from the last time this was called. Save what it gives **before** sending the frame that the
+    /// change came with (the reply to a resumption, or a confirmation): a root that is used and not kept cannot be resumed from.
+    pub fn take_sessions_if_changed(&mut self) -> Option<Vec<u8>> {
+        let now = self.export_sessions();
+        if now == self.last_sessions {
+            return None;
+        }
+        self.last_sessions.clone_from(&now);
+        Some(now)
+    }
+
+    /// Take back roots from [`export_sessions`](Self::export_sessions) (for a peer not trusted yet, when it is). Does nothing unless [`Settings::resume`](crate::Settings::resume) is on.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not sessions of this version, or are damaged. Nothing is changed then.
+    pub fn import_sessions(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let body_len = bytes.len().checked_sub(SUM).ok_or(StateError::Format)?;
+        let (body, sum) = bytes.split_at(body_len);
+        let rest = body.strip_prefix(MAGIC).ok_or(StateError::Format)?;
+        if Sha256::digest(body)[..SUM] != *sum {
+            return Err(StateError::Damaged);
+        }
+        let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(StateError::Damaged)?;
+        let mut parsed: Vec<(String, Vec<[u8; 32]>)> = Vec::new();
+        for _ in 0..u32::from_le_bytes(*count) {
+            let (len, r) = rest.split_first_chunk::<2>().ok_or(StateError::Damaged)?;
+            let (name, r) = r
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or(StateError::Damaged)?;
+            let (n, mut r) = r.split_first().ok_or(StateError::Damaged)?;
+            let mut roots = Vec::new();
+            for _ in 0..*n {
+                let (root, r2) = r.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
+                roots.push(*root);
+                r = r2;
+            }
+            parsed.push((
+                core::str::from_utf8(name)
+                    .map_err(|_| StateError::Damaged)?
+                    .to_string(),
+                roots,
+            ));
+            rest = r;
+        }
+        if !rest.is_empty() {
+            return Err(StateError::Damaged);
+        }
+        if !self.settings.resume {
+            return Ok(());
+        }
+        for (name, roots) in parsed {
+            match self.peers.get_mut(&name) {
+                Some(p) => {
+                    for root in roots.into_iter().rev() {
+                        remember(p, root);
+                    }
+                }
+                None => {
+                    self.pending_roots.insert(name, roots);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the roots go when a peer is trusted: see [`Channel::import_sessions`].
+pub(crate) fn adopt_pending(
+    peers: &mut BTreeMap<String, Peer>,
+    pending: &mut BTreeMap<String, Vec<[u8; 32]>>,
+    name: &str,
+) {
+    if let (Some(roots), Some(p)) = (pending.remove(name), peers.get_mut(name)) {
+        for root in roots.into_iter().rev() {
+            remember(p, root);
+        }
+    }
+}

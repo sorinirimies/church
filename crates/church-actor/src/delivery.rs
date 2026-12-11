@@ -19,6 +19,34 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Why saved receiver memory could not be taken back ([`Core::import_dedupe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DedupeError {
+    /// Not memory of this version (or not memory at all).
+    Format,
+    /// The checksum does not match, or the bytes end where more were said: cut short or damaged.
+    Damaged,
+}
+
+impl std::fmt::Display for DedupeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Format => "saved memory of seen messages in another format",
+            Self::Damaged => "saved memory of seen messages damaged",
+        })
+    }
+}
+
+impl std::error::Error for DedupeError {}
+
+/// FNV-1a: tells whole bytes from cut ones (not a defence against someone who can write the file).
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
 /// What the actor side did with a message that arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -194,6 +222,11 @@ impl Seen {
         }
     }
 
+    /// What identifies how much this remembers: it only grows within a session.
+    fn mark_of(&self) -> (u64, u64, usize) {
+        (self.session, self.floor, self.above.len())
+    }
+
     fn contains(&self, seq: u64) -> bool {
         seq <= self.floor || self.above.contains(&seq)
     }
@@ -251,6 +284,8 @@ pub struct Core {
     transmits: VecDeque<Transmit>,
     events: VecDeque<Event>,
     stats: CoreStats,
+    /// Whether what the receiver remembers changed since it was last taken ([`take_dedupe_if_changed`](Core::take_dedupe_if_changed)).
+    dedupe_dirty: bool,
 }
 
 impl std::fmt::Debug for Core {
@@ -302,6 +337,7 @@ impl Core {
             transmits: VecDeque::new(),
             events: VecDeque::new(),
             stats: CoreStats::default(),
+            dedupe_dirty: false,
         }
     }
 
@@ -453,6 +489,126 @@ impl Core {
         self.timers.next()
     }
 
+    /// What the receiver remembers of each sender (the session, the run of numbers seen, and the ones beyond it) as bytes, to keep across a restart: see
+    /// [`DedupeStore`](crate::DedupeStore). Numbers held back for **ordered** delivery are not in it: they were never acknowledged, so their senders send them again.
+    #[must_use]
+    pub fn export_dedupe(&self) -> Vec<u8> {
+        let mut out = b"CDD1".to_vec();
+        out.extend_from_slice(
+            &u32::try_from(self.seen.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for (name, seen) in &self.seen {
+            let name = &name.as_str().as_bytes()[..name.as_str().len().min(usize::from(u16::MAX))];
+            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&seen.session.to_le_bytes());
+            out.extend_from_slice(&seen.floor.to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(seen.above.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
+            for n in &seen.above {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        let sum = checksum(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// [`export_dedupe`](Self::export_dedupe), only when something changed since this was last called.
+    pub fn take_dedupe_if_changed(&mut self) -> Option<Vec<u8>> {
+        if !std::mem::take(&mut self.dedupe_dirty) {
+            return None;
+        }
+        Some(self.export_dedupe())
+    }
+
+    /// Take back what [`export_dedupe`](Self::export_dedupe) gave: for each sender, what was seen. Never forgets what this already knows of a sender in the **same**
+    /// session (it keeps the higher run); a sender seen in a **later** session than the saved one is left as it is. At most `max_senders` are taken.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not saved memory of this version, or are damaged. Nothing is changed then.
+    pub fn import_dedupe(&mut self, bytes: &[u8]) -> Result<(), DedupeError> {
+        let body_len = bytes.len().checked_sub(4).ok_or(DedupeError::Format)?;
+        let (body, sum) = bytes.split_at(body_len);
+        let rest = body.strip_prefix(b"CDD1").ok_or(DedupeError::Format)?;
+        if checksum(body).to_le_bytes() != *sum {
+            return Err(DedupeError::Damaged);
+        }
+        let take = |r: &mut &[u8], n: usize| -> Option<Vec<u8>> {
+            let (a, b) = r.split_at_checked(n)?;
+            *r = b;
+            Some(a.to_vec())
+        };
+        let mut rest = rest;
+        let count = u32::from_le_bytes(
+            take(&mut rest, 4)
+                .ok_or(DedupeError::Damaged)?
+                .try_into()
+                .map_err(|_| DedupeError::Damaged)?,
+        );
+        let mut parsed = Vec::new();
+        for _ in 0..count {
+            let len = u16::from_le_bytes(
+                take(&mut rest, 2)
+                    .ok_or(DedupeError::Damaged)?
+                    .try_into()
+                    .map_err(|_| DedupeError::Damaged)?,
+            );
+            let name =
+                String::from_utf8(take(&mut rest, usize::from(len)).ok_or(DedupeError::Damaged)?)
+                    .map_err(|_| DedupeError::Damaged)?;
+            let num = |r: &mut &[u8]| -> Option<u64> {
+                Some(u64::from_le_bytes(take(r, 8)?.try_into().ok()?))
+            };
+            let (session, floor) = (
+                num(&mut rest).ok_or(DedupeError::Damaged)?,
+                num(&mut rest).ok_or(DedupeError::Damaged)?,
+            );
+            let above_len = u32::from_le_bytes(
+                take(&mut rest, 4)
+                    .ok_or(DedupeError::Damaged)?
+                    .try_into()
+                    .map_err(|_| DedupeError::Damaged)?,
+            );
+            let mut above = BTreeSet::new();
+            for _ in 0..above_len {
+                above.insert(num(&mut rest).ok_or(DedupeError::Damaged)?);
+            }
+            parsed.push((NodeId::new(&name), session, floor, above));
+        }
+        if !rest.is_empty() {
+            return Err(DedupeError::Damaged);
+        }
+        for (name, session, floor, above) in parsed {
+            match self.seen.get_mut(&name) {
+                Some(have) if have.session == session => {
+                    have.floor = have.floor.max(floor);
+                    have.above.extend(above);
+                    have.absorb();
+                }
+                Some(have) if have.session > session => {}
+                _ => {
+                    if self.seen.len() >= self.config.max_senders && !self.seen.contains_key(&name)
+                    {
+                        continue;
+                    }
+                    let mut s = Seen::new(session);
+                    s.floor = floor;
+                    s.above = above;
+                    s.absorb();
+                    self.seen.insert(name, s);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a frame or an event is waiting to be taken ([`poll_transmit`](Self::poll_transmit), [`poll_event`](Self::poll_event)).
     #[must_use]
     pub fn has_output(&self) -> bool {
@@ -507,6 +663,14 @@ impl Core {
     }
 
     fn on_data(&mut self, from: &NodeId, frame: Frame, inbox: &mut impl Inbox) {
+        let before = self.seen.get(from).map(Seen::mark_of);
+        self.take_data(from, frame, inbox);
+        if self.seen.get(from).map(Seen::mark_of) != before {
+            self.dedupe_dirty = true;
+        }
+    }
+
+    fn take_data(&mut self, from: &NodeId, frame: Frame, inbox: &mut impl Inbox) {
         if !inbox.accepts(&frame.actor) {
             self.stats.unrouted += 1;
             return;

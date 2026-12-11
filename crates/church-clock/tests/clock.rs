@@ -60,3 +60,40 @@ fn a_clock_is_a_clock_behind_a_reference_a_box_or_a_shared_handle() {
     assert_eq!(reading(Arc::clone(&shared)), 7);
     assert_eq!(reading(&*shared), 7);
 }
+
+#[test]
+fn a_deadline_counts_down_on_the_clock_it_is_asked_with_and_is_met_at_the_moment_it_is() {
+    use church_clock::Deadline;
+    let clock = ManualClock::new();
+    clock.set_ms(1_000);
+    let d = Deadline::after(&clock, Duration::from_millis(500));
+    assert_eq!((d.as_ms(), d), (1_500, Deadline::at_ms(1_500)));
+    assert_eq!(d.remaining(&clock), Duration::from_millis(500));
+    assert!(!d.is_expired(&clock));
+    clock.set_ms(1_499);
+    assert_eq!(d.remaining(&clock), Duration::from_millis(1));
+    assert!(!d.is_expired(&clock), "a millisecond left");
+    clock.set_ms(1_500);
+    assert_eq!(d.remaining(&clock), Duration::ZERO);
+    assert!(
+        d.is_expired(&clock),
+        "met at the moment it is: nothing remains"
+    );
+    clock.set_ms(9_000);
+    assert_eq!(d.remaining(&clock), Duration::ZERO, "never negative");
+    // saturating at the end of time, and the earlier of two
+    clock.set_ms(u64::MAX - 10);
+    assert_eq!(Deadline::after(&clock, Duration::MAX).as_ms(), u64::MAX);
+    assert_eq!(
+        Deadline::at_ms(5).earlier(Deadline::at_ms(9)),
+        Deadline::at_ms(5)
+    );
+    assert_eq!(
+        Deadline::at_ms(9).earlier(Deadline::at_ms(5)),
+        Deadline::at_ms(5)
+    );
+    assert!(Deadline::at_ms(1) < Deadline::at_ms(2));
+    // works through a shared handle too
+    let shared: Arc<dyn Clock> = Arc::new(clock);
+    assert!(Deadline::at_ms(0).is_expired(&shared));
+}

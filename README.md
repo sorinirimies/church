@@ -31,6 +31,24 @@ does: values that describe what should happen, combined with a few operators, wi
 
 Each crate stands alone: take one, or all eight.
 
+### Which one for which problem
+
+| You have this problem | Reach for | And mind |
+|---|---|---|
+| Two or more variables must change together, or a task must wait until a condition on them holds | `church-stm`: `atomically`, `retry` | 0.14 µs a transaction: for control state, not a hot loop; a transaction may run many times, so no effects in it |
+| A transaction that waits must give up after a while; you want to see where STM is the bottleneck | `atomically_timeout`, `Site` (counts attempts, conflicts, waits) | the timer is yours, so there is no runtime to pick |
+| State that is owned by one task and talked to by messages | `church-actor`: `spawn`, `ask` | 0.12 µs a message; a crash restarts the actor by a `RestartPolicy`, and a `Group` can restart or stop its members together |
+| Messages between machines that must arrive once and in order, over MQTT or UDP | `church-actor`: `Node`, `UdpTransport`, `MqttTransport` | delivery is at-least-once, so make handlers idempotent; 6 µs on an in-memory network |
+| A node must know that another is there | `Node::monitor` | a cut network looks the same as a crash |
+| The same, and the traffic must be secret and authentic | `church-seal` under it (`Sealed`) | handshake 0.7 ms and about 9 kB per pair; 49 bytes a frame; no cryptographer has read it |
+| A peer is open to strangers | `Settings::exposed()`, `max_hellos_per_window`, `silent_rekey_ms`, `expose_if` | the budget is spent only by genuine hellos; the preset answers nothing it does not know |
+| A call may be slow, overloaded or down | `church-resilience`: breaker, bulkhead, limiters, retry, hedge | one call through a policy is 0.1 to 0.5 µs; a chain of four is 1.1 µs |
+| Something must be tried again | `church-schedule` | `Schedule` is a value: exponential, jitter (symmetric, full, equal, decorrelated), caps |
+| A state machine needs timers but must not read a clock | `Deadlines` and `church-clock` | `now_ms` is monotonic, never the wall clock |
+| Several steps across services, undone if one fails | `church-saga`: `Saga` | `plan()` to show it first, `run_guarded` against a cancelled future, `DurableSaga` to survive a crash (steps must be idempotent) |
+| A registry that must survive a restart | `DurableMap` | damage is reported, never silent (`recovery()`, `open_strict`) |
+| You want to know how it behaves on a bad network | `church-sim` | it simulates the delivery core, not `Node` or a real transport |
+
 ## Install
 
 ```sh

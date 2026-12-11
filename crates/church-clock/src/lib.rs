@@ -43,6 +43,62 @@ impl<C: Clock + ?Sized> Clock for Box<C> {
     }
 }
 
+/// A moment by which something must be done: on a [`Clock`], as milliseconds since its start. One value carried through a chain of calls (policies, nodes) so that they
+/// share one budget instead of each adding a timeout of its own. A value, no clock inside: pass the clock to ask how much is left.
+///
+/// ```
+/// use church_clock::{Clock, Deadline, ManualClock};
+/// use core::time::Duration;
+///
+/// let clock = ManualClock::new();
+/// let deadline = Deadline::after(&clock, Duration::from_millis(500));
+/// clock.advance_ms(200);
+/// assert_eq!(deadline.remaining(&clock), Duration::from_millis(300));
+/// clock.advance_ms(300);
+/// assert!(deadline.is_expired(&clock));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Deadline(u64);
+
+impl Deadline {
+    /// The deadline at `ms` on the clock it will be asked with.
+    #[must_use]
+    pub const fn at_ms(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    /// `after` from now on `clock` (saturating at the end of time).
+    #[must_use]
+    pub fn after(clock: &(impl Clock + ?Sized), after: core::time::Duration) -> Self {
+        let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        Self(clock.now_ms().saturating_add(ms))
+    }
+
+    /// When it is, in milliseconds on the clock.
+    #[must_use]
+    pub const fn as_ms(self) -> u64 {
+        self.0
+    }
+
+    /// The time left on `clock`: zero when it has passed.
+    #[must_use]
+    pub fn remaining(self, clock: &(impl Clock + ?Sized)) -> core::time::Duration {
+        core::time::Duration::from_millis(self.0.saturating_sub(clock.now_ms()))
+    }
+
+    /// Whether no time is left on `clock` (a deadline is met at the very moment it is: nothing remains then).
+    #[must_use]
+    pub fn is_expired(self, clock: &(impl Clock + ?Sized)) -> bool {
+        clock.now_ms() >= self.0
+    }
+
+    /// The earlier of two deadlines: a call under both must meet the first.
+    #[must_use]
+    pub fn earlier(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+}
+
 /// The real clock: milliseconds since it was made (`Instant`, so it never goes back).
 #[cfg(feature = "std")]
 #[derive(Debug, Clone)]

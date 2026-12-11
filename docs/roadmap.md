@@ -7,16 +7,16 @@ to the caller. Nothing here is promised; the order is the proposal.
 
 | Item | Crate | Why now |
 |---|---|---|
-| A persistence trait for channel state (hello numbers first), instead of `hellos_seen_from` / `remember_hellos_from` by hand | seal | Noren measured the restart gap: one replay answered and the attacker's address adopted |
+| ~~A persistence trait for channel state (hello numbers first), instead of `hellos_seen_from` / `remember_hellos_from` by hand~~ done (`StateStore`, `FileStateStore`, `Channel::export_state` / `import_state`, `Sealed::with_store`) | seal | Noren measured the restart gap: one replay answered and the attacker's address adopted |
 | ~~An injectable hello-number source (wall clock by default, a stored counter on devices)~~ done (`Channel::numbering_hellos_from`; with `std` the default is microseconds since 1970) | seal | A device with a clock far behind is locked out: 5 of 5 attempts refused |
-| `Identity::derive(label)`: labelled sub-identities from one seed (HKDF) | seal | One stored secret, separate keys per protocol |
+| ~~`Identity::derive(label)`: labelled sub-identities from one seed (HKDF)~~ done (`Identity::derive`, HKDF-SHA256, salt `church-seal v2 derive`) | seal | One stored secret, separate keys per protocol |
 | ~~A sans-io deadline set: key to deadline, `next_due()`, `take_due(now)`~~ done (`church_schedule::Deadlines`: `insert`, `after`, `cancel`, `reschedule`, `pop_due(now_ms)`, `next`; the delivery core runs on it) | schedule | Every state machine hand-writes it; Noren's `next_wake` is one |
-| Decorrelated and full jitter (today only a symmetric spread) | schedule | Standard backoff variants, small |
-| A timeout on a waiting transaction (`atomically` with a deadline) | stm | Not present: today it takes a `TVar` set by a timer and `or_else` |
-| Abort and retry counters per transaction site | stm | Lets a user see when STM is the bottleneck |
-| A rollback guard for a dropped saga (`run_detached`, or spawn the compensations on drop) | saga | The one footgun the README warns about |
+| ~~Decorrelated and full jitter (today only a symmetric spread)~~ done (`full_jittered`, `equal_jittered`, `Schedule::decorrelated`, each with a seeded form) | schedule | Standard backoff variants, small |
+| ~~A timeout on a waiting transaction (`atomically` with a deadline)~~ done (`atomically_timeout`, `atomically_timeout_blocking`) | stm | Not present: today it takes a `TVar` set by a timer and `or_else` |
+| ~~Abort and retry counters per transaction site~~ done (`Site` and `SiteStats`) | stm | Lets a user see when STM is the bottleneck |
+| ~~A rollback guard for a dropped saga (`run_detached`, or spawn the compensations on drop)~~ done (`Saga::run_guarded` and `Rollback`) | saga | The one footgun the README warns about |
 | ~~Per-step timeout and a retry schedule for compensations~~ done (`church_saga::retried` and `bounded`: the sleep and the timer are given, so the crate stays `no_std`) | saga | Today: "wrap them yourself" |
-| Which crate for which problem, cost tables side by side | README | Half there |
+| ~~Which crate for which problem, cost tables side by side~~ done (the README has a problem-first table next to the costs table) | README | Half there |
 
 ## 2. The larger mechanisms (0.8: all done except the resilience MSRV, which is a compiler limit)
 
@@ -37,16 +37,16 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Item | Note |
 |---|---|
 | ~~**A written church-seal specification with test vectors**~~ done (`docs/church-seal-spec.md` and `crates/church-seal/tests/vectors.json`; what is still missing is a review by a cryptographer, a formal model, and a second implementation to check it against) | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
-| Session resumption for church-seal (export, import, skip the 9 kB handshake) | Phones and microcontrollers. Needs care: exported state is a key |
+| ~~Session resumption for church-seal (export, import, skip the 9 kB handshake)~~ done (`Settings::resume`, `export_sessions` / `import_sessions`, `Sealed::with_session_store`; spec section 6A) | Phones and microcontrollers. Needs care: exported state is a key |
 | ~~Automatic rekey when sealed frames go unanswered (`Sealed` or `Node`)~~ done (`Settings::silent_rekey_ms`, `Channel::seal_at` / `wants_rekey` / `rekey_at`; `Sealed` does it itself; on in `Settings::exposed()` at 10 s) | seal / actor | An exposed peer (`Settings::exposed()`) does not answer frames under unknown keys, so a peer that holds keys the other side dropped (after a storm of its own rekeys, or a restart of the other side) retries into silence until someone calls `rekey`. Found by `church-integration/tests/hello_flood_udp.rs`, which does the rekey by hand |
-| Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first |
-| Persisted receiver de-duplication in church-actor | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
-| Deadline propagation through policies and across nodes | Needs a context type threaded through `Policy` and the wire: a breaking change |
-| Metrics through a trait; hot reload of the TOML configuration | Small each, low urgency |
-| Routers and pools; several transports with failover; codec versioning | Built on top, by users first |
-| Binary node ids | `NodeId` from a fingerprint already works as a string; revisit if it costs |
-| A faster STM path (read-only fast path, fewer allocations) | Noren measured about 50x a `Mutex` uncontended; worth a profile before promising anything |
-| Parallel saga steps; a blocking saga | `run_all` covers independent sagas; wait for a user |
+| Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first. Analysed in the spec (section 6A): what a holder of the classical key can and cannot do is tested; the KEM-based tag itself is **not built**: it needs a protocol decision, not code |
+| ~~Persisted receiver de-duplication in church-actor~~ done (`DedupeStore`, `FileDedupeStore`, `NodeConfig::dedupe_store`) | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
+| ~~Deadline propagation through policies and across nodes~~ done (`church_clock::Deadline`, `DeadlineLimit`, `Retry::execute_by`, `Asker::ask_by`, `Reply::deadline`; additive, not breaking: the budget rides a second route) | Needs a context type threaded through `Policy` and the wire: a breaking change |
+| ~~Metrics through a trait; hot reload of the TOML configuration~~ done (`Metrics`, `PolicyExt::metered`, `report_*`; `ConfigHandle` for hot reload) | Small each, low urgency |
+| ~~Routers and pools; several transports with failover; codec versioning~~ done (`Pool`, `RemotePool`, `Failover`, `Versioned`) | Built on top, by users first |
+| ~~Binary node ids~~ done (`NodeId::from_fingerprint`: 26 characters; the cost is 10 bytes per UDP datagram, none in a frame, so `NodeId` stays a string) | `NodeId` from a fingerprint already works as a string; revisit if it costs |
+| ~~A faster STM path (read-only fast path, fewer allocations)~~ done (sorted logs searched in order up to 16 entries, no per-commit lock list: uncontended read 53 to 36 ns, read of four 165 to 83 ns, move between two 207 to 160 ns; a `Mutex` is still about 4 to 8 ns, so the gap is 10 to 20x, not 50x; `benches/uncontended.rs`) | Noren measured about 50x a `Mutex` uncontended; worth a profile before promising anything |
+| Parallel saga steps; a blocking saga | `run_all` covers independent sagas; left for a user on purpose: no design without a case |
 
 ## Done since this was written
 
