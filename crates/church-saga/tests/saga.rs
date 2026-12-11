@@ -1,6 +1,6 @@
 //! Sagas: forward order, compensation in reverse, typed hand-over, failing compensations, and a cart that really is undone.
 
-use church_saga::{OnCompensationFailure, Saga};
+use church_saga::{OnCompensationFailure, PlannedStep, Saga};
 use std::sync::{Arc, Mutex};
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -426,4 +426,75 @@ async fn several_sagas_run_at_the_same_time_and_one_failing_leaves_the_others_al
     let none: Vec<church_saga::Outcome<u32, String>> =
         run_all(Vec::<(Saga<'_, u32, u32, String>, u32)>::new()).await;
     assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_lists_the_steps_without_running_anything() {
+    let log: Log = Arc::default();
+    let (l1, l2, l3) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+    let saga = Saga::start(
+        "create",
+        move |n: u32| async move {
+            note(&l1, "create ran");
+            Ok::<_, String>(n)
+        },
+        |_| async { Ok(()) },
+    )
+    .describe("create container 101")
+    .then(
+        "start",
+        move |n| async move {
+            note(&l2, "start ran");
+            Ok(n)
+        },
+        |_| async { Ok(()) },
+    )
+    .then_irreversible("notify", move |n| async move {
+        note(&l3, "notify ran");
+        Ok(n)
+    })
+    .describe("tell the owner");
+    let plan = saga.plan();
+    assert_eq!(
+        plan,
+        [
+            PlannedStep {
+                name: "create",
+                description: "create container 101".into(),
+                reversible: true,
+            },
+            PlannedStep {
+                name: "start",
+                description: String::new(),
+                reversible: true,
+            },
+            PlannedStep {
+                name: "notify",
+                description: "tell the owner".into(),
+                reversible: false,
+            },
+        ]
+    );
+    assert!(
+        log.lock().expect("test lock").is_empty(),
+        "a plan runs nothing"
+    );
+    // planning twice gives the same, and the saga still runs after being planned: the plan is what it then did
+    assert_eq!(saga.plan(), plan);
+    let outcome = saga.run(1).await;
+    let ran: Vec<_> = plan.iter().map(|p| p.name).collect();
+    assert_eq!(outcome.completed, ran);
+    assert_eq!(log.lock().expect("test lock").len(), 3);
+}
+
+#[tokio::test]
+async fn describing_twice_keeps_the_last_words() {
+    let saga = Saga::start(
+        "only",
+        |n: u32| async move { Ok::<_, String>(n) },
+        |_| async { Ok(()) },
+    )
+    .describe("first")
+    .describe("second");
+    assert_eq!(saga.plan()[0].description, "second");
 }

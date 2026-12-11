@@ -23,6 +23,7 @@
 mod actor;
 #[cfg(feature = "auth")]
 mod auth;
+mod durable;
 mod journal;
 #[cfg(feature = "mqtt")]
 mod mqtt;
@@ -40,6 +41,7 @@ pub use actor::{
 pub use auth::Authenticated;
 #[cfg(feature = "secure")]
 pub use church_seal::{Channel, Identity, PublicIdentity, Settings as SealSettings};
+pub use durable::{DurableMap, Persist};
 pub use journal::{Entry, FileJournal, Journal};
 #[cfg(feature = "mqtt")]
 pub use mqtt::{MqttError, MqttTransport};

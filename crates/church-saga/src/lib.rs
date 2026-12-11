@@ -25,6 +25,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -136,9 +137,22 @@ struct Stage<'a, Out, E> {
 
 type StageFn<'a, In, Out, E> = Box<dyn FnOnce(In) -> BoxFuture<'a, Stage<'a, Out, E>> + Send + 'a>;
 
+/// One step of a saga as it will run, without running it: what [`Saga::plan`] lists, so a saga can be shown to a person (plan, show, apply) before it
+/// touches anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedStep {
+    /// The step's name: the one in [`Outcome`] and in a failure.
+    pub name: &'static str,
+    /// What the step does, in words for a person ([`Saga::describe`]); empty until given.
+    pub description: String,
+    /// Whether the step has a compensation. A step that has none ([`Saga::then_irreversible`]) cannot be undone if a later one fails.
+    pub reversible: bool,
+}
+
 /// A saga being built. `In` is what it starts from, `Out` what the steps so far produce.
 pub struct Saga<'a, In, Out, E> {
     stage: StageFn<'a, In, Out, E>,
+    plan: Vec<PlannedStep>,
     on_compensation_failure: OnCompensationFailure,
 }
 
@@ -175,6 +189,11 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
                     }
                 })
             }),
+            plan: vec![PlannedStep {
+                name,
+                description: String::new(),
+                reversible: true,
+            }],
             on_compensation_failure: OnCompensationFailure::default(),
         }
     }
@@ -194,7 +213,14 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
         CFut: Future<Output = Result<(), E>> + Send + 'a,
     {
         let previous = self.stage;
+        let mut plan = self.plan;
+        plan.push(PlannedStep {
+            name,
+            description: String::new(),
+            reversible: true,
+        });
         Saga {
+            plan,
             stage: Box::new(move |input| {
                 Box::pin(async move {
                     let Stage {
@@ -249,7 +275,27 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
         A: FnOnce(Out) -> AFut + Send + 'a,
         AFut: Future<Output = Result<Next, E>> + Send + 'a,
     {
-        self.then(name, action, |_| async { Ok(()) })
+        let mut saga = self.then(name, action, |_| async { Ok(()) });
+        if let Some(last) = saga.plan.last_mut() {
+            last.reversible = false;
+        }
+        saga
+    }
+
+    /// Say in words what the step added last does, for [`plan`](Self::plan). Nothing runs differently.
+    #[must_use]
+    pub fn describe(mut self, description: impl Into<String>) -> Self {
+        if let Some(last) = self.plan.last_mut() {
+            last.description = description.into();
+        }
+        self
+    }
+
+    /// The steps in the order they run, with their descriptions and whether each can be undone: a dry run. Nothing is run, no closure is called, so it can be
+    /// shown to a person and confirmed before [`run`](Self::run). Compensations run in the opposite order.
+    #[must_use]
+    pub fn plan(&self) -> Vec<PlannedStep> {
+        self.plan.clone()
     }
 
     /// What to do when a compensation fails.

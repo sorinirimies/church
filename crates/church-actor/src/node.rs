@@ -159,6 +159,8 @@ pub struct NodeStats {
     pub refused: u64,
     /// Messages that arrived but did not decode (acknowledged and dropped).
     pub undecodable: u64,
+    /// Messages and questions the authorizer of an exposed name refused ([`Node::expose_if`], [`Node::expose_ask_if`]): acknowledged and dropped.
+    pub denied: u64,
     /// Bytes received that were not a frame.
     pub bad_frames: u64,
     /// Errors from the transport.
@@ -179,6 +181,7 @@ struct Counters {
     refused: AtomicU64,
     journal_errors: AtomicU64,
     undecodable: AtomicU64,
+    denied: AtomicU64,
     bad_frames: AtomicU64,
     transport_errors: AtomicU64,
 }
@@ -193,6 +196,8 @@ enum Delivery {
     Full,
     Closed,
     Undecodable,
+    /// The authorizer of the exposed name said no: acknowledged (so it is not sent again) and dropped.
+    Denied,
 }
 
 /// What an exposed name does with a message: who sent it, and its bytes.
@@ -211,6 +216,8 @@ enum Answered {
     Reply(Arc<[u8]>),
     /// The actor took the question and dropped the reply.
     NoReply,
+    /// The node refused the question.
+    Denied,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -411,6 +418,7 @@ impl<T: Transport> Node<T> {
             refused: get(&c.refused),
             journal_errors: get(&c.journal_errors),
             undecodable: get(&c.undecodable),
+            denied: get(&c.denied),
             bad_frames: get(&c.bad_frames),
             transport_errors: get(&c.transport_errors),
         }
@@ -428,15 +436,34 @@ impl<T: Transport> Node<T> {
         M: Send + 'static,
         C: Codec<M>,
     {
+        self.expose_if(name, addr, codec, |_, _| true);
+    }
+
+    /// [`expose`](Self::expose), where `allow(sender, &message)` decides for each message whether that node may send it. A refused message is acknowledged (so it is not
+    /// sent again) and dropped, and counted in [`NodeStats::denied`]. Who the sender is can be trusted only as far as the transport makes it so: use
+    /// [`Authenticated`](crate::Authenticated) or `Sealed` (feature `secure`), or the name is whatever the frame claims.
+    pub fn expose_if<M, C>(
+        &self,
+        name: &str,
+        addr: &Addr<M>,
+        codec: C,
+        allow: impl Fn(&NodeId, &M) -> bool + Send + Sync + 'static,
+    ) where
+        M: Send + 'static,
+        C: Codec<M>,
+    {
         let addr = addr.clone();
-        let route: Route = Arc::new(move |_: &NodeId, bytes: &[u8]| match codec.decode(bytes) {
-            Err(_) => Delivery::Undecodable,
-            Ok(m) => match addr.try_send(m) {
-                Ok(()) => Delivery::Delivered,
-                Err(SendError::Full(_)) => Delivery::Full,
-                Err(SendError::Closed(_)) => Delivery::Closed,
+        let route: Route = Arc::new(
+            move |from: &NodeId, bytes: &[u8]| match codec.decode(bytes) {
+                Err(_) => Delivery::Undecodable,
+                Ok(m) if !allow(from, &m) => Delivery::Denied,
+                Ok(m) => match addr.try_send(m) {
+                    Ok(()) => Delivery::Delivered,
+                    Err(SendError::Full(_)) => Delivery::Full,
+                    Err(SendError::Closed(_)) => Delivery::Closed,
+                },
             },
-        });
+        );
         atomically_blocking(|tx| {
             self.inner
                 .routes
@@ -459,6 +486,26 @@ impl<T: Transport> Node<T> {
         Q: Send + 'static,
         R: Send + 'static,
     {
+        self.expose_ask_if(name, addr, question, answer, |_, _| true, make);
+    }
+
+    /// [`expose_ask`](Self::expose_ask), where `allow(asker, &question)` decides for each question whether that node may ask it (a coordinator: a node may ask about
+    /// itself and not about others). A refused question never reaches the actor, is counted in [`NodeStats::denied`], and the asker is told at once
+    /// ([`RemoteAskError::Denied`]) instead of waiting out its time. Who the asker is can be trusted only as far as the transport makes it so: see
+    /// [`expose_if`](Self::expose_if).
+    pub fn expose_ask_if<M, Q, R>(
+        &self,
+        name: &str,
+        addr: &Addr<M>,
+        question: impl Codec<Q>,
+        answer: impl Codec<R>,
+        allow: impl Fn(&NodeId, &Q) -> bool + Send + Sync + 'static,
+        make: impl Fn(Q, Reply<R>) -> M + Send + Sync + 'static,
+    ) where
+        M: Send + 'static,
+        Q: Send + 'static,
+        R: Send + 'static,
+    {
         let addr = addr.clone();
         let answer = Arc::new(answer);
         // weak: the route lives inside the node, and must not keep it alive
@@ -471,6 +518,20 @@ impl<T: Transport> Node<T> {
             let Ok(q) = question.decode(body) else {
                 return Delivery::Undecodable;
             };
+            if !allow(from, &q) {
+                // told at once, so the asker need not wait out its time
+                let (node, from, id) = (node.clone(), from.clone(), *id);
+                tokio::spawn(async move {
+                    let mut payload = id.to_vec();
+                    payload.push(2);
+                    if let Some(inner) = node.upgrade() {
+                        let _ = Node { inner }
+                            .post(&from, REPLY_ROUTE, payload, Keep::No)
+                            .await;
+                    }
+                });
+                return Delivery::Denied;
+            }
             let (reply, answered) = Reply::channel();
             match addr.try_send(make(q, reply)) {
                 Ok(()) => {}
@@ -608,6 +669,7 @@ impl<T: Transport> Node<T> {
         let id = u64::from_le_bytes(id.try_into().unwrap_or_default());
         let answer = match rest.split_first() {
             Some((1, body)) => Answered::Reply(Arc::from(body)),
+            Some((2, _)) => Answered::Denied,
             _ => Answered::NoReply,
         };
         let waiting = atomically_blocking(|tx| {
@@ -757,6 +819,7 @@ impl<T: Transport> Node<T> {
         match route(from, &frame.payload) {
             Delivery::Delivered => bump(&counters.received),
             Delivery::Undecodable => bump(&counters.undecodable),
+            Delivery::Denied => bump(&counters.denied),
             Delivery::Full | Delivery::Closed => {
                 // not in a mailbox: say nothing, the sender will try again
                 bump(&counters.backpressure);
@@ -1021,6 +1084,8 @@ pub enum RemoteAskError {
     TimedOut,
     /// An answer came and did not decode.
     Undecodable(CodecError),
+    /// The node asked refused the question: the authorizer of the exposed name ([`Node::expose_ask_if`]) said this node may not ask it.
+    Denied,
 }
 
 impl std::fmt::Display for RemoteAskError {
@@ -1030,6 +1095,7 @@ impl std::fmt::Display for RemoteAskError {
             Self::Undelivered => f.write_str("the question was not delivered"),
             Self::NoReply => f.write_str("the actor did not answer"),
             Self::TimedOut => f.write_str("no answer in time"),
+            Self::Denied => f.write_str("the question was refused"),
             Self::Undecodable(e) => write!(f, "the answer: {e}"),
         }
     }
@@ -1114,6 +1180,7 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
                 match now {
                     Answered::Reply(bytes) => return Ok(bytes),
                     Answered::NoReply => return Err(RemoteAskError::NoReply),
+                    Answered::Denied => return Err(RemoteAskError::Denied),
                     Answered::Waiting => {}
                 }
                 tokio::select! {

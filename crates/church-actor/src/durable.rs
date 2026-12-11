@@ -1,0 +1,351 @@
+//! A [`DurableMap`]: a transactional map ([`TMap`]) that survives a restart, for what a coordinator must not forget (a registry of peers, leases, settings).
+//!
+//! Reads are the map's own: lock-free, and they compose with other variables in one transaction ([`DurableMap::get_in`], [`DurableMap::entries_in`]).
+//! Writes go through one lock, because a write has an effect (a line in a file) that a transaction, which may run many times, must not have: the record is
+//! written **before** the map changes (so a write that fails changes nothing), and the writes are in the order they took effect. A restart reads the file back.
+//!
+//! The file is a snapshot with a log behind it, in one: [`DurableMap::compact`] writes every entry to a new file and renames it over the old one (so a crash
+//! leaves the old or the new, never half), and the log grows from there. It compacts by itself when the log has grown far past what the map holds.
+//! A record cut short by a crash, or damaged, ends the reading, and the file is cut back to the last whole record so that new records are not hidden behind it.
+//!
+//! With `sync` on, every record is flushed to the disk before the write returns (a power cut loses nothing acknowledged); off, only a crash of the process
+//! does not lose it.
+
+use church_stm::{Stm, TMap, Tx, atomically_blocking};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::hash::Hash;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// A key or a value that can be written to a file and read back.
+pub trait Persist: Sized {
+    /// The bytes.
+    fn to_bytes(&self) -> Vec<u8>;
+    /// The value from `bytes`; `None` when they are not one (the record is then taken as damaged).
+    fn from_bytes(bytes: &[u8]) -> Option<Self>;
+}
+
+impl Persist for String {
+    fn to_bytes(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}
+
+impl Persist for Vec<u8> {
+    fn to_bytes(&self) -> Vec<u8> {
+        self.clone()
+    }
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(bytes.to_vec())
+    }
+}
+
+macro_rules! persist_int {
+    ($($t:ty),*) => {$(
+        impl Persist for $t {
+            fn to_bytes(&self) -> Vec<u8> {
+                self.to_le_bytes().to_vec()
+            }
+            fn from_bytes(bytes: &[u8]) -> Option<Self> {
+                Some(Self::from_le_bytes(bytes.try_into().ok()?))
+            }
+        }
+    )*};
+}
+persist_int!(u8, u16, u32, u64, i32, i64);
+
+const PUT: u8 = 1;
+const DELETE: u8 = 2;
+/// The log is compacted when it holds more than this many records and more than `COMPACT_RATIO` times what the map holds.
+const COMPACT_MIN: u64 = 1_024;
+const COMPACT_RATIO: u64 = 4;
+
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+fn record(kind: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "a record too large");
+    let mut body = vec![kind];
+    body.extend_from_slice(
+        &u32::try_from(key.len())
+            .map_err(|_| too_large())?
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(key);
+    body.extend_from_slice(value);
+    let mut out = u32::try_from(body.len())
+        .map_err(|_| too_large())?
+        .to_le_bytes()
+        .to_vec();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&checksum(&body).to_le_bytes());
+    Ok(out)
+}
+
+/// What the whole records of `bytes` say, and how many bytes they take (the rest is a torn or damaged end).
+fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> (HashMap<K, V>, u64, usize) {
+    let (mut map, mut records, mut at) = (HashMap::new(), 0u64, 0usize);
+    while let Some(len) = bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    {
+        let body_at = at + 4;
+        let Some(end) = body_at.checked_add(len as usize) else {
+            break;
+        };
+        let (Some(body), Some(sum)) = (
+            bytes.get(body_at..end),
+            bytes
+                .get(end..end + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes),
+        ) else {
+            break;
+        };
+        if checksum(body) != sum {
+            break;
+        }
+        let parsed = (|| {
+            let (kind, rest) = body.split_first()?;
+            let (klen, rest) = rest.split_first_chunk::<4>()?;
+            let (key, value) = rest.split_at_checked(u32::from_le_bytes(*klen) as usize)?;
+            let key = K::from_bytes(key)?;
+            match *kind {
+                PUT => Some((key, Some(V::from_bytes(value)?))),
+                DELETE => Some((key, None)),
+                _ => None,
+            }
+        })();
+        // a record whose checksum is right and whose content is not understood is damage of another kind: the reading stops there too
+        let Some((key, value)) = parsed else { break };
+        match value {
+            Some(v) => map.insert(key, v),
+            None => map.remove(&key),
+        };
+        records += 1;
+        at = end + 4;
+    }
+    (map, records, at)
+}
+
+struct Log {
+    file: File,
+    path: PathBuf,
+    sync: bool,
+    /// Records in the file, whole ones.
+    records: u64,
+}
+
+/// A transactional map that is kept in a file. See the module docs above.
+pub struct DurableMap<K, V> {
+    map: TMap<K, V>,
+    log: Mutex<Log>,
+}
+
+impl<K, V> std::fmt::Debug for DurableMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableMap").finish_non_exhaustive()
+    }
+}
+
+impl<K, V> DurableMap<K, V>
+where
+    K: Persist + Hash + Eq + Clone + Send + Sync + 'static,
+    V: Persist + Clone + Send + Sync + 'static,
+{
+    /// The map kept in the file at `path`: what the file holds is read, and a file that is not there is made. With `sync` every write is flushed to the
+    /// disk before it returns.
+    ///
+    /// # Errors
+    ///
+    /// The file could not be read, cut back to its last whole record, or opened for writing.
+    pub fn open(path: impl AsRef<Path>, sync: bool) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut bytes = Vec::new();
+        match File::open(&path) {
+            Ok(mut f) => {
+                f.read_to_end(&mut bytes)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let (entries, records, whole) = replay::<K, V>(&bytes);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if whole < bytes.len() {
+            // a torn or damaged end: cut it off, or what is written next would hide behind it
+            file.set_len(whole as u64)?;
+        }
+        let map = TMap::new();
+        atomically_blocking(|tx| {
+            for (k, v) in &entries {
+                map.insert(tx, k.clone(), v.clone())?;
+            }
+            Ok(())
+        });
+        Ok(Self {
+            map,
+            log: Mutex::new(Log {
+                file,
+                path,
+                sync,
+                records,
+            }),
+        })
+    }
+
+    fn log(&self) -> MutexGuard<'_, Log> {
+        // a writer that panicked left at worst a torn record, which reading cuts off
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(log: &mut Log, bytes: &[u8]) -> io::Result<()> {
+        log.file.write_all(bytes)?;
+        if log.sync {
+            log.file.sync_data()?;
+        }
+        log.records += 1;
+        Ok(())
+    }
+
+    /// Set `key` to `value`; what it was. The record is on file before the map changes: when this fails, nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// The record could not be written (or is too large).
+    pub fn insert(&self, key: K, value: V) -> io::Result<Option<V>> {
+        let bytes = record(PUT, &key.to_bytes(), &value.to_bytes())?;
+        let mut log = self.log();
+        Self::write(&mut log, &bytes)?;
+        let old = atomically_blocking(|tx| self.map.insert(tx, key.clone(), value.clone()));
+        // the write took effect: a compaction that fails now is tried again at the next one, it is not this write's error
+        let _ = self.maybe_compact(&mut log);
+        Ok(old)
+    }
+
+    /// Remove `key`; what it was. Nothing is written when it was not there.
+    ///
+    /// # Errors
+    ///
+    /// The record could not be written.
+    pub fn remove(&self, key: &K) -> io::Result<Option<V>> {
+        let mut log = self.log();
+        // writers go one at a time (this lock), so what is there now is there when the record is written
+        if !atomically_blocking(|tx| self.map.contains_key(tx, key)) {
+            return Ok(None);
+        }
+        let bytes = record(DELETE, &key.to_bytes(), &[])?;
+        Self::write(&mut log, &bytes)?;
+        let old = atomically_blocking(|tx| self.map.remove(tx, key));
+        // the write took effect: a compaction that fails now is tried again at the next one, it is not this write's error
+        let _ = self.maybe_compact(&mut log);
+        Ok(old)
+    }
+
+    /// The value for `key`.
+    #[must_use]
+    pub fn get(&self, key: &K) -> Option<V> {
+        atomically_blocking(|tx| self.map.get(tx, key))
+    }
+
+    /// Every entry, taken together at one moment.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(K, V)> {
+        atomically_blocking(|tx| self.map.entries(tx))
+    }
+
+    /// How many entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        atomically_blocking(|tx| self.map.len(tx))
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// [`get`](Self::get) inside a transaction, to read it together with other variables at one moment.
+    ///
+    /// # Errors
+    ///
+    /// An `Abort` to pass on with `?`.
+    pub fn get_in(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
+        self.map.get(tx, key)
+    }
+
+    /// [`entries`](Self::entries) inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// An `Abort` to pass on with `?`.
+    pub fn entries_in(&self, tx: &mut Tx) -> Stm<Vec<(K, V)>> {
+        self.map.entries(tx)
+    }
+
+    /// Records in the file now (the entries, and what was changed since the last compaction).
+    #[must_use]
+    pub fn log_records(&self) -> u64 {
+        self.log().records
+    }
+
+    /// Write the file anew with one record per entry, and put it in place of the old one. A crash in the middle leaves the old file or the new one.
+    ///
+    /// # Errors
+    ///
+    /// The new file could not be written or put in place; the old one is then still the file.
+    pub fn compact(&self) -> io::Result<()> {
+        let mut log = self.log();
+        self.compact_locked(&mut log)
+    }
+
+    fn maybe_compact(&self, log: &mut Log) -> io::Result<()> {
+        if log.records > COMPACT_MIN {
+            let live = atomically_blocking(|tx| self.map.len(tx)) as u64;
+            if log.records > COMPACT_RATIO * live.max(1) {
+                return self.compact_locked(log);
+            }
+        }
+        Ok(())
+    }
+
+    fn compact_locked(&self, log: &mut Log) -> io::Result<()> {
+        let entries = atomically_blocking(|tx| self.map.entries(tx));
+        let mut bytes = Vec::new();
+        for (k, v) in &entries {
+            bytes.extend(record(PUT, &k.to_bytes(), &v.to_bytes())?);
+        }
+        let tmp = log.path.with_extension("compacting");
+        // the handle that writes the new file is the one kept: it follows the file through the rename, so there is no moment when the log
+        // is a file nobody can find
+        let mut out = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .append(false)
+            .open(&tmp)?;
+        out.write_all(&bytes)?;
+        out.sync_all()?;
+        drop(out);
+        let new = OpenOptions::new().append(true).open(&tmp)?;
+        fs::rename(&tmp, &log.path)?;
+        if let Some(dir) = log.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // so the rename itself survives a power cut; not every platform can open a directory
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        log.file = new;
+        log.records = entries.len() as u64;
+        Ok(())
+    }
+}
