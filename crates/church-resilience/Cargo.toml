@@ -29,7 +29,7 @@ church-clock = { workspace = true }
 church-schedule = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt"], optional = true }
 async-lock = { workspace = true }
-hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 spin = { workspace = true }
 
 [features]
