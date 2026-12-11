@@ -21,6 +21,9 @@ use ../project.nu [AUTO_RELEASE]
 
 export const LOCKFILES = ["Cargo.lock" "fuzz/Cargo.lock"]
 
+# What `cargo vet` records (when the repository uses it): refreshed with the lockfile, committed with it.
+export const VET = "supply-chain"
+
 # A version's semver-compatible series: 1.4.2 → 1, 0.53.5 → 0.53, 0.0.3 → 0.0.3.
 export def series [version: string]: nothing -> string {
     let p = $version | split row "+" | first | split row "-" | first | split row "."
@@ -137,6 +140,25 @@ def update_in [dir: string] {
 def "main update" [] {
     update_in "."
     if ("fuzz/Cargo.toml" | path exists) { update_in "fuzz" }
+    refresh_vet
+}
+
+# Keep the record of what was reviewed in step with what is locked: a bump brings versions nobody has reviewed, and `cargo vet` reports them (it never blocks a merge:
+# see security.yml). The new ones are written as exemptions, "not reviewed", which is what they are. Only where the repository uses cargo vet and the tool is there.
+def refresh_vet [] {
+    if not ($VET | path exists) { return }
+    if (which cargo-vet | is-empty) {
+        print -e "supply-chain/ is there but cargo-vet is not installed: the exemptions are not refreshed"
+        return
+    }
+    do { ^cargo vet regenerate imports } | complete | ignore
+    ^cargo vet regenerate exemptions
+}
+
+# What to stage for a commit of the update: the lockfiles, and what cargo vet records.
+def staged [] {
+    let vet = if ($VET | path exists) { [$VET] } else { [] }
+    (present $LOCKFILES (ignored $LOCKFILES)) ++ $vet
 }
 
 # The subjects of the commits since the last tag (all of them when there is none).
@@ -147,7 +169,7 @@ def commits_since_tag []: nothing -> list<string> {
 }
 
 def "main changed" [] {
-    let files = present $LOCKFILES
+    let files = (present $LOCKFILES) ++ (if ($VET | path exists) { [$VET] } else { [] })
     let r = do { ^git diff --quiet -- ...$files } | complete
     let raised = (manifests | any {|m| pins_changed (committed $m) (open $m) })
     let releasable = only_dependency_commits (commits_since_tag)
@@ -166,7 +188,7 @@ def "main commit" [bot: string, email: string] {
     ^git config user.name $bot
     ^git config user.email $email
     # the manifests too: they only differ when the requirements were raised and no release was made for it
-    ^git add ...(manifests) ...(present $LOCKFILES (ignored $LOCKFILES))
+    ^git add ...(manifests) ...(staged)
     let raised = (manifests | any {|m| pins_changed (committed $m) (open $m) })
     let date = (date now | date to-timezone UTC | format date "%Y-%m-%d")
     ^git commit -m (if $raised { upgrade_message $date } else { commit_message $date })
@@ -185,7 +207,7 @@ def "main upgrade" [] {
 def "main release" [bot: string, email: string] {
     ^git config user.name $bot
     ^git config user.email $email
-    ^git add ...(manifests) ...(present $LOCKFILES (ignored $LOCKFILES))
+    ^git add ...(manifests) ...(staged)
     ^git commit -m (upgrade_message (today))
     let next = next_patch (cargo_version (open Cargo.toml))
     ^nu scripts/bump_version.nu $next --yes --skip-checks

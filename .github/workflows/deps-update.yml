@@ -63,6 +63,9 @@ jobs:
       - name: Mode
         id: mode
         run: nu scripts/project.nu auto-release >> "$GITHUB_OUTPUT"
+      # the record of what was reviewed (supply-chain/) is refreshed with the lockfile
+      - name: Install cargo-vet
+        run: cargo install cargo-vet --locked
       - name: cargo update
         if: steps.mode.outputs.auto_release != 'true'
         run: nu scripts/ci/deps_update.nu update

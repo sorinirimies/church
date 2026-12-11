@@ -4,7 +4,7 @@
 
 use std/assert
 use runner.nu *
-use ../ci/deps_update.nu [present commit_message series lock_versions downgrades pins pins_changed next_patch upgrade_message only_dependency_commits]
+use ../ci/deps_update.nu [present commit_message series lock_versions downgrades pins pins_changed next_patch upgrade_message only_dependency_commits VET]
 use ../ci/publish_crate.nu [already_published package_args]
 use ../ci/apt.nu [commands]
 use ../ci/extra_checks.nu [has_features semver_skip]
@@ -289,4 +289,9 @@ def "test deps_update: an unattended release only when nothing but dependency bu
     assert (not (only_dependency_commits ["test: more"]))
     # a bump that only looks like one
     assert (not (only_dependency_commits ["feat: chore(deps) in the middle"]))
+}
+
+def "test deps_update: the vet record is a directory the nightly stages with the lockfiles" [] {
+    assert equal $VET "supply-chain"
+    assert ($VET | path exists)
 }
