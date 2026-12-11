@@ -1,8 +1,8 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Auto-merge — merge Dependabot PRs once CI passed on them
 # ──────────────────────────────────────────────────────────────────────────────
-# Dependabot only bumps GitHub Actions (.github/dependabot.yml); Cargo updates come
-# from the nightly deps-update workflow. Every bump is merged once CI is green,
+# Dependabot bumps GitHub Actions and Cargo requirements (.github/dependabot.yml);
+# Cargo updates inside the ranges come from the nightly deps-update workflow. Every bump is merged once CI is green,
 # majors included, as the Gitea nightly does (scripts/ci/actions_update.nu). PRs
 # CI judged before this ran are merged by the nightly sweep (deps-update.yml).
 #

@@ -1,7 +1,8 @@
-# Dependabot — keep GitHub Actions up to date
-# Cargo dependency upgrades are handled by the Nightly Dependency Upgrade
-# workflow (`.gitea/workflows/nightly-deps.yml`), so only the github-actions
-# ecosystem is configured here.
+# Dependabot — keep GitHub Actions and Cargo up to date. Every PR is merged by
+# auto-merge.yml once CI is green (majors included).
+# `cargo update` inside the semver ranges is the nightly deps-update workflow;
+# Dependabot here covers what it cannot: a bump that changes a Cargo.toml
+# requirement (a new major, or a 0.x minor), for the workspace and for fuzz/.
 
 version: 2
 updates:
@@ -18,3 +19,23 @@ updates:
     commit-message:
       prefix: "ci(deps):"
     open-pull-requests-limit: 5
+
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /fuzz
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    labels:
+      - dependencies
+      - rust
+    commit-message:
+      prefix: "chore(deps):"
+    open-pull-requests-limit: 5
+    groups:
+      # one PR for every patch and minor bump; a major is its own PR so a break is easy to find
+      cargo-minor:
+        update-types: [minor, patch]

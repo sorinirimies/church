@@ -8,7 +8,7 @@
 #                                                PR whose checks all passed; ask
 #                                                Dependabot to rebase conflicting ones
 #
-# Dependabot only bumps GitHub Actions here (.github/dependabot.yml), majors
+# Dependabot bumps GitHub Actions and Cargo here (.github/dependabot.yml), majors
 # included: the Gitea nightly (actions_update.nu) takes majors unattended too, and
 # CI passing on the PR shows the workflows still run. Prints merged=<numbers>.
 # GITHUB_TOKEN cannot merge a PR that changes .github/workflows/*: pass GH_PAT.
