@@ -131,9 +131,11 @@ the time: `now_ms` is any counter that does not go backwards.
 
 ## On the wire
 
+The protocol is written down in [`docs/church-seal-spec.md`](../../docs/church-seal-spec.md), with test vectors (`tests/vectors.json`) that a test checks byte for byte: a second implementation can be checked against them. The specification describes what the code does; it has not been reviewed by a cryptographer either.
+
 | | Size |
 |---|---|
-| The handshake, once per pair of peers (and after a restart or a rekey) | three hellos and a 41-byte confirmation, about 9 kB together |
+| The handshake, once per pair of peers (and after a restart or a rekey) | three hellos (2 346, 3 434 and 3 434 bytes) and a 25-byte confirmation, about 9.2 kB together |
 | Every message after that | 49 bytes more than the message: a header (kind, keys, number; 17), a tag over the header (16), the message's tag (16) |
 | A public identity | 1 216 bytes |
 | A secret identity | 96 bytes |
@@ -177,6 +179,7 @@ Per message it is one AEAD and three HMACs (the two steps of the key chain and t
 - Each safeguard was switched off in the code to see a test fail: the chain step, forgetting the one-time secrets, every tag, each secret in the key
   derivation and the proof of possession, the pre-shared key, deriving before a message opens, sealing only under confirmed keys, never going back to
   older keys, the window size, and answering unknown keys.
+- The wire bytes of a whole session are pinned (`tests/vectors.rs`), and the formulas of the specification (the header tag, the message key, the chain step, the AEAD, the key schedule and its input order) are recomputed in tests from the keys of a real session.
 - Two bugs that the rekey tests found before release: a message sealed under two sets of keys arrived twice, and a rekey stopped silently when only
   one side had heard from the other.
 

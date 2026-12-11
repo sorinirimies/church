@@ -24,6 +24,7 @@
 
 extern crate alloc;
 
+mod retry;
 // durable sagas share their log through an `Arc`: not on a chip with no atomic compare-and-swap
 #[cfg(target_has_atomic = "ptr")]
 mod durable;
@@ -34,6 +35,9 @@ mod file_log;
 pub use durable::{DurableError, DurableSaga, LogEvent, Persist, ResumeError, SagaLog};
 #[cfg(feature = "std")]
 pub use file_log::{FileSagaLog, MemoryLog};
+#[cfg(feature = "retry")]
+pub use retry::retried;
+pub use retry::{Bounded, bounded};
 
 use alloc::boxed::Box;
 use alloc::string::String;

@@ -156,7 +156,10 @@ async fn traffic_and_probes_agree_a_node_is_gone_and_recover_each_on_its_own_ter
     net.partition(&a, &b);
     let mut down_at = None;
     while down_at.is_none() {
-        if monitor.changed().await == Some(PeerState::Down) {
+        let change = tokio::time::timeout(ms(60_000), monitor.changed())
+            .await
+            .expect("the monitor reports the node down within a minute");
+        if change == Some(PeerState::Down) {
             down_at = Some(u64::try_from(t0.elapsed().as_millis()).expect("small"));
         }
     }
@@ -195,7 +198,10 @@ async fn traffic_and_probes_agree_a_node_is_gone_and_recover_each_on_its_own_ter
     // the node comes back: the monitor sees it at its next probe, the breaker is still open until its reset time has passed
     net.heal();
     let healed = u64::try_from(t0.elapsed().as_millis()).expect("small");
-    assert_eq!(monitor.changed().await, Some(PeerState::Up));
+    let back = tokio::time::timeout(ms(60_000), monitor.changed())
+        .await
+        .expect("the monitor reports the node up again within a minute");
+    assert_eq!(back, Some(PeerState::Up));
     let up_at = u64::try_from(t0.elapsed().as_millis()).expect("small");
     assert!(
         up_at - healed <= 1_100,

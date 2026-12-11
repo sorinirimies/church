@@ -225,9 +225,15 @@ async fn when_the_group_escalates_the_client_finds_what_it_sends_to_the_dead_act
         send(&s, "ledger", Msg::Crash).await,
         Confirmation::Delivered
     );
-    assert_eq!(group.failed().await, 0);
+    let failed = tokio::time::timeout(ms(60_000), group.failed()).await;
+    assert_eq!(failed, Ok(0), "the group reports the failure");
     assert_eq!(ledger.join().await, Exit::GaveUp);
-    assert_eq!(index.join().await, Exit::Escalated);
+    let index_exit = tokio::time::timeout(ms(60_000), index.join()).await;
+    assert_eq!(
+        index_exit,
+        Ok(Exit::Escalated),
+        "the index is stopped with it, not left running"
+    );
 
     // the client sends to the actor that is gone: the mailbox is closed, nothing is acknowledged, and after its resends the message is given up on
     let started = tokio::time::Instant::now();

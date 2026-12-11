@@ -84,13 +84,22 @@ impl<T> Sealed<T> {
         self.channel().remember_hellos_from(node.as_str(), n)
     }
 
+    /// Drop every key shared with `node` now (see [`Channel::expire`]): what a restart that kept only the identity looks like from outside. Whether `node` is trusted.
+    pub fn expire_keys(&self, node: &NodeId) -> bool {
+        self.channel().expire(node.as_str())
+    }
+
     /// How long ago the keys in use with `node` were made; `None` when there are none.
     #[must_use]
     pub fn key_age(&self, node: &NodeId) -> Option<std::time::Duration> {
-        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.channel()
-            .key_age_ms(node.as_str(), now_ms)
+            .key_age_ms(node.as_str(), self.now_ms())
             .map(std::time::Duration::from_millis)
+    }
+
+    /// Milliseconds since this transport was made: the clock the channel is given (monotonic, as it asks).
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn channel(&self) -> MutexGuard<'_, Channel> {
@@ -132,7 +141,22 @@ impl<T: Transport> Transport for Sealed<T> {
     type Error = T::Error;
 
     async fn send(&self, to: &NodeId, frame: Vec<u8>) -> Result<(), T::Error> {
-        let sealing = self.channel().seal(to.as_str(), &frame);
+        let now_ms = self.now_ms();
+        let (sealing, rekey) = {
+            let mut channel = self.channel();
+            let sealing = channel.seal_at(to.as_str(), &frame, now_ms);
+            // a peer that has said nothing for as long as [`church_seal::Settings::silent_rekey_ms`] may have dropped the keys: new keys are the way back, and
+            // this is where a resend (the only thing that keeps sending into silence) passes
+            let rekey = if channel.wants_rekey(to.as_str(), now_ms) {
+                channel.rekey_at(to.as_str(), now_ms)
+            } else {
+                Vec::new()
+            };
+            (sealing, rekey)
+        };
+        for hello in rekey {
+            self.inner.send(to, hello).await?;
+        }
         for sealed in sealing.frames {
             self.inner.send(to, sealed).await?;
         }
@@ -144,7 +168,7 @@ impl<T: Transport> Transport for Sealed<T> {
             let Some((from, bytes)) = self.inner.receive().await? else {
                 return Ok(None);
             };
-            let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let now_ms = self.now_ms();
             let opened = self.channel().open(from.as_str(), &bytes, now_ms);
             for reply in opened.reply {
                 // a lost hello is said again when the next frame cannot be opened

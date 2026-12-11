@@ -12,7 +12,7 @@ cargo add church-actor
 | `secure` | `Sealed`: every frame between two nodes goes through a [`church-seal`](../church-seal) channel: an identity per node, hybrid post-quantum keys, a key per frame |
 | `auth` | `Authenticated`: one shared key, an HMAC-SHA256 tag on every frame (the light option, when all nodes are yours and the wire is already private) |
 
-Rust 1.93 or newer. `unsafe` is forbidden.
+Rust 1.90 or newer. `unsafe` is forbidden.
 
 ## Actors on one machine
 

@@ -63,7 +63,7 @@ cargo add church-saga          # no dependencies
 
 </details>
 
-**Rust:** 1.90 or newer for `church-stm`, `church-schedule`, `church-saga` and `church-seal`; 1.93 for `church-resilience` and `church-actor`.
+**Rust:** 1.90 or newer for every crate but one: `church-clock`, `church-stm`, `church-schedule`, `church-saga`, `church-seal`, `church-actor` and `church-sim`. `church-resilience` needs 1.93 (a compiler limit in its generic async policies, measured in `docs/roadmap.md`).
 
 ### Three ways to build
 

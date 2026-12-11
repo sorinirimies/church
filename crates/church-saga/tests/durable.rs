@@ -1,5 +1,7 @@
 //! Durable sagas: a saga cut off at any point is finished by the next life without redoing what was done, and what was half undone is undone to the end.
 
+#![cfg(feature = "std")]
+
 use church_saga::{
     DurableError, DurableSaga, FileSagaLog, LogEvent, MemoryLog, Persist, ResumeError, SagaLog,
 };

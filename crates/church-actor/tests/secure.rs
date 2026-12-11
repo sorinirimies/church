@@ -499,3 +499,113 @@ async fn nodes_can_change_keys_while_talking_and_use_a_pre_shared_key() {
             && !sealed_b.remember_hellos_from(&NodeId::new("nobody"), 1)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_accessors_of_a_sealed_transport_say_what_the_channel_under_it_holds() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (b, mut out, _keep) = receiver(&net, &wire, ib, &[("a", pa)]);
+    let (a, sealed_a) = node(&net, &wire, "a", ia, &[("b", pb)]);
+    let _running = a.start();
+    let sealed_b = Arc::clone(&b.1);
+    let (ida, idb) = (NodeId::new("a"), idb());
+
+    // nothing yet: no keys, no hello taken, nothing dropped or shed
+    assert_eq!(sealed_a.key_age(&idb), None);
+    assert_eq!(sealed_b.hellos_seen_from(&ida), None);
+    assert_eq!(
+        (
+            sealed_a.rejected(),
+            sealed_a.hellos_shed(),
+            sealed_a.not_sent()
+        ),
+        (0, 0, 0)
+    );
+
+    // a message makes the handshake: b takes a's hellos, both have keys, and a's first frame was not sealed
+    let to_b = a.remote(&idb, "sink", text());
+    assert_eq!(
+        to_b.send_confirmed(&"hello".to_string()).await,
+        Ok(Confirmation::Delivered)
+    );
+    assert_eq!(out.recv().await, Some("hello".to_string()));
+    let seen = sealed_b
+        .hellos_seen_from(&ida)
+        .expect("b has taken a hello of a");
+    assert!(seen > 0);
+    assert_eq!(
+        sealed_a.not_sent(),
+        1,
+        "exactly the first frame, which went before there was a key"
+    );
+    assert!(sealed_a.key_age(&idb).is_some() && sealed_b.key_age(&ida).is_some());
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(
+        sealed_a.key_age(&idb).expect("keys") >= Duration::from_millis(3_000),
+        "the age counts from when the keys were made"
+    );
+
+    // remembering hello numbers: a peer that is trusted takes it, one that is not does not; and it is what hellos_seen_from then says
+    assert!(sealed_b.remember_hellos_from(&ida, seen + 1_000));
+    assert_eq!(sealed_b.hellos_seen_from(&ida), Some(seen + 1_000));
+    assert!(!sealed_b.remember_hellos_from(&NodeId::new("nobody"), 5));
+    assert_eq!(sealed_b.hellos_seen_from(&NodeId::new("nobody")), None);
+
+    // dropping the keys: the age is gone, and a stranger is refused
+    assert!(sealed_a.expire_keys(&idb));
+    assert_eq!(sealed_a.key_age(&idb), None);
+    assert!(
+        !sealed_a.expire_keys(&NodeId::new("nobody")),
+        "only a node that is trusted has keys to drop"
+    );
+    assert!(sealed_a.distrust(&idb));
+    assert!(!sealed_a.distrust(&idb), "already not trusted");
+    assert!(
+        !sealed_a.trust(&NodeId::new("a"), &Identity::generate().public()),
+        "not oneself"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hello_budget_of_a_channel_is_visible_through_the_sealed_transport() {
+    let (net, wire) = (MemoryNetwork::new(), Wire::default());
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    // b has a budget of two hellos a second; a makes many
+    let idb_node = NodeId::new("b");
+    let tap = Tap {
+        inner: net.endpoint(&idb_node),
+        wire: Arc::clone(&wire),
+    };
+    let mut channel = church_actor::Channel::with_settings(
+        "b",
+        ib,
+        church_actor::SealSettings {
+            max_hellos_per_window: 2,
+            hello_window_ms: 1_000,
+            ..church_actor::SealSettings::default()
+        },
+    );
+    assert!(channel.trust("a", &pa));
+    let sealed_b = Arc::new(Sealed::with_channel(tap, channel));
+    let (a, sealed_a) = node(&net, &wire, "a", ia, &[("b", pb)]);
+    let ida = NodeId::new("a");
+    let _ = a;
+    assert_eq!(sealed_b.hellos_shed(), 0);
+    for _ in 0..5 {
+        sealed_a.rekey(&idb_node).await.expect("sent");
+    }
+    // drain what reached b through its transport: the budget lets two hellos in and sheds the rest
+    for _ in 0..5 {
+        let got = tokio::time::timeout(Duration::from_millis(50), sealed_b.receive()).await;
+        assert!(got.is_err() || matches!(got, Ok(Ok(None | Some(_)))));
+    }
+    assert_eq!(
+        sealed_b.hellos_shed(),
+        3,
+        "five fresh hellos, a budget of two"
+    );
+    assert_eq!(sealed_b.rejected(), 3, "the shed ones are also refused");
+    let _ = ida;
+}

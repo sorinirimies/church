@@ -166,6 +166,10 @@ pub struct Settings {
     pub max_hellos_per_window: u32,
     /// The length of the window `max_hellos_per_window` counts in, in the milliseconds of the `now_ms` given to [`Channel::open`]. Default 1 000.
     pub hello_window_ms: u64,
+    /// After this many milliseconds of sending (with [`Channel::seal_at`]) and hearing **nothing** from a peer, [`Channel::wants_rekey`] says to start new keys. A peer
+    /// that dropped the keys (it restarted, or it is an exposed peer that does not answer frames under keys it does not know) is silent in a way that
+    /// looks like a slow network from here; new keys are the way back. 0 is never (the default: a caller that has its own timer need not use it).
+    pub silent_rekey_ms: u64,
 }
 
 impl Default for Settings {
@@ -177,6 +181,7 @@ impl Default for Settings {
             hello_again_ms: 250,
             max_hellos_per_window: 0,
             hello_window_ms: 1_000,
+            silent_rekey_ms: 0,
         }
     }
 }
@@ -198,6 +203,7 @@ impl Settings {
             answer_unknown_keys: false,
             hello_again_ms: 1_000,
             max_hellos_per_window: 64,
+            silent_rekey_ms: 10_000,
             ..Self::default()
         }
     }
@@ -625,6 +631,11 @@ struct Peer {
     repeat_answered_at: Option<u64>,
     /// The `order` of the next keys made with the peer.
     next_order: u64,
+    /// When the peer last sent anything genuine, and when something was first sealed for it after that (the start of the silence), and when new keys were last asked
+    /// for because of it.
+    heard_at: Option<u64>,
+    silent_since: Option<u64>,
+    rekeyed_at: Option<u64>,
 }
 
 impl Drop for Peer {
@@ -1014,6 +1025,9 @@ impl Channel {
                 hello_again_at: None,
                 hello_seen: None,
                 repeat_answered_at: None,
+                heard_at: None,
+                silent_since: None,
+                rekeyed_at: None,
                 next_order: 0,
             },
         );
@@ -1127,6 +1141,47 @@ impl Channel {
             .collect();
     }
 
+    /// [`seal`](Self::seal), noting at `now_ms` that something was sent: the silence of a peer that never answers is counted from the first message sealed after it
+    /// last spoke ([`wants_rekey`](Self::wants_rekey)).
+    pub fn seal_at(&mut self, peer: &str, message: &[u8], now_ms: u64) -> Sealing {
+        let sealing = self.seal(peer, message);
+        if let Some(p) = self.peers.get_mut(peer)
+            && sealing.sealed
+            && p.silent_since.is_none()
+        {
+            p.silent_since = Some(now_ms);
+        }
+        sealing
+    }
+
+    /// Whether to start new keys with `peer` now ([`rekey`](Self::rekey)): [`Settings::silent_rekey_ms`] have passed since something was first sealed for it with
+    /// nothing genuine heard back, and no rekey was asked for within that time. Asking is free of side effects; call [`rekey_at`](Self::rekey_at) to do it.
+    #[must_use]
+    pub fn wants_rekey(&self, peer: &str, now_ms: u64) -> bool {
+        let limit = self.settings.silent_rekey_ms;
+        let Some(p) = self.peers.get(peer) else {
+            return false;
+        };
+        let Some(since) = p.silent_since else {
+            return false;
+        };
+        limit > 0
+            && now_ms.saturating_sub(since) >= limit
+            && p.rekeyed_at
+                .is_none_or(|at| now_ms.saturating_sub(at) >= limit)
+    }
+
+    /// [`rekey`](Self::rekey), remembering at `now_ms` that it was asked for (so [`wants_rekey`](Self::wants_rekey) waits a full period before saying so again).
+    pub fn rekey_at(&mut self, peer: &str, now_ms: u64) -> Vec<Vec<u8>> {
+        let frames = self.rekey(peer);
+        if !frames.is_empty()
+            && let Some(p) = self.peers.get_mut(peer)
+        {
+            p.rekeyed_at = Some(now_ms);
+        }
+        frames
+    }
+
     /// Seal `message` for `peer`. See [`Sealing`] for what comes back; each call uses a fresh key, so a message that has to go again is sealed again.
     pub fn seal(&mut self, peer: &str, message: &[u8]) -> Sealing {
         let Some(state) = self.peers.get_mut(peer) else {
@@ -1202,6 +1257,10 @@ impl Channel {
         });
         if opened.rejected {
             self.rejected += 1;
+        } else if let Some(p) = self.peers.get_mut(peer) {
+            // something genuine came from the peer: it is there, and holds keys it can use
+            p.heard_at = Some(now_ms);
+            p.silent_since = None;
         }
         opened
     }

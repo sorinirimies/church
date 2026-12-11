@@ -15,7 +15,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 | A timeout on a waiting transaction (`atomically` with a deadline) | stm | Not present: today it takes a `TVar` set by a timer and `or_else` |
 | Abort and retry counters per transaction site | stm | Lets a user see when STM is the bottleneck |
 | A rollback guard for a dropped saga (`run_detached`, or spawn the compensations on drop) | saga | The one footgun the README warns about |
-| Per-step timeout and a retry schedule for compensations | saga | Today: "wrap them yourself" |
+| ~~Per-step timeout and a retry schedule for compensations~~ done (`church_saga::retried` and `bounded`: the sleep and the timer are given, so the crate stays `no_std`) | saga | Today: "wrap them yourself" |
 | Which crate for which problem, cost tables side by side | README | Half there |
 
 ## 2. After that (0.8): the larger mechanisms
@@ -30,15 +30,15 @@ to the caller. Nothing here is promised; the order is the proposal.
 | ~~Journal group commit (one flush per batch)~~ done (`FileJournal` shares a flush between overlapping writers) | actor | `sync` is a flush per message today |
 | ~~A shared test harness crate: deterministic network (loss, reorder, delay, bandwidth), virtual clock, seeded faults~~ done (`church-sim`: for the delivery core; `Node` and a real transport are still tested with `MemoryNetwork` and church-integration) | new | `MemoryNetwork` and church-integration are most of it |
 | ~~Durable sagas: progress in a journal, compensations resumed after a crash~~ done (`DurableSaga`, `SagaLog`, `FileSagaLog`) | saga | The property a saga exists for |
-| MSRV 1.90 for church-resilience and church-actor, or the 1.93 parts behind a feature | resilience, actor | The 1.93 need is one compiler limit in generic async policies: check whether a different signature avoids it |
+| MSRV 1.90 for church-resilience and church-actor | resilience, actor | **Measured (`cargo +1.90 check --ignore-rust-version`):** `church-actor` (and `church-sim`) compile and pass their tests on 1.90: done, their `rust-version` is 1.90 and CI checks it. `church-resilience` fails on 1.90 at five places (`policy.rs` 125, 155 and 247, `stream.rs` 37, `tower.rs` 104): an `async move` block in a `-> impl Future + 'a` method of `Policy` where 1.90 reports that `F` and `Fut` "do not live long enough". The only way round is another signature for those methods, a breaking change to a trait everything builds on, for a compiler three minors older: not done |
 
 ## 3. Later, each its own piece of work
 
 | Item | Note |
 |---|---|
-| **A written church-seal specification with test vectors** | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
+| ~~**A written church-seal specification with test vectors**~~ done (`docs/church-seal-spec.md` and `crates/church-seal/tests/vectors.json`; what is still missing is a review by a cryptographer, a formal model, and a second implementation to check it against) | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
 | Session resumption for church-seal (export, import, skip the 9 kB handshake) | Phones and microcontrollers. Needs care: exported state is a key |
-| Automatic rekey when sealed frames go unanswered (`Sealed` or `Node`) | seal / actor | An exposed peer (`Settings::exposed()`) does not answer frames under unknown keys, so a peer that holds keys the other side dropped (after a storm of its own rekeys, or a restart of the other side) retries into silence until someone calls `rekey`. Found by `church-integration/tests/hello_flood_udp.rs`, which does the rekey by hand |
+| ~~Automatic rekey when sealed frames go unanswered (`Sealed` or `Node`)~~ done (`Settings::silent_rekey_ms`, `Channel::seal_at` / `wants_rekey` / `rekey_at`; `Sealed` does it itself; on in `Settings::exposed()` at 10 s) | seal / actor | An exposed peer (`Settings::exposed()`) does not answer frames under unknown keys, so a peer that holds keys the other side dropped (after a storm of its own rekeys, or a restart of the other side) retries into silence until someone calls `rekey`. Found by `church-integration/tests/hello_flood_udp.rs`, which does the rekey by hand |
 | Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first |
 | Persisted receiver de-duplication in church-actor | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
 | Deadline propagation through policies and across nodes | Needs a context type threaded through `Policy` and the wire: a breaking change |

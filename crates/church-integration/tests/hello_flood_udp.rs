@@ -65,8 +65,16 @@ async fn fleet() -> Fleet {
     let mut channel = Channel::with_settings("coord", ci, SealSettings::exposed());
     assert!(channel.trust("worker", &wp));
     let coord_sealed: SealedUdp = Arc::new(Sealed::with_channel(Arc::clone(&cu), channel));
-    let worker_sealed: SealedUdp = Arc::new(Sealed::new(Arc::clone(&wu), &wid, wi));
-    assert!(worker_sealed.trust(&cid, &cp));
+    let mut worker_channel = Channel::with_settings(
+        "worker",
+        wi,
+        SealSettings {
+            silent_rekey_ms: 2_000,
+            ..SealSettings::default()
+        },
+    );
+    assert!(worker_channel.trust("coord", &cp));
+    let worker_sealed: SealedUdp = Arc::new(Sealed::with_channel(Arc::clone(&wu), worker_channel));
     let config = || NodeConfig {
         resend: Schedule::constant(Duration::from_millis(100)).take(100),
         ..NodeConfig::default()
@@ -169,10 +177,8 @@ async fn valid_fresh_hellos_are_capped_per_second_and_the_coordinator_is_as_befo
         shed >= 100,
         "the budget refused hellos: {shed} of 400 (64 a second get through)"
     );
-    // one window later the worker connects and asks, as if nothing had happened. After a storm of its own rekeys it may hold keys the coordinator dropped
-    // (an exposed coordinator does not answer frames under unknown keys, so nothing would tell it): the way back is the documented one, a rekey.
+    // one window later the worker asks. After a storm of its own rekeys it may hold keys the exposed coordinator dropped, and the coordinator does not answer frames
+    // under keys it does not know: the worker's node keeps resending into silence, until `silent_rekey_ms` of it makes the transport start new keys by itself.
     tokio::time::sleep(Duration::from_millis(1_200)).await;
-    f.worker_sealed.rekey(&coord).await.expect("sent");
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(ask(&f, 9).await, Ok(10));
 }

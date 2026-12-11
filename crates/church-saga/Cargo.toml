@@ -18,12 +18,15 @@ name = "church_saga"
 path = "src/lib.rs"
 
 [dependencies]
+church-schedule = { workspace = true, optional = true }
 
 [features]
 # `MemoryLog` and `FileSagaLog` (the logs of durable sagas). Without it (`default-features = false`) the crate is `no_std` with `alloc`: the `SagaLog` trait is there
 # for a log of your own.
 default = ["std"]
-std = []
+std = ["retry", "church-schedule/std"]
+# `retried` (needs `church-schedule`, which needs atomics: not for a chip with none). `bounded` needs nothing and is always there.
+retry = ["dep:church-schedule"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }

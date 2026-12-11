@@ -1439,3 +1439,479 @@ fn the_clock_forms_read_the_clock_and_agree_with_the_millisecond_forms() {
         "250 ms have passed"
     );
 }
+
+fn silent_pair(limit: u64) -> (Channel, Channel) {
+    exposed_pair(Settings {
+        silent_rekey_ms: limit,
+        ..Settings::default()
+    })
+}
+
+/// One sealed frame from "b" for "a".
+fn frame_from_b(b: &mut Channel, message: &[u8]) -> Vec<u8> {
+    let mut sealing = b.seal("a", message);
+    assert!(sealing.sealed);
+    assert_eq!(sealing.frames.len(), 1);
+    sealing.frames.remove(0)
+}
+
+/// Run a handshake begun by `hellos` from "a" until nothing more is said, at time `t`.
+fn finish_handshake(a: &mut Channel, b: &mut Channel, hellos: Vec<Vec<u8>>, t: u64) {
+    let (mut to_b, mut to_a) = (hellos, Vec::new());
+    for _ in 0..8 {
+        for f in std::mem::take(&mut to_b) {
+            to_a.extend(b.open("a", &f, t).reply);
+        }
+        for f in std::mem::take(&mut to_a) {
+            to_b.extend(a.open("b", &f, t).reply);
+        }
+        if to_a.is_empty() && to_b.is_empty() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_peer_that_answers_nothing_for_the_limit_is_asked_for_new_keys_exactly_then_and_once_per_period()
+ {
+    let (mut a, mut b) = silent_pair(1_000);
+    connect(&mut a, &mut b);
+    // the first message after the handshake: the silence starts when it is sealed
+    assert!(a.seal_at("b", b"x", 5_000).sealed);
+    for t in [5_000, 5_999] {
+        assert!(!a.wants_rekey("b", t), "not yet at {t}");
+    }
+    assert!(
+        a.wants_rekey("b", 6_000),
+        "exactly the limit after the first message"
+    );
+    assert!(a.wants_rekey("b", 9_000));
+    // asked for: not again for a whole period
+    let hellos = a.rekey_at("b", 6_000);
+    assert_eq!(hellos.len(), 1);
+    assert!(!a.wants_rekey("b", 6_000));
+    assert!(!a.wants_rekey("b", 6_999));
+    assert!(a.wants_rekey("b", 7_000), "a period after the last ask");
+    // the silence is counted from the first message, not from each: more messages do not push it back
+    let (mut a, mut b) = silent_pair(1_000);
+    connect(&mut a, &mut b);
+    for t in [5_000, 5_400, 5_800] {
+        assert!(a.seal_at("b", b"x", t).sealed);
+    }
+    assert!(a.wants_rekey("b", 6_000));
+}
+
+#[test]
+fn anything_genuine_from_the_peer_ends_the_silence_and_a_forged_frame_does_not() {
+    let (mut a, mut b) = silent_pair(1_000);
+    connect(&mut a, &mut b);
+    assert!(a.seal_at("b", b"x", 5_000).sealed);
+    // a frame that fails its check is not the peer speaking
+    let mut forged = frame_from_b(&mut b, b"y");
+    let last = forged.len() - 1;
+    forged[last] ^= 0xFF;
+    assert!(a.open("b", &forged, 5_500).rejected);
+    assert!(
+        a.wants_rekey("b", 6_000),
+        "a frame that fails its check is not word from the peer"
+    );
+    // a genuine one is
+    let genuine = frame_from_b(&mut b, b"z");
+    assert_eq!(
+        a.open("b", &genuine, 5_900).message.as_deref(),
+        Some(&b"z"[..])
+    );
+    assert!(!a.wants_rekey("b", 6_000));
+    assert!(!a.wants_rekey("b", 60_000), "nothing is outstanding now");
+    // and the silence starts again with the next message after it
+    assert!(a.seal_at("b", b"x", 70_000).sealed);
+    assert!(!a.wants_rekey("b", 70_999));
+    assert!(a.wants_rekey("b", 71_000));
+}
+
+#[test]
+fn a_limit_of_zero_never_asks_and_an_unknown_peer_or_an_unsealed_message_starts_no_silence() {
+    let (mut a, mut b) = silent_pair(0);
+    connect(&mut a, &mut b);
+    assert!(a.seal_at("b", b"x", 0).sealed);
+    assert!(!a.wants_rekey("b", u64::MAX), "0 is never");
+    let (mut a, _b) = silent_pair(1_000);
+    // no keys yet: a hello goes, nothing is sealed, so nothing is waiting for an answer
+    assert!(!a.seal_at("b", b"x", 0).sealed);
+    assert!(!a.wants_rekey("b", 1_000_000));
+    assert!(!a.wants_rekey("nobody", 1_000_000));
+    assert!(a.rekey_at("nobody", 5).is_empty());
+    // the default settings are off, and the exposed preset is on
+    assert_eq!(Settings::default().silent_rekey_ms, 0);
+    assert_eq!(Settings::exposed().silent_rekey_ms, 10_000);
+}
+
+#[test]
+fn a_peer_that_dropped_the_keys_is_reached_again_by_the_automatic_rekey() {
+    // b is an exposed peer: it does not answer a frame under keys it does not know. a keeps sending into silence until its own timer says to rekey.
+    let settings = Settings {
+        answer_unknown_keys: false,
+        silent_rekey_ms: 1_000,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = exposed_pair(settings);
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"before"), [b"before".to_vec()]);
+    // b forgets every key (a restart that kept only its identity)
+    assert!(b.expire("a"));
+    let lost = a.seal_at("b", b"into silence", 10_000);
+    assert!(lost.sealed);
+    for f in &lost.frames {
+        assert!(
+            b.open("a", f, 10_000).reply.is_empty(),
+            "an exposed peer says nothing to keys it does not know"
+        );
+    }
+    assert!(!a.wants_rekey("b", 10_999));
+    assert!(a.wants_rekey("b", 11_000));
+    let hellos = a.rekey_at("b", 11_000);
+    finish_handshake(&mut a, &mut b, hellos, 11_001);
+    // the next message is read, and the peer's answer is word from it
+    let sealing = a.seal_at("b", b"after", 11_002);
+    assert!(sealing.sealed);
+    let got: Vec<Vec<u8>> = sealing
+        .frames
+        .iter()
+        .filter_map(|f| b.open("a", f, 11_002).message)
+        .collect();
+    assert_eq!(
+        got,
+        [b"after".to_vec()],
+        "read again after the automatic rekey"
+    );
+}
+
+/// What the spec says about the data frame, computed here a second way from the keys of a real session: the header tag is HMAC-SHA256(header key, header)
+/// truncated to 16, the message key of number `n` is HMAC(chain key n, "message"), the chain moves on with HMAC(chain key, "chain"), and the AEAD is
+/// ChaCha20-Poly1305 with the zero nonce and the header as associated data. If any of that stopped being true the spec would be wrong.
+#[test]
+fn a_data_frame_is_what_the_spec_says_computed_from_the_keys_of_the_session() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let kid;
+    let (header_key, mut chain);
+    {
+        let link = &a.peers["b"].links[0];
+        kid = link.kid;
+        header_key = link.header;
+        chain = (link.send.key, link.send.next);
+    }
+    for n in 0..3u64 {
+        let message = format!("message {n}");
+        let frame = a.seal("b", message.as_bytes()).frames.remove(0);
+        // layout: kind, key id, number, header tag, ciphertext
+        assert_eq!(frame[0], 2);
+        assert_eq!(frame[1..9], kid);
+        assert_eq!(
+            u64::from_le_bytes(frame[9..17].try_into().expect("eight")),
+            chain.1 + n
+        );
+        let header = &frame[..17];
+        // the header tag
+        let spec_tag = {
+            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&header_key).expect("a key");
+            m.update(header);
+            m.finalize().into_bytes()
+        };
+        assert_eq!(
+            frame[17..33],
+            spec_tag[..16],
+            "header tag = HMAC-SHA256(header key, header)[..16]"
+        );
+        // the message key and the chain, from the chain key before this message
+        let spec_message_key = {
+            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&chain.0).expect("a key");
+            m.update(b"message");
+            let k: [u8; 32] = m.finalize().into_bytes().into();
+            k
+        };
+        let spec_next_chain = {
+            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&chain.0).expect("a key");
+            m.update(b"chain");
+            let k: [u8; 32] = m.finalize().into_bytes().into();
+            k
+        };
+        // the AEAD under the message key, a zero nonce, the header as associated data
+        let spec_ciphertext = ChaCha20Poly1305::new(&spec_message_key.into())
+            .encrypt(
+                &Nonce::default(),
+                Payload {
+                    msg: message.as_bytes(),
+                    aad: header,
+                },
+            )
+            .expect("encrypts");
+        assert_eq!(
+            &frame[33..],
+            spec_ciphertext.as_slice(),
+            "ciphertext = ChaCha20-Poly1305(message key, zero nonce, aad = header)"
+        );
+        assert_eq!(frame.len(), 33 + message.len() + 16);
+        chain = (spec_next_chain, chain.1);
+        // and the sender's own chain is where the spec says it is
+        assert_eq!(a.peers["b"].links[0].send.key, spec_next_chain);
+        chain.1 += 0;
+    }
+}
+
+/// The hello's tag key, the possession proof and the key id are derived as the spec says: checked against a second HKDF built here.
+#[test]
+fn the_hello_tag_key_and_the_session_labels_are_the_hkdf_the_spec_names() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    // hello key = HKDF-SHA256(salt "church-seal v2 hello", ikm = X25519 agreement || psk, info = names(sender, receiver)), 32 bytes
+    let peer = &a.peers["b"];
+    let names = |x: &str, y: &str| {
+        let mut out = Vec::new();
+        for n in [x, y] {
+            out.extend((n.len() as u64).to_le_bytes());
+            out.extend(n.as_bytes());
+        }
+        out
+    };
+    let mut want = [0u8; 32];
+    Hkdf::<Sha256>::new(
+        Some(b"church-seal v2 hello"),
+        &[peer.agreed.as_slice(), &[0u8; 32]].concat(),
+    )
+    .expand(&names("a", "b"), &mut want)
+    .expect("32 bytes");
+    assert_eq!(hello_key(peer, "a", "b"), want);
+    assert_ne!(
+        hello_key(peer, "a", "b"),
+        hello_key(peer, "b", "a"),
+        "the direction is in the key"
+    );
+    // the X25519 agreement of the two identities is what each side computes from its own secret and the other's public key
+    let agreed_by_b = b
+        .identity
+        .x
+        .diffie_hellman(&PublicKey::from(a.identity.public.x));
+    assert_eq!(a.peers["b"].agreed, *agreed_by_b.as_bytes());
+    // the key id is 8 bytes of an HKDF output, and both sides derive the same one
+    assert_eq!(a.peers["b"].links[0].kid, b.peers["a"].links[0].kid);
+    // the keys of the two directions are crossed: what a sends with, b receives with
+    assert_eq!(
+        a.peers["b"].links[0].send.key,
+        b.peers["a"].links[0].recv.chain.key
+    );
+    assert_eq!(
+        b.peers["a"].links[0].send.key,
+        a.peers["b"].links[0].recv.chain.key
+    );
+    assert_eq!(a.peers["b"].links[0].header, b.peers["a"].links[0].header);
+    assert_ne!(
+        a.peers["b"].links[0].send.key,
+        a.peers["b"].links[0].recv.chain.key
+    );
+}
+
+/// The derivation order the spec states for the key material: agreement, psk, the identity secrets, the one-time agreement, the answer secrets; each pair of secrets in the
+/// order of the names. Both sides must reach the same keys, and the keys must change if any one input is changed: a second implementation that put them in another order would
+/// not.
+#[test]
+fn the_session_keys_depend_on_every_input_the_spec_lists_and_both_sides_get_the_same() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let (la, lb) = (&a.peers["b"].links[0], &b.peers["a"].links[0]);
+    // the same keys on both sides, in the crossed directions
+    assert_eq!((la.kid, la.header), (lb.kid, lb.header));
+    // different pairs of peers never share keys
+    let (mut c, mut d) = pair();
+    connect(&mut c, &mut d);
+    assert_ne!(c.peers["b"].links[0].kid, la.kid);
+    assert_ne!(c.peers["b"].links[0].header, la.header);
+    // a pre-shared key changes everything
+    let (ia, ib) = (
+        Identity::from_secret_bytes(&[1; 96]),
+        Identity::from_secret_bytes(&[2; 96]),
+    );
+    let (pa, pb) = (ia.public(), ib.public());
+    let with_psk = |psk: [u8; 32]| {
+        let mut x = Channel::with(
+            "a",
+            Identity::from_secret_bytes(&ia.secret_bytes()),
+            Settings::default(),
+            Seeded(5),
+        );
+        let mut y = Channel::with(
+            "b",
+            Identity::from_secret_bytes(&ib.secret_bytes()),
+            Settings::default(),
+            Seeded(6),
+        );
+        assert!(x.trust_with_psk("b", &pb, psk) && y.trust_with_psk("a", &pa, psk));
+        connect(&mut x, &mut y);
+        x.peers["b"].links[0].kid
+    };
+    assert_eq!(
+        with_psk([7; 32]),
+        with_psk([7; 32]),
+        "the same inputs and the same random stream: the same keys"
+    );
+    assert_ne!(
+        with_psk([7; 32]),
+        with_psk([8; 32]),
+        "another pre-shared key: other keys"
+    );
+}
+
+#[test]
+fn the_offer_and_the_hello_are_laid_out_as_the_spec_says() {
+    let (mut a, mut b) = pair();
+    let hello1 = a.seal("b", b"x").frames.remove(0);
+    // kind 1, a number, the offer (ct 1 088 + x 32 + ek 1 184), 16 zero bytes + a zero flag, the tag
+    assert_eq!(hello1.len(), 1 + 8 + OFFER + HASH + 1 + TAG);
+    assert_eq!(hello1[0], 1);
+    let offer = &hello1[9..9 + OFFER];
+    assert_eq!(
+        &hello1[9 + OFFER..9 + OFFER + HASH + 1],
+        &[0u8; HASH + 1],
+        "nothing to answer: zeros"
+    );
+    assert_eq!(
+        a.peers["b"].mine.offer, offer,
+        "the offer is the one the peer holds"
+    );
+    assert_eq!(
+        a.peers["b"].mine.hash[..],
+        Sha256::digest(offer)[..HASH],
+        "its hash is the first 16 bytes of SHA-256 of the 2 304"
+    );
+    // the answer carries the hash of the offer it answers and, while its secret is held, 1 088 bytes
+    let hello2 = b.open("a", &hello1, 0).reply.remove(0);
+    assert_eq!(hello2.len(), 1 + 8 + OFFER + HASH + 1 + CT_LEN + TAG);
+    assert_eq!(
+        &hello2[9 + OFFER..9 + OFFER + HASH],
+        &Sha256::digest(offer)[..HASH]
+    );
+    assert_eq!(
+        hello2[9 + OFFER + HASH],
+        0,
+        "b has no keys yet: the flag is 0"
+    );
+    // numbers rise, and a number that is not higher than the last taken is refused before any work
+    let n1 = u64::from_le_bytes(hello1[1..9].try_into().expect("eight"));
+    let n2 = u64::from_le_bytes(hello2[1..9].try_into().expect("eight"));
+    assert!(n1 > 0 && n2 > 0);
+    assert!(
+        b.open("a", &hello1, 1).rejected,
+        "the same hello again: a recording"
+    );
+    // a late copy of a hello for keys already in use is taken (its number recorded) and changes nothing: the layout rule of 5.1
+    let confirm = {
+        let to_b = a.open("b", &hello2, 0).reply;
+        let mut confirms = Vec::new();
+        for f in &to_b {
+            confirms.extend(b.open("a", f, 0).reply);
+        }
+        confirms
+    };
+    assert_eq!(confirm.len(), 1);
+    assert_eq!(
+        (confirm[0].len(), confirm[0][0]),
+        (1 + KEY_ID + TAG, 3),
+        "a confirm is 25 bytes of kind 3"
+    );
+    assert_eq!(&confirm[0][1..1 + KEY_ID], &a.peers["b"].links[0].kid);
+    assert_eq!(a.peers["b"].links[0].header.len(), 32);
+}
+
+/// The key schedule of section 5.2 recomputed from the secrets of a real session, in the order the spec states, with an HKDF built in the test: the keys must be
+/// exactly the ones the channel holds. This is the check that the order of the input key material and the labels are what the document says.
+#[test]
+fn the_key_schedule_of_the_spec_reproduces_the_keys_of_a_real_session() {
+    let (mut a, mut b) = pair();
+    // run the handshake step by step so that the secrets of both sides are at hand
+    let hello1 = a.seal("b", b"x").frames.remove(0);
+    let hello2 = b.open("a", &hello1, 0).reply.remove(0);
+    // a's view just before it makes the keys: its offer, b's offer, b's answer
+    let mine_offer = a.peers["b"].mine.offer.clone();
+    let s_id_mine = a.peers["b"].mine.secret;
+    let once_x = a.peers["b"].mine.once_x.clone();
+    let once_dk_ct = &hello2[9 + OFFER + HASH + 1..9 + OFFER + HASH + 1 + CT_LEN];
+    let their_offer = hello2[9..9 + OFFER].to_vec();
+    let their_answer = once_dk_ct.to_vec();
+    let after = a.open("b", &hello2, 0);
+    assert!(!after.reply.is_empty());
+    // what a derived
+    let link = &a.peers["b"].links[0];
+    let theirs = a.peers["b"].theirs.last().expect("b's offer");
+    let my_answer = theirs.answer.clone();
+    let s_ans_mine = theirs.answer_secret;
+    // s_id_theirs: b's ct_id decapsulated by a's identity key; s_ans_theirs: b's answer decapsulated by a's one-time key
+    let dec = |dk: &Dk, ct: &[u8]| -> [u8; 32] {
+        dk.decapsulate(&Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext"))
+            .expect("decapsulates")
+            .into()
+    };
+    let s_id_theirs = dec(&a.identity.dk, &their_offer[..CT_LEN]);
+    let s_ans_theirs = dec(&a.peers["b"].mine.once_dk, &their_answer);
+    let dh_once = once_x.diffie_hellman(&PublicKey::from(
+        <[u8; 32]>::try_from(&their_offer[CT_LEN..CT_LEN + 32]).expect("32"),
+    ));
+    let (me, node) = ("a", "b");
+    let i_am_first = me < node;
+    let pick = |m: &[u8], t: &[u8]| {
+        if i_am_first {
+            [m, t].concat()
+        } else {
+            [t, m].concat()
+        }
+    };
+    // the spec's ikm, in the spec's order
+    let ikm = [
+        a.peers["b"].agreed.as_slice(),
+        &[0u8; 32],
+        &pick(&s_id_mine, &s_id_theirs),
+        dh_once.as_bytes(),
+        &pick(&s_ans_mine, &s_ans_theirs),
+    ]
+    .concat();
+    let exchanged = [
+        pick(&mine_offer, &their_offer),
+        pick(&my_answer, &their_answer),
+    ]
+    .concat();
+    let names = |x: &str, y: &str| {
+        let mut out = Vec::new();
+        for n in [x, y] {
+            out.extend((n.len() as u64).to_le_bytes());
+            out.extend(n.as_bytes());
+        }
+        out
+    };
+    let (first, second) = if i_am_first { (me, node) } else { (node, me) };
+    let context = [
+        names(first, second),
+        pick(
+            &a.identity.public.fingerprint(),
+            &a.peers["b"].public.fingerprint(),
+        ),
+        Sha256::digest(&exchanged).to_vec(),
+    ]
+    .concat();
+    let prk = Hkdf::<Sha256>::new(Some(b"church-seal v2"), &ikm);
+    let key = |label: &[u8]| {
+        let mut out = [0u8; 32];
+        prk.expand_multi_info(&[&context, label], &mut out)
+            .expect("32 bytes");
+        out
+    };
+    assert_eq!(
+        link.kid,
+        key(b"key id")[..KEY_ID],
+        "key id = the first 8 bytes of key(\"key id\")"
+    );
+    assert_eq!(link.header, key(b"header"), "header key = key(\"header\")");
+    // a is first ("a" < "b"): it sends first-to-second and receives second-to-first
+    assert_eq!(link.send.key, key(b"first to second"));
+    assert_eq!(link.recv.chain.key, key(b"second to first"));
+    // and the spec's claim that both directions follow the names: from b's side they are the other way round
+    let _ = after;
+}

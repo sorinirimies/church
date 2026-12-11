@@ -1,0 +1,248 @@
+# church-seal wire protocol, version 2
+
+**Status: a description of what the code does, with test vectors. Not reviewed by a cryptographer.** The cryptography of church-seal has had no audit and this document has not been reviewed by one: it says what the implementation does so that it can be reviewed, and so that a second implementation (Kotlin, Swift, firmware) can be checked against it. It does not claim the design is secure beyond the reasoning in section 9, which is the author's.
+
+The reference is `crates/church-seal`. Where this document and the code disagree, the code is what runs and this document is wrong: that is a bug in the document, to report. `crates/church-seal/tests/vectors.json` holds a whole session as bytes, and `tests/vectors.rs` fails when the code stops producing them, so the vectors cannot drift from the code unseen.
+
+Key words (MUST, MUST NOT, MAY) are used as in RFC 2119.
+
+---
+
+## 1. What it is
+
+A secure channel between two **named peers** over any transport that moves datagrams (UDP, MQTT, a file). It gives each message confidentiality, integrity and replay protection, and agrees keys with a **hybrid** of X25519 and ML-KEM-768 (FIPS 203) so that the keys stay safe if either one is broken. There is a fresh key for **every message** (a hash ratchet).
+
+It has **no I/O, no clock and no threads**: a peer is a state machine that is given bytes and the time, and returns bytes. The caller moves the bytes. Time is monotonic milliseconds from any fixed start, given by the caller; nothing here reads the wall clock except where noted in 5.4.
+
+It does not hide who is talking to whom, the sizes of messages (beyond the fixed overhead), or when they are sent.
+
+## 2. Primitives
+
+| Name | What |
+|---|---|
+| X25519 | RFC 7748. A shared secret of all zeros (a low-order point) MUST be refused. |
+| ML-KEM-768 | FIPS 203. Encapsulation key 1 184 bytes, ciphertext 1 088 bytes, shared secret 32 bytes. Key generation from two 32-byte seeds (`d`, `z`) as in FIPS 203. |
+| HMAC-SHA256 | RFC 2104. |
+| HKDF-SHA256 | RFC 5869, extract with the salt given, expand with the `info` given. |
+| ChaCha20-Poly1305 | RFC 8439, 16-byte tag. |
+| SHA-256 | FIPS 180-4. |
+
+`tag(k, parts...)` is the **first 16 bytes** of HMAC-SHA256 with key `k` over the concatenation of `parts`. A tag MUST be compared in constant time.
+
+`names(a, b)` is, for the two node names as UTF-8 strings, `u64le(len(a)) || a || u64le(len(b)) || b`. The lengths make two different pairs of names never give the same bytes.
+
+All integers on the wire are **little endian**.
+
+## 3. Identities
+
+A peer has one long-term **identity** made of two key pairs, a classical one and a post-quantum one, from **96 secret bytes**:
+
+| Bytes | Use |
+|---|---|
+| 0..32 | the X25519 static secret |
+| 32..64 | the ML-KEM-768 seed `d` |
+| 64..96 | the ML-KEM-768 seed `z` |
+
+The **public identity** is **1 216 bytes**: the X25519 public key (32) followed by the ML-KEM-768 encapsulation key (1 184). Its **fingerprint** is SHA-256 of those 1 216 bytes.
+
+Public identities are exchanged **out of band** (a configuration file, not the network being protected). A peer talks only to peers whose public identity it has been given, and **names a peer by a string** it chooses: a frame from a peer is attributed by that name. Two peers MUST NOT have the same name.
+
+For a pair, `agreed` is the X25519 agreement of the two static keys (the same on both sides). An optional **pre-shared key** `psk` (32 bytes, all zeros when there is none) may be given for a pair out of band.
+
+## 4. Frames
+
+Three kinds, told by the first byte.
+
+### 4.1 Data (kind 2)
+
+```
+ 0       1        9        17       33
+ +-------+--------+--------+--------+-----------------------------+
+ | 0x02  | key id | number | htag   | ciphertext (len + 16)       |
+ +-------+--------+--------+--------+-----------------------------+
+   1       8        8        16
+```
+
+- `key id`: 8 bytes naming the key set (5.3).
+- `number`: `u64le`, the message's place in the sender's chain, from 0.
+- `header` = bytes `0..17` (kind, key id, number).
+- `htag` = `tag(header_key, header)`. It is checked **before** any message key is derived, so that a forged frame cannot make the receiver do work for a number far ahead.
+- `ciphertext` = ChaCha20-Poly1305 of the message under the message key for `number`, **nonce all zeros**, associated data `header`. The nonce can be a constant because every message has a key of its own and a key is used once.
+
+The fixed overhead is 1 + 8 + 8 + 16 + 16 = **49 bytes**; an empty message is exactly 49 bytes.
+
+### 4.2 Hello (kind 1)
+
+A hello carries an **offer** and, when the sender has received one, an **answer** to the peer's newest offer.
+
+```
+ 0       1        9                                   2313
+ +-------+--------+-----------------------------------+
+ | 0x01  | number | offer (2 304 bytes)               |
+ +-------+--------+-----------------------------------+
+   1       8        1088 + 32 + 1184
+ 2313        2329     2330      [2330 .. 3418)       end-16   end
+ +-----------+--------+---------+----------------------+--------+
+ | answers   | flag   | answer  (only if present)       | htag   |
+ +-----------+--------+---------+----------------------+--------+
+   16          1        1 088 (or 0)                      16
+```
+
+- `number`: `u64le`. Every hello a peer makes has a number **higher than the last** it made, and a restarted peer MUST number above its earlier life (the reference starts from microseconds since 1970 when it has a clock; a device without one keeps a counter in flash). A receiver refuses a hello numbered **no higher than the highest it has taken** from that peer, **before doing any work** on it: that is what makes a recorded hello worthless to replay.
+- `offer` (2 304 bytes) = `ct_id || once_x || once_ek`:
+  - `ct_id` (1 088): an ML-KEM-768 encapsulation **to the receiver's identity** key; the secret inside is `s_id` (32 bytes).
+  - `once_x` (32): a fresh one-time X25519 public key.
+  - `once_ek` (1 184): a fresh one-time ML-KEM-768 encapsulation key.
+- `answers` (16): the first 16 bytes of SHA-256 of **the peer's offer this hello answers** (the peer's newest offer the sender holds); 16 zero bytes when the sender holds none.
+- `flag` (1): `1` when the sender **has the keys** for the peer's offer, made with the offer in this very hello; else `0`. 17 zero bytes (`answers` and `flag`) when there is no offer to answer.
+- `answer` (1 088, present only when the sender still holds the secret inside it, so only while it has not yet moved to keys in use): an ML-KEM-768 encapsulation **to the peer's `once_ek`**; the secret inside is `s_ans` (32 bytes).
+- `htag` = `tag(hello_key(sender, receiver), everything before it)`.
+
+So a first hello is 1 + 8 + 2 304 + 17 + 16 = **2 346 bytes**, and one that carries an answer is **3 434 bytes**.
+
+`hello_key(sender, receiver)` = HKDF-SHA256 extract with salt `"church-seal v2 hello"` over `agreed || psk`, expand with info `names(sender, receiver)` to 32 bytes. Only the two peers (who know `agreed`) can make or check it, and it is **directional**.
+
+The **hash of an offer** is the first 16 bytes of SHA-256 of its 2 304 bytes.
+
+### 4.3 Confirm (kind 3)
+
+```
+ 0       1        9        25
+ +-------+--------+--------+
+ | 0x03  | key id | ctag   |
+ +-------+--------+--------+
+   1       8        16
+```
+
+`ctag = tag(header_key, kind || key id)`. It tells the other side "I have the keys named `key id`", so that it may start sealing under them. 25 bytes.
+
+## 5. The handshake
+
+Two peers, **A** and **B**, each have a current offer (made when the channel is created, and again after each handshake completes) with its one-time secrets `once_x`, `once_dk` and the secret `s_id` it encapsulated to the other's identity.
+
+### 5.1 The flow
+
+1. **A** has a message and no keys: it sends **hello 1** (its offer; nothing to answer yet) instead, and keeps the message to send again. The first frame of a session is therefore always lost to the handshake: the caller sends it again.
+2. **B** checks the tag and the number, and **answers**: it encapsulates to A's `once_ek` (making `s_ans_B`) and sends **hello 2** with its own offer, `answers` = hash of A's offer, and the answer. B does not yet have keys: it needs A's answer to its offer.
+3. **A** takes hello 2. It now has everything for keys (5.2) and its own answer to B's offer: it sends **hello 3** with `flag = 1` and its answer to B's offer. A may now seal messages, but not yet **send** them under the new keys (5.3).
+4. **B** takes hello 3, derives the same keys, and sends a **confirm** (4.3). Receiving a confirm, or any data frame under the keys that opens, tells a side the other has them.
+5. The channel has **keys in use** when a data frame under them has **opened**. Only then is the offer's secret material discarded and a new offer made for the next handshake.
+
+A hello that arrives for an offer the receiver no longer holds, a **late copy**, is taken (its number is recorded) and changes nothing.
+
+### 5.2 Key derivation
+
+When a side has the other's offer (`theirs`) and the other's answer to **its own** offer (`their_answer`), it derives (both sides compute the same, in the same order):
+
+Let `i_am_first` = `me < node` (byte-wise comparison of the two names as UTF-8 strings); `first` and `second` are the names in that order. `pick(mine, theirs)` is `mine || theirs` when `i_am_first`, else `theirs || mine`.
+
+The secrets:
+
+- `s_id_mine`: the secret inside **my** offer's `ct_id` (I made it, encapsulating to the peer's identity).
+- `s_id_theirs`: the secret I get by decapsulating **their** offer's `ct_id` with **my identity's ML-KEM key**.
+- `s_ans_mine`: the secret inside **my answer** to their offer (to their `once_ek`).
+- `s_ans_theirs`: the secret I get by decapsulating **their answer** with **my** one-time ML-KEM key.
+- `dh_once`: X25519 of **my** `once_x` secret with **their** `once_x` public key (MUST be refused if all zeros).
+
+```
+ikm     = agreed
+       || psk
+       || pick(s_id_mine,  s_id_theirs)
+       || dh_once
+       || pick(s_ans_mine, s_ans_theirs)
+
+exchanged = pick(my offer, their offer) || pick(my answer, their answer)
+
+context = names(first, second)
+       || pick(my fingerprint, their fingerprint)
+       || SHA-256(exchanged)
+
+prk = HKDF-Extract(salt = "church-seal v2", ikm)
+key(label) = HKDF-Expand(prk, info = context || label, 32 bytes)
+```
+
+| Label (ASCII) | Gives |
+|---|---|
+| `first to second` | the first chain key of the direction from `first` to `second` |
+| `second to first` | the first chain key of the other direction |
+| `key id` | the first 8 bytes are the **key id** |
+| `header` | the **header key** (authenticates data and confirm frames) |
+
+A side sends with the chain key of its own direction and receives with the other. The keys are bound to the **names, both identities, and every byte exchanged**, so a hello from another session or another pair cannot produce them.
+
+### 5.3 Using keys
+
+A side seals under a key set only when **the other is known to have it**: it said so (a hello's `flag`), or a frame under it came from it, or a confirm arrived. A side therefore never sends one message under two key sets. A frame under **older** keys than those in use still opens, but never makes them the keys in use again. When new keys are proven, the keys they replace are kept **for receiving** until yet newer ones are proven (frames under them may still be on their way); nothing older is.
+
+### 5.4 Time
+
+`now_ms` is given to the channel on each call and is **monotonic milliseconds since any fixed start**. It is only ever subtracted from an earlier `now_ms` given to the same channel. It spaces the answers to frames that cannot be opened, counts the window of the hello budget (6.3), and dates keys. The one wall-clock reading is the **initial hello number** (4.2), which is internal.
+
+## 6. The ratchet and the data path
+
+### 6.1 Chains
+
+Each direction has a chain `(key, next)` starting at `(first chain key, 0)`. For the message `n = next`:
+
+```
+message_key = HMAC-SHA256(key, "message")
+key'        = HMAC-SHA256(key, "chain")     next' = next + 1
+```
+
+The old chain key is discarded: the key before cannot be worked out from the key after (forward secrecy within a session).
+
+### 6.2 Receiving
+
+For a data frame with number `n` under key set `K`: check `htag` first. If `n < next`: use the **kept** key for `n` if there is one (a message that was jumped over), else refuse (it was opened already, or is too old to have been kept). If `n - next > max_jump`: refuse and **start new keys** (a long gap is a lost peer or an attack; deriving that many keys would be work for the attacker). Otherwise step the chain to `n`, **keeping the message keys of the numbers jumped over** (at most `max_skipped`, the newest). Then decrypt; **the chain moves only if it opens**, so a frame with a good header and a forged body costs the receiver nothing it keeps.
+
+Defaults: `max_skipped` 256, `max_jump` 65 536.
+
+### 6.3 Limits on unauthenticated work
+
+- A frame for **unknown keys** MAY be answered with a hello (so a restarted peer is reached again). This costs a reply of about 3.4 kB to a few hundred bytes of input, so on an open endpoint it is **off** (`Settings::exposed()`): a forged source address could aim that reply at someone else. A peer that holds keys the other dropped then retries into silence; the sender notices by **sending and hearing nothing for `silent_rekey_ms`** and starts new keys itself.
+- A hello costs key agreement (about 300 µs). Hellos are checked in this order, cheapest first: **a known name; the tag; the number against the highest taken**; only then is a **budget** of at most `max_hellos_per_window` per `hello_window_ms` (all peers together) spent, and over it a hello is refused unread **without being marked taken**, so the peer's next try is looked at. A flood of forged hellos therefore uses none of the budget and cannot lock a real peer out.
+
+## 7. Test vectors
+
+`crates/church-seal/tests/vectors.json`. Inputs:
+
+- Identities from secrets where byte `i` is `base + i` (mod 256), with `base` = `0x00` for **alice** and `0x80` for **bob**. The file gives each secret, public identity and fingerprint.
+- The random stream of each peer is **SplitMix64**: state starts at the seed (alice 1, bob 2), each draw does `state += 0x9E3779B97F4A7C15`, then `z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9`, `z = (z ^ (z >> 27)) * 0x94D049BB133111EB`, output `z ^ (z >> 31)`. `fill_bytes` takes 8 bytes (little endian) from each draw in turn, the last chunk cut. The **order in which the reference draws** from it (ML-KEM encapsulation randomness, the one-time X25519 secret, the one-time ML-KEM key generation) is part of what the vectors pin: an implementation that wants to reproduce the **offer** bytes must draw in the same order; one that only wants to **check** a session can ignore the offers and use the bytes in the file as given.
+- Hello numbers start from 0 for both (the first hello is number 1).
+- Node names `alice` and `bob`.
+
+The session, in order: alice's hello 1 (2 346 bytes), bob's hello 2 (3 434), alice's hello 3 (3 434), bob's confirm (25), then data frames both ways ("hello bob" 58 bytes, "hello alice" 60, "again" 54, and the empty message 49).
+
+**How to use them without reproducing the handshake**: take the secrets, the public identities and the frames from the file; check that the sizes and layouts in section 4 hold; check each `htag` and `ctag` once you hold the header key; and check that a data frame opens to the plaintext in its label. The handshake checks are done by running both sides.
+
+The reference's own tests also **compute the data-frame fields a second way** from a real session's keys (`tests/`: the header tag, the message key, the chain step and the AEAD), so the formulas of section 6 are checked against the code and not only described.
+
+## 8. What an implementation MUST do
+
+1. Refuse an all-zero X25519 agreement, anywhere it is computed.
+2. Compare every tag in constant time, and check a tag before doing work that depends on the frame.
+3. Refuse a hello numbered no higher than the highest taken from that peer, before any key agreement, and never answer a recorded hello more than once per `hello_again_ms`.
+4. Seal under a key set only when the peer is known to have it.
+5. Move the receiving chain **only** for a frame that decrypts.
+6. Zeroize secrets when they are no longer needed: one-time secrets once the keys they led to are in use, chain keys when stepped, message keys after use.
+7. Use a **cryptographically secure** random source for the one-time keys and the encapsulation randomness. A predictable source breaks the keys (the seeded stream of section 7 is for vectors only).
+
+## 9. Reasoning, and what is not claimed
+
+**Why a hybrid.** The session keys are an HKDF over the X25519 agreement of the static keys, the ML-KEM secret to the static identity, an ephemeral X25519 agreement, and the ML-KEM secrets of both answers. Breaking the session keys needs all of the classical and the post-quantum secrets of a kind: a quantum computer that breaks X25519 still faces ML-KEM, and a flaw found in ML-KEM still faces X25519.
+
+**Authentication** comes from the static identities: only a holder of the peer's **two** secret keys can decapsulate `ct_id` (so only it can derive `s_id`), and only the pair can make a hello tag (it needs `agreed`). Possession is also provable alone: `PublicIdentity::challenge` and `Identity::prove` give a challenge only the holder of both secrets can answer.
+
+**Not claimed.**
+
+- **No audit.** Nothing here has been reviewed by a cryptographer. ML-KEM comes from the `ml-kem` crate, which describes itself as unaudited. Treat the design as a proposal.
+- **No formal proof** (no Tamarin or ProVerif model). The reasoning above is informal.
+- **The first message of a session is lost** to the handshake and sent again; a caller that cannot resend should not use it that way.
+- **No anonymity**: node names, sizes and timing are visible. Hello frames are large and recognisable.
+- **Denial of service** is bounded (section 6.3), not prevented: an attacker who can **drop** frames can stop a session; one who holds a peer's hello key can spend its budget.
+- **Identity compromise.** A stolen identity secret lets the thief be that peer from then on, and read what it recorded **if** it also has the session's one-time secrets (it does not, after the keys are in use: that is the forward secrecy). There is no revocation beyond not trusting the identity any more.
+- **Replay of data** is refused by the chain (a number is used once) and by the hello numbers; a **replay across restarts** of a peer that did not keep its highest taken hello number is possible for one hello (the reference stores `hellos_seen_from` and gives it back with `remember_hellos_from`).
+
+## 10. Versions
+
+This is **version 2** (it is in the salts and labels: `church-seal v2`). A change to any byte on the wire or to any derivation is a **new version**, a minor release of the crate at least, and a change to this document and to the vectors.

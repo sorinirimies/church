@@ -28,6 +28,8 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 
 **Survive a crash:** `DurableSaga` writes each step's output to a `SagaLog` (`MemoryLog`, or `FileSagaLog` in a file with a checksum per record). A run cut off by a crash is resumed by the next life: steps in the log are read back and not run again, a failure that was written is undone from where it stopped, and a log that does not fit the saga is refused. Make actions and compensations idempotent by the run's name: a step that was running when the process died runs again.
 
+**Flaky steps, hung steps:** the crate is `no_std` and has no timer, so the waiting is given. `retried(schedule, sleep, || attempt)` (feature `retry`, on with `std`; it needs `church-schedule`, which needs atomics) calls an operation again after each delay of a `church-schedule` `Schedule` (the last error is returned), and `bounded(timer, step)` gives up on a step when the timer you pass finishes first. Wrap an undo that fails now and then in `retried`, and a call that may hang in `bounded`.
+
 **Several at once:** `run_all(sagas)` runs independent sagas at the same time and returns how each ended, in order; one failing does not touch the others.
 
 **Typed:** each step receives the output of the one before it, and the saga returns the last step's output, so a mismatch is a compile error. (The Kotlin original passes results
