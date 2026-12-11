@@ -1,6 +1,6 @@
 # cargo-mutants: the nightly Security workflow runs it on the crates where a surviving mutant is a safeguard nobody tests (church-seal, church-stm).
 # A mutant that survives is a missing test or an equivalent change: fix the test, or say here why it is equivalent.
-exclude_globs = ["**/tests/**", "**/benches/**", "**/examples/**"]
+exclude_globs = ["**/tests/**", "**/tests.rs", "**/benches/**", "**/examples/**"]
 # fmt/Debug output and the like say nothing about behaviour
 # equivalent mutants, checked by hand: the result cannot differ
 exclude_re = [
@@ -15,4 +15,8 @@ exclude_re = [
   "replace > with >= in DurableMap<K, V>::open_with",
   # an 8-byte shift in the size of the largest record, which only sets a heuristic bound (16 times it)
   "replace \\+ with - in replay",
+  # zeroizing on drop: memory a safe program cannot look at after it is freed, so no test can see the difference (church-seal)
+  "replace <impl Drop for .*>::drop with \\(\\)",
+  # which side goes first in the key derivation: both sides flip together (and equal names are refused at trust), so the keys agree either way
+  "replace < with (>|<=) in make_link",
 ]

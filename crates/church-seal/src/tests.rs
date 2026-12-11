@@ -1270,3 +1270,137 @@ fn a_retransmitted_hello_is_answered_at_most_once_per_hello_again_ms_and_again_e
         "counted from the last answer"
     );
 }
+
+#[test]
+fn a_hello_that_answers_an_offer_whose_keys_are_in_use_changes_nothing_and_draws_no_answer() {
+    let (mut a, mut b) = pair();
+    let first = a.seal("b", b"").frames.remove(0);
+    // what a was when it made that hello: the offer in it is one a no longer makes once the keys are in use
+    let then = a.peers["b"].clone();
+    let second = b.open("a", &first, 0).reply.remove(0);
+    let third = a.open("b", &second, 0).reply.remove(0);
+    b.open("a", &third, 0);
+    assert_eq!(send(&mut a, &mut b, b"1").len(), 1);
+    assert_eq!(answer_back(&mut b, &mut a, b"2").len(), 1);
+    // a copy of that hello comes late, numbered above any taken (so it is not refused as a replay)
+    let n = next_hello(&mut a.hello_n) + 1_000_000;
+    let late = hello(&a.me, "b", &then, n);
+    let (links, offers) = (b.peers["a"].links.len(), b.peers["a"].theirs.len());
+    let opened = b.open("a", &late, 5_000);
+    assert!(
+        opened.reply.is_empty(),
+        "nothing to answer: the keys are made"
+    );
+    assert_eq!(
+        (b.peers["a"].links.len(), b.peers["a"].theirs.len()),
+        (links, offers),
+        "and nothing changed"
+    );
+    assert_eq!(
+        b.peers["a"].hello_seen,
+        Some(n),
+        "it was taken, not refused"
+    );
+    // the keys in use go on working
+    assert_eq!(send(&mut a, &mut b, b"3"), [b"3".to_vec()]);
+}
+
+#[test]
+fn the_keys_in_use_outlive_the_offer_they_were_made_from_when_newer_offers_push_it_out() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"1"), [b"1".to_vec()]);
+    let kid = b.peers["a"].confirmed.expect("keys in use");
+    // more offers than are kept, none proven by a message: the first (the one the keys in use came from) is the oldest and is pushed out
+    for i in 0..(OFFERS + 2) {
+        let h = a.rekey("b").remove(0);
+        let _ = b.open("a", &h, 200 + u64::try_from(i).expect("small"));
+    }
+    assert!(b.peers["a"].theirs.len() <= OFFERS);
+    assert_eq!(b.peers["a"].confirmed, Some(kid));
+    assert!(
+        b.peers["a"].links.iter().any(|l| l.kid == kid),
+        "the keys in use were not taken away with the offer"
+    );
+}
+
+#[test]
+fn a_fingerprint_is_the_sha256_of_the_public_bytes_and_differs_between_identities() {
+    let id = Identity::generate().public();
+    let want: [u8; 32] = Sha256::digest(id.to_bytes()).into();
+    assert_eq!(id.fingerprint(), want);
+    assert_ne!(id.fingerprint(), [0; 32]);
+    assert_ne!(
+        id.fingerprint(),
+        Identity::generate().public().fingerprint()
+    );
+}
+
+#[test]
+fn messages_not_sealed_are_counted_one_each_and_sealed_ones_are_not() {
+    let (mut a, mut b) = pair();
+    assert_eq!(a.not_sent(), 0);
+    assert!(!a.seal("stranger", b"x").sealed);
+    assert_eq!(a.not_sent(), 1);
+    assert!(!a.seal("b", b"y").sealed, "no keys yet");
+    assert_eq!(a.not_sent(), 2);
+    connect(&mut a, &mut b); // starts with a seal that has no keys yet: a third
+    assert_eq!(a.not_sent(), 3);
+    assert_eq!(send(&mut a, &mut b, b"z").len(), 1);
+    assert_eq!(a.not_sent(), 3, "a sealed one is not counted");
+}
+
+#[test]
+fn a_second_frame_under_the_keys_in_use_does_not_take_away_the_older_keys_kept_for_receiving() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"1").len(), 1);
+    assert_eq!(answer_back(&mut b, &mut a, b"2").len(), 1);
+    assert!(a.trust("b", &b.public()));
+    connect(&mut a, &mut b);
+    assert_eq!(send(&mut a, &mut b, b"3"), [b"3".to_vec()]);
+    // b holds the new keys and, until newer ones are proven, the old
+    assert_eq!(b.peers["a"].links.len(), 2);
+    for i in 0..3u8 {
+        assert_eq!(send(&mut a, &mut b, &[i]).len(), 1);
+        assert_eq!(
+            b.peers["a"].links.len(),
+            2,
+            "message {i} under the same keys changed nothing"
+        );
+    }
+}
+
+#[test]
+fn the_channels_generator_passes_every_call_through_to_the_one_it_was_given() {
+    // the same numbers, drawn straight from a generator and through the wrapper, method by method
+    let mut direct = Seeded(11);
+    let mut wrapped = Rng(Box::new(Seeded(11)));
+    assert_eq!(wrapped.next_u32(), direct.next_u32());
+    assert_eq!(wrapped.next_u64(), direct.next_u64());
+    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+    wrapped.fill_bytes(&mut a);
+    direct.fill_bytes(&mut b);
+    assert_eq!(a, b);
+    assert_ne!(a, [0; 20]);
+    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+    wrapped.try_fill_bytes(&mut a).expect("fills");
+    direct.try_fill_bytes(&mut b).expect("fills");
+    assert_eq!(a, b);
+    assert_ne!(
+        a, [0; 20],
+        "try_fill_bytes does fill: zeros as randomness would be a disaster"
+    );
+}
+
+#[test]
+fn the_seeded_generator_of_the_tests_is_the_splitmix_it_says_it_is() {
+    // splitmix64 from seed 0: the first outputs of the reference implementation
+    let mut r = Seeded(0);
+    assert_eq!(r.next_u64(), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(r.next_u64(), 0x6E78_9E6A_A1B9_65F4);
+    assert_eq!(Seeded(0).next_u32(), 0x7B1D_CDAF);
+    let mut x = [0u8; 12];
+    Seeded(0).try_fill_bytes(&mut x).expect("fills");
+    assert_eq!(&x[..8], &0xE220_A839_7B1D_CDAFu64.to_le_bytes());
+}
