@@ -25,9 +25,11 @@ does: values that describe what should happen, combined with a few operators, wi
 | [`church-seal`](crates/church-seal) | bytes cross something you do not trust | A secure channel between named peers with no I/O of its own: identities, hybrid post-quantum keys, a key per message, no replays |
 | [`church-resilience`](crates/church-resilience) | you call something that can be slow, overloaded or down | Bulkhead, circuit breakers, rate and adaptive limiters, time limiter, retry, hedging, failover and cache, composed as policies |
 | [`church-schedule`](crates/church-schedule) | something must be tried again, or repeated | Schedules as values (exponential, fibonacci, jitter, caps, `and`/`or`) and the runners that follow them |
-| [`church-saga`](crates/church-saga) | a sequence of steps must be undone when a later one fails | A typed chain of steps with compensations, undone newest first |
+| [`church-saga`](crates/church-saga) | a sequence of steps must be undone when a later one fails | A typed chain of steps with compensations, undone newest first; a dry-run `plan()`; durable sagas that resume after a crash |
+| [`church-clock`](crates/church-clock) | code that keeps time must be tested without waiting | The one `Clock` trait of the others: monotonic milliseconds, passed in; a real clock and a hand-moved one |
+| [`church-sim`](crates/church-sim) | you want to see how delivery behaves on a bad network | A deterministic simulation of the delivery core: virtual time, loss, repeats, delay, bandwidth, partitions, crashes, from one seed |
 
-Each crate stands alone: take one, or all six.
+Each crate stands alone: take one, or all eight.
 
 ## Install
 

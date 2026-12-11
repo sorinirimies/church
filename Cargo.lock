@@ -647,6 +647,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-sim"
+version = "0.7.0"
+dependencies = [
+ "church-actor",
+ "church-schedule",
+ "proptest",
+]
+
+[[package]]
 name = "church-stm"
 version = "0.7.0"
 dependencies = [

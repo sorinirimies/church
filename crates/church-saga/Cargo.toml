@@ -19,6 +19,12 @@ path = "src/lib.rs"
 
 [dependencies]
 
+[features]
+# `MemoryLog` and `FileSagaLog` (the logs of durable sagas). Without it (`default-features = false`) the crate is `no_std` with `alloc`: the `SagaLog` trait is there
+# for a log of your own.
+default = ["std"]
+std = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }
 

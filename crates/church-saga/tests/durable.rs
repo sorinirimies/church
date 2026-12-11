@@ -1,0 +1,592 @@
+//! Durable sagas: a saga cut off at any point is finished by the next life without redoing what was done, and what was half undone is undone to the end.
+
+use church_saga::{
+    DurableError, DurableSaga, FileSagaLog, LogEvent, MemoryLog, Persist, ResumeError, SagaLog,
+};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+type Calls = Arc<Mutex<Vec<String>>>;
+
+fn note(calls: &Calls, what: &str) {
+    calls.lock().expect("a log").push(what.to_string());
+}
+
+/// A three-step saga: reserve (n -> n + 1), charge (-> n * 10), ship (-> a text). `fail_at` makes a step fail; `crash_at` makes the run stop dead after that step
+/// has done its work (before its output is written) by returning a future that never ends.
+struct Plan {
+    fail_at: Option<&'static str>,
+    calls: Calls,
+}
+
+fn saga<'a>(
+    run: &str,
+    log: Arc<dyn SagaLog>,
+    plan: &'a Plan,
+) -> DurableSaga<'a, u32, String, String> {
+    let step = move |name: &'static str, ok: bool| {
+        let calls = Arc::clone(&plan.calls);
+        move || {
+            note(&calls, name);
+            ok
+        }
+    };
+    let (r, c, s) = (
+        step("reserve", true),
+        step("charge", plan.fail_at != Some("charge")),
+        step("ship", plan.fail_at != Some("ship")),
+    );
+    let undo = |plan: &'a Plan, name: &'static str| {
+        let calls = Arc::clone(&plan.calls);
+        move |_: u32| {
+            let calls = Arc::clone(&calls);
+            async move {
+                note(&calls, &format!("undo {name}"));
+                Ok::<(), String>(())
+            }
+        }
+    };
+    let undo_text = |plan: &'a Plan, name: &'static str| {
+        let calls = Arc::clone(&plan.calls);
+        move |_: String| {
+            let calls = Arc::clone(&calls);
+            async move {
+                note(&calls, &format!("undo {name}"));
+                Ok::<(), String>(())
+            }
+        }
+    };
+    DurableSaga::start(
+        run,
+        log,
+        "reserve",
+        move |n: u32| async move {
+            r();
+            Ok::<_, String>(n + 1)
+        },
+        undo(plan, "reserve"),
+    )
+    .expect("a readable log")
+    .then(
+        "charge",
+        move |n| async move {
+            if c() {
+                Ok(n * 10)
+            } else {
+                Err("card declined".to_string())
+            }
+        },
+        undo(plan, "charge"),
+    )
+    .then(
+        "ship",
+        move |n| async move {
+            if s() {
+                Ok(format!("shipped {n}"))
+            } else {
+                Err("no stock".to_string())
+            }
+        },
+        undo_text(plan, "ship"),
+    )
+}
+
+fn plan(fail_at: Option<&'static str>) -> Plan {
+    Plan {
+        fail_at,
+        calls: Arc::default(),
+    }
+}
+
+fn seen(p: &Plan) -> Vec<String> {
+    p.calls.lock().expect("a log").clone()
+}
+
+#[tokio::test]
+async fn a_run_to_the_end_is_written_and_a_second_run_of_it_does_nothing_and_gives_the_same_result()
+{
+    let log: Arc<dyn SagaLog> = Arc::new(MemoryLog::new());
+    let first = plan(None);
+    let outcome = saga("order-1", Arc::clone(&log), &first)
+        .run(1)
+        .await
+        .expect("runs");
+    assert_eq!(outcome.result, Ok("shipped 20".to_string()));
+    assert_eq!(seen(&first), ["reserve", "charge", "ship"]);
+    let again = plan(None);
+    let outcome = saga("order-1", Arc::clone(&log), &again)
+        .run(1)
+        .await
+        .expect("runs");
+    assert_eq!(outcome.result, Ok("shipped 20".to_string()));
+    assert!(seen(&again).is_empty(), "nothing ran the second time");
+    // another run is another run
+    let other = plan(None);
+    saga("order-2", log, &other).run(5).await.expect("runs");
+    assert_eq!(seen(&other).len(), 3);
+}
+
+/// A log that stops accepting writes after `n` events: the process died there.
+struct DiesAfter {
+    inner: MemoryLog,
+    left: AtomicU32,
+}
+
+impl SagaLog for DiesAfter {
+    fn append(&self, run: &str, event: &LogEvent) -> Result<(), String> {
+        if self.left.load(Ordering::SeqCst) == 0 {
+            return Err("the process died".to_string());
+        }
+        self.left.fetch_sub(1, Ordering::SeqCst);
+        self.inner.append(run, event)
+    }
+    fn read(&self, run: &str) -> Result<Vec<LogEvent>, String> {
+        self.inner.read(run)
+    }
+}
+
+#[tokio::test]
+async fn a_saga_cut_off_at_every_point_is_finished_by_the_next_life_without_redoing_what_is_in_the_log()
+ {
+    // a failing step and a good run, each cut off after 0, 1, 2, ... events
+    for fail_at in [None, Some("ship"), Some("charge")] {
+        for dies_after in 0..8u32 {
+            let memory = Arc::new(MemoryLog::new());
+            let dying: Arc<dyn SagaLog> = Arc::new(DiesAfter {
+                inner: MemoryLog::new(),
+                left: AtomicU32::new(dies_after),
+            });
+            // life one: the log dies after some events (the saga then compensates what it can and stops)
+            let one = plan(fail_at);
+            let _ = saga("r", Arc::clone(&dying), &one).run(1).await;
+            // what life one managed to write is what life two finds
+            let written = dying.read("r").expect("read");
+            for e in &written {
+                memory.append("r", e).expect("copied");
+            }
+            let before: Vec<String> = written
+                .iter()
+                .filter_map(|e| match e {
+                    LogEvent::Done { step, .. } => Some(step.clone()),
+                    _ => None,
+                })
+                .collect();
+            // life two, with a log that works
+            let two = plan(fail_at);
+            let log: Arc<dyn SagaLog> = memory;
+            let outcome = saga("r", Arc::clone(&log), &two)
+                .run(1)
+                .await
+                .expect("resumes");
+            let ran = seen(&two);
+            // a step in the log was not run again; one that was not, was
+            for step in ["reserve", "charge", "ship"] {
+                let did_before = before.iter().any(|s| s == step);
+                let did_now = ran.iter().any(|s| s == step);
+                if did_before {
+                    assert!(
+                        !did_now,
+                        "{step} was done before the crash (fail {fail_at:?}, died after {dies_after}) and ran again: {ran:?}"
+                    );
+                }
+            }
+            match fail_at {
+                None => assert_eq!(
+                    outcome.result,
+                    Ok("shipped 20".to_string()),
+                    "died after {dies_after}"
+                ),
+                Some(step) => {
+                    let failure = outcome.failure().expect("it fails");
+                    assert_eq!(failure.step, step);
+                    assert!(
+                        outcome.fully_compensated(),
+                        "died after {dies_after}: {outcome:?}"
+                    );
+                }
+            }
+            // and a third life finds it all done: nothing runs, nothing is undone twice
+            let three = plan(fail_at);
+            let _ = saga("r", log, &three).run(1).await.expect("resumes");
+            assert!(
+                seen(&three).is_empty(),
+                "a finished run runs nothing: {:?}",
+                seen(&three)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_failed_is_not_tried_again_and_the_undoing_goes_on_where_it_stopped() {
+    let log: Arc<dyn SagaLog> = Arc::new(MemoryLog::new());
+    let first = plan(Some("ship"));
+    let outcome = saga("o", Arc::clone(&log), &first)
+        .run(1)
+        .await
+        .expect("runs");
+    assert_eq!(outcome.failure().expect("fails").step, "ship");
+    assert_eq!(outcome.compensated, ["charge", "reserve"]);
+    assert_eq!(
+        seen(&first),
+        ["reserve", "charge", "ship", "undo charge", "undo reserve"]
+    );
+    // a new life, where "ship" would work: it is not tried, because it failed
+    let second = plan(None);
+    let outcome = saga("o", Arc::clone(&log), &second)
+        .run(1)
+        .await
+        .expect("resumes");
+    let failure = outcome.failure().expect("still failed");
+    assert_eq!(failure.step, "ship");
+    assert_eq!(
+        failure.error,
+        DurableError::Recorded("no stock".to_string())
+    );
+    assert!(
+        seen(&second).is_empty(),
+        "no step and no compensation ran again: {:?}",
+        seen(&second)
+    );
+    assert!(outcome.compensated.len() == 2);
+}
+
+#[tokio::test]
+async fn a_compensation_that_was_written_is_not_run_again_and_the_ones_not_written_are() {
+    let log = Arc::new(MemoryLog::new());
+    // the history of a run that failed at ship and had undone charge but not yet reserve
+    for e in [
+        LogEvent::Done {
+            step: "reserve".into(),
+            output: 2u32.to_bytes(),
+        },
+        LogEvent::Done {
+            step: "charge".into(),
+            output: 20u32.to_bytes(),
+        },
+        LogEvent::Failed {
+            step: "ship".into(),
+            message: "no stock".into(),
+        },
+        LogEvent::Compensated {
+            step: "charge".into(),
+        },
+    ] {
+        log.append("o", &e).expect("written");
+    }
+    let p = plan(None);
+    let outcome = saga("o", log, &p).run(1).await.expect("resumes");
+    assert_eq!(
+        seen(&p),
+        ["undo reserve"],
+        "only the compensation that was left"
+    );
+    assert_eq!(outcome.failure().expect("failed").step, "ship");
+}
+
+#[tokio::test]
+async fn a_log_of_another_saga_is_refused_and_nothing_runs() {
+    let log = Arc::new(MemoryLog::new());
+    log.append(
+        "o",
+        &LogEvent::Done {
+            step: "pack".into(),
+            output: vec![],
+        },
+    )
+    .expect("written");
+    let p = plan(None);
+    let err = saga("o", log, &p).run(1).await.expect_err("a mismatch");
+    assert!(
+        matches!(&err, ResumeError::Mismatch { saga, log } if saga == &["reserve", "charge", "ship"] && log == &["pack"])
+    );
+    assert!(err.to_string().contains("pack"));
+    assert!(seen(&p).is_empty());
+    // the right steps in the wrong order, and more steps than the saga has
+    let log = Arc::new(MemoryLog::new());
+    for step in ["charge", "reserve"] {
+        log.append(
+            "o",
+            &LogEvent::Done {
+                step: step.into(),
+                output: 1u32.to_bytes(),
+            },
+        )
+        .expect("written");
+    }
+    assert!(saga("o", log, &plan(None)).run(1).await.is_err());
+    let log = Arc::new(MemoryLog::new());
+    for step in ["reserve", "charge", "ship", "extra"] {
+        log.append(
+            "o",
+            &LogEvent::Done {
+                step: step.into(),
+                output: vec![],
+            },
+        )
+        .expect("written");
+    }
+    assert!(saga("o", log, &plan(None)).run(1).await.is_err());
+}
+
+#[tokio::test]
+async fn an_output_that_does_not_decode_is_corrupt_and_fails_the_saga_instead_of_guessing() {
+    let log = Arc::new(MemoryLog::new());
+    log.append(
+        "o",
+        &LogEvent::Done {
+            step: "reserve".into(),
+            output: vec![1, 2, 3],
+        },
+    )
+    .expect("written");
+    let p = plan(None);
+    let outcome = saga("o", log, &p).run(1).await.expect("runs");
+    assert_eq!(
+        outcome.failure().expect("fails").error,
+        DurableError::Corrupt
+    );
+    assert!(seen(&p).is_empty(), "nothing was run on a guess");
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_be_written_fails_the_step_and_the_saga_undoes_what_it_did() {
+    struct Full;
+    impl SagaLog for Full {
+        fn append(&self, _: &str, _: &LogEvent) -> Result<(), String> {
+            Err("disk full".to_string())
+        }
+        fn read(&self, _: &str) -> Result<Vec<LogEvent>, String> {
+            Ok(Vec::new())
+        }
+    }
+    let p = plan(None);
+    let outcome = saga("o", Arc::new(Full), &p).run(1).await.expect("runs");
+    let failure = outcome.failure().expect("fails");
+    assert_eq!(
+        (failure.step, &failure.error),
+        ("reserve", &DurableError::Log("disk full".into()))
+    );
+    assert_eq!(failure.error.to_string(), "the saga log failed: disk full");
+    // the action ran (it could not be written down), and so its compensation ran: but that cannot be written either
+    assert_eq!(seen(&p), ["reserve"]);
+    // a log that cannot be read is an error at the start
+    struct Unreadable;
+    impl SagaLog for Unreadable {
+        fn append(&self, _: &str, _: &LogEvent) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&self, _: &str) -> Result<Vec<LogEvent>, String> {
+            Err("no such device".to_string())
+        }
+    }
+    let r = DurableSaga::<u32, u32, String>::start(
+        "o",
+        Arc::new(Unreadable),
+        "a",
+        |n| async move { Ok(n) },
+        |_| async { Ok(()) },
+    );
+    assert_eq!(
+        r.expect_err("unreadable"),
+        ResumeError::Log("no such device".into())
+    );
+}
+
+#[test]
+fn what_persists_reads_back_the_same_and_refuses_what_is_not_its_own() {
+    assert_eq!(<()>::from_bytes(&().to_bytes()), Some(()));
+    assert_eq!(<()>::from_bytes(&[1]), None);
+    assert_eq!(
+        String::from_bytes(&"héllo".to_string().to_bytes()),
+        Some("héllo".to_string())
+    );
+    assert_eq!(String::from_bytes(&[0xFF, 0xFE]), None);
+    assert_eq!(Vec::<u8>::from_bytes(&[1, 2]), Some(vec![1, 2]));
+    assert_eq!(
+        (
+            bool::from_bytes(&[0]),
+            bool::from_bytes(&[1]),
+            bool::from_bytes(&[2])
+        ),
+        (Some(false), Some(true), None)
+    );
+    assert_eq!(u64::from_bytes(&u64::MAX.to_bytes()), Some(u64::MAX));
+    assert_eq!(i32::from_bytes(&(-5i32).to_bytes()), Some(-5));
+    assert_eq!(u32::from_bytes(&[1, 2, 3]), None, "the wrong length");
+    for n in [0u8, 255] {
+        assert_eq!(u8::from_bytes(&n.to_bytes()), Some(n));
+    }
+    assert_eq!(
+        (
+            u16::from_bytes(&7u16.to_bytes()),
+            i64::from_bytes(&(-9i64).to_bytes())
+        ),
+        (Some(7), Some(-9))
+    );
+}
+
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn temp(name: &str) -> TempFile {
+    let path = std::env::temp_dir().join(format!("church-saga-{}-{name}.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    TempFile(path)
+}
+
+#[tokio::test]
+async fn a_file_log_keeps_several_runs_across_a_reopening_and_a_saga_resumes_from_it() {
+    let file = temp("resume");
+    {
+        let log: Arc<dyn SagaLog> = Arc::new(FileSagaLog::open(&file.0, true).expect("opened"));
+        let p = plan(None);
+        saga("a", Arc::clone(&log), &p).run(1).await.expect("runs");
+        let p = plan(Some("charge"));
+        saga("b", log, &p).run(1).await.expect("runs");
+    }
+    // a new life: the file is read back
+    let log: Arc<dyn SagaLog> = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
+    let p = plan(None);
+    let outcome = saga("a", Arc::clone(&log), &p)
+        .run(9)
+        .await
+        .expect("resumes");
+    assert_eq!(
+        outcome.result,
+        Ok("shipped 20".to_string()),
+        "the input of the new life is not used"
+    );
+    assert!(seen(&p).is_empty());
+    let p = plan(None);
+    let outcome = saga("b", log, &p).run(1).await.expect("resumes");
+    assert_eq!(outcome.failure().expect("failed").step, "charge");
+    assert!(seen(&p).is_empty());
+}
+
+#[test]
+fn a_file_log_ignores_a_torn_end_and_stops_at_damage_and_refuses_what_cannot_be_written() {
+    let file = temp("damage");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    log.append(
+        "r",
+        &LogEvent::Done {
+            step: "a".into(),
+            output: vec![1],
+        },
+    )
+    .expect("written");
+    log.append("r", &LogEvent::Compensated { step: "a".into() })
+        .expect("written");
+    log.append(
+        "r",
+        &LogEvent::Failed {
+            step: "b".into(),
+            message: "why".into(),
+        },
+    )
+    .expect("written");
+    drop(log);
+    let whole = std::fs::read(&file.0).expect("read");
+    // a torn end
+    let mut torn = whole.clone();
+    torn.extend_from_slice(&[40, 0, 0, 0, 1, 2]);
+    std::fs::write(&file.0, &torn).expect("written");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(log.read("r").expect("read").len(), 3);
+    assert!(log.read("someone else").expect("read").is_empty());
+    drop(log);
+    // damage in the middle: reading stops there
+    let mut damaged = whole.clone();
+    let middle = whole.len() / 2;
+    damaged[middle] ^= 0xFF;
+    std::fs::write(&file.0, &damaged).expect("written");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert!(log.read("r").expect("read").len() < 3);
+    // a name that does not fit the record
+    let long = "x".repeat(70_000);
+    assert!(
+        log.append(&long, &LogEvent::Compensated { step: "a".into() })
+            .is_err()
+    );
+    assert!(
+        log.append("r", &LogEvent::Compensated { step: long })
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_plan_of_a_durable_saga_is_the_plan_of_its_steps() {
+    let p = plan(None);
+    let s = saga("o", Arc::new(MemoryLog::new()), &p).describe("tell the owner");
+    let names: Vec<_> = s.plan().iter().map(|p| p.name).collect();
+    assert_eq!(names, ["reserve", "charge", "ship"]);
+    assert_eq!(s.plan()[2].description, "tell the owner");
+    assert!(format!("{s:?}").contains("DurableSaga"));
+    assert!(seen(&p).is_empty());
+}
+
+#[test]
+fn the_bytes_of_a_value_are_what_the_log_format_says_not_just_something_that_reads_back() {
+    assert_eq!(().to_bytes(), Vec::<u8>::new());
+    assert_eq!(vec![1u8, 2, 3].to_bytes(), [1, 2, 3]);
+    assert_eq!(true.to_bytes(), [1]);
+    assert_eq!(false.to_bytes(), [0]);
+    assert_eq!("ab".to_string().to_bytes(), b"ab");
+    assert_eq!(0x0102_0304u32.to_bytes(), [4, 3, 2, 1], "little endian");
+    assert_eq!(Vec::<u8>::from_bytes(&vec![9u8].to_bytes()), Some(vec![9]));
+}
+
+/// The checksum is part of the file format: a log written by an earlier version must still be read.
+#[test]
+fn a_log_written_by_an_earlier_version_is_still_read() {
+    // one `Done { step: "a", output: [1] }` for run "r", as the format has always been written: length, kind, run, step, output, FNV-1a
+    let body: Vec<u8> = [&[1u8][..], &[1, 0], b"r", &[1, 0], b"a", &[1]].concat();
+    let sum = body.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    let mut record = u32::try_from(body.len())
+        .expect("small")
+        .to_le_bytes()
+        .to_vec();
+    record.extend_from_slice(&body);
+    record.extend_from_slice(&sum.to_le_bytes());
+    let file = temp("format");
+    std::fs::write(&file.0, &record).expect("written");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(
+        log.read("r").expect("read"),
+        [LogEvent::Done {
+            step: "a".into(),
+            output: vec![1]
+        }]
+    );
+    // and the sum is the FNV-1a the format names: of "a", it is a known constant
+    let fnv_a = b"a".iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    assert_eq!(fnv_a, 0xE40C_292C);
+    // a record with the checksum of another record is not read
+    let mut wrong = record.clone();
+    let n = wrong.len();
+    wrong[n - 1] ^= 1;
+    std::fs::write(&file.0, &wrong).expect("written");
+    assert!(
+        FileSagaLog::open(&file.0, false)
+            .expect("opened")
+            .read("r")
+            .expect("read")
+            .is_empty()
+    );
+    // and the checksum is sensitive to the order and the bytes: other bytes, another sum
+    let other: Vec<u8> = [&[1u8][..], &[1, 0], b"r", &[1, 0], b"b", &[1]].concat();
+    let other_sum = other.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    assert_ne!(sum, other_sum);
+}

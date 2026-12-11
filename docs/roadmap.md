@@ -23,13 +23,13 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Item | Crate | Note |
 |---|---|---|
 | ~~The reliable-delivery core as a sans-io state machine (numbering, acks, resend, dedupe, ordering), `Node` wrapped around it~~ done (`church_actor::delivery::Core`; `Node` runs on it) | actor | The most reusable part; lets Noren carry control messages on its own datagrams |
-| ~~`Segmented<T>`: a transport adapter that splits frames to an MTU~~ done, with `UdpTransport`; still open: pacing, so a frame of hundreds of segments does not overflow a receive buffer | actor | UDP, LoRa, BLE |
+| ~~`Segmented<T>`: a transport adapter that splits frames to an MTU~~ done, with `UdpTransport` and `Segmented::pacing` | actor | UDP, LoRa, BLE |
 | ~~Watching a remote node (monitors): "tell me when X stops answering"~~ done (`Node::monitor`) | actor | The missing half of supervision across machines |
 | ~~Timers in actors (`send_after`, `every`, cancellable), on church-schedule~~ done (`Context::send_after`, `send_interval`) | actor | Every actor reinvents it |
-| ~~Supervision strategies (one, all, escalate) with a backoff schedule; a poison-message limit and a dead-letter handler~~ done (`RestartPolicy`: backoff, window, healthy period, crash hook; still open: one-for-all and escalation, a poison-message limit, a dead-letter handler) | actor | Today: a count and a fixed delay; the crashing message is lost |
-| Journal group commit (one flush per batch) | actor | `sync` is a flush per message today |
-| A shared test harness crate: deterministic network (loss, reorder, delay, bandwidth), virtual clock, seeded faults | new | `MemoryNetwork` and church-integration are most of it |
-| Durable sagas: progress in a journal, compensations resumed after a crash | saga | The property a saga exists for |
+| ~~Supervision strategies (one, all, escalate) with a backoff schedule; a poison-message limit and a dead-letter handler~~ done (`RestartPolicy`: backoff, window, healthy period, crash hook; `Group` (one-for-all, escalate), `Guard` with dead letters) | actor | Today: a count and a fixed delay; the crashing message is lost |
+| ~~Journal group commit (one flush per batch)~~ done (`FileJournal` shares a flush between overlapping writers) | actor | `sync` is a flush per message today |
+| ~~A shared test harness crate: deterministic network (loss, reorder, delay, bandwidth), virtual clock, seeded faults~~ done (`church-sim`: for the delivery core; `Node` and a real transport are still tested with `MemoryNetwork` and church-integration) | new | `MemoryNetwork` and church-integration are most of it |
+| ~~Durable sagas: progress in a journal, compensations resumed after a crash~~ done (`DurableSaga`, `SagaLog`, `FileSagaLog`) | saga | The property a saga exists for |
 | MSRV 1.90 for church-resilience and church-actor, or the 1.93 parts behind a feature | resilience, actor | The 1.93 need is one compiler limit in generic async policies: check whether a different signature avoids it |
 
 ## 3. Later, each its own piece of work
@@ -51,6 +51,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 
 - `no_std` (with `alloc`) for church-stm, church-schedule, church-saga and church-seal (0.7).
 - church-resilience without tokio (`tokio` is a default feature; any executor through `set_timer`), and `no_std` (0.8).
+- `DurableSaga` with `SagaLog` / `FileSagaLog`, journal group commit, `church-sim`, `cargo vet` (non-blocking), `#[non_exhaustive]` on `RemoteAskError`, `NodeStats`, `PeerState`, `Event`, `Exit`, `Crash` (0.8).
 - `church-clock` (the one `Clock`), `Deadlines` in church-schedule, the sans-io delivery core, monitors, actor timers and restart policies, `expose_if` / `expose_ask_if`, `DurableMap`, `UdpTransport` and `Segmented`, `Saga::plan` (0.8).
 
 ## Not planned

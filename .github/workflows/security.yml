@@ -129,3 +129,21 @@ jobs:
         with:
           name: sbom
           path: "crates/church-*/*.cdx.json"
+
+  vet:
+    name: cargo vet (what was reviewed; never blocks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Install cargo-vet
+        run: cargo install cargo-vet --locked
+      - name: Which dependencies are audited, and which are only exempted
+        # A new version from Dependabot or the nightly update is unaudited until someone reviews it: failing here would stop every auto-merged update. So this
+        # reports (supply-chain/ is the record) and does not gate. Exemptions are refreshed by `cargo vet regenerate exemptions`.
+        continue-on-error: true
+        run: |
+          cargo vet --locked || cargo vet suggest || true

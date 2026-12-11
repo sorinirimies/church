@@ -51,6 +51,7 @@ pub struct Transmit {
 
 /// What became of a message given to [`Core::send`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The receiver has it in the actor's mailbox.
     Acked {

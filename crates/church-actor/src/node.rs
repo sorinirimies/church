@@ -149,6 +149,7 @@ impl Default for NodeConfig {
 
 /// Counters of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct NodeStats {
     /// Messages handed to [`Remote::send`].
     pub sent: u64,
@@ -944,6 +945,7 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
 
 /// Why a remote question got no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RemoteAskError {
     /// This node is shut down.
     Closed,

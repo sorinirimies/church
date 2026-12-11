@@ -42,6 +42,8 @@ pub struct UdpTransport {
     me: NodeId,
     socket: UdpSocket,
     peers: RwLock<HashMap<NodeId, SocketAddr>>,
+    /// The buffer datagrams are read into, kept between reads (64 kB zeroed once, not once per datagram).
+    buffer: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl std::fmt::Debug for UdpTransport {
@@ -69,6 +71,7 @@ impl UdpTransport {
             me,
             socket: UdpSocket::bind(bind).await?,
             peers: RwLock::new(HashMap::new()),
+            buffer: tokio::sync::Mutex::new(vec![0u8; 65_536]),
         })
     }
 
@@ -113,7 +116,7 @@ impl Transport for UdpTransport {
     }
 
     async fn receive(&self) -> Result<Option<(NodeId, Vec<u8>)>, UdpError> {
-        let mut buf = vec![0u8; 65_536];
+        let mut buf = self.buffer.lock().await;
         loop {
             let (n, _) = self
                 .socket
@@ -176,13 +179,15 @@ struct Pending {
 /// is never delivered, is dropped when newer ones need the room (at most [`max_pending`](Self::max_pending) are kept), and is sent again by the node
 /// with its resend schedule, as a lost frame is. A segment that contradicts the others of its frame is ignored.
 ///
-/// **No pacing:** the segments of a frame go out back to back. On a fast link a frame of hundreds of segments can overflow the receiver's socket buffer
-/// (measured on loopback: 100 kB arrives, 300 kB is lost every time, resends included). Keep frames small (tens of kB), or raise the receive buffer.
+/// **Without [`pacing`](Self::pacing)** the segments of a frame go out back to back. On a fast link a frame of hundreds of segments can overflow the receiver's socket buffer
+/// (measured on loopback: 100 kB arrives, 300 kB is lost every time, resends included). Pace it, or keep frames small (tens of kB).
 pub struct Segmented<T> {
     inner: T,
     mtu: usize,
     max_frame: usize,
     max_pending: usize,
+    /// Segments sent back to back before a pause, and how long the pause is.
+    pacing: Option<(usize, std::time::Duration)>,
     next: AtomicU64,
     pending: Mutex<Pending>,
 }
@@ -207,6 +212,7 @@ impl<T: Transport> Segmented<T> {
             mtu: mtu.max(HEADER + 1),
             max_frame: 1 << 20,
             max_pending: 64,
+            pacing: None,
             // a restart does not number from 0 again, where it could meet the leftovers of its earlier life
             next: AtomicU64::new(start),
             pending: Mutex::new(Pending::default()),
@@ -224,6 +230,15 @@ impl<T: Transport> Segmented<T> {
     #[must_use]
     pub fn max_pending(mut self, n: usize) -> Self {
         self.max_pending = n.max(1);
+        self
+    }
+
+    /// Send at most `burst` segments back to back and then wait `pause` before the next ones (default: no pacing). A frame of hundreds of segments goes out faster than
+    /// the receiver's socket buffer is emptied and is lost whole, again and again: `pacing(32, Duration::from_millis(1))` lets a 300 kB frame through where
+    /// unpaced it never arrives. The pause is on tokio's clock. A `burst` of 0 is 1.
+    #[must_use]
+    pub fn pacing(mut self, burst: usize, pause: std::time::Duration) -> Self {
+        self.pacing = Some((burst.max(1), pause));
         self
     }
 
@@ -303,6 +318,12 @@ impl<T: Transport> Transport for Segmented<T> {
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         for (index, chunk) in chunks.into_iter().enumerate() {
+            if let Some((burst, pause)) = self.pacing
+                && index > 0
+                && index % burst == 0
+            {
+                tokio::time::sleep(pause).await;
+            }
             let mut segment = Vec::with_capacity(HEADER + chunk.len());
             segment.extend_from_slice(&id.to_le_bytes());
             segment.extend_from_slice(&u16::try_from(index).unwrap_or(u16::MAX).to_le_bytes());

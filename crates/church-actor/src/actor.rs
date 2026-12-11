@@ -416,11 +416,15 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// How an actor ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Exit {
     /// Its mailbox closed and was emptied.
     Stopped,
     /// It crashed more often than it was allowed to restart; the mailbox is closed.
     GaveUp,
+    /// A sibling in its [`Group`] gave up and the group's strategy is [`Strategy::Escalate`]: this one was stopped with it; the mailbox is closed and what was
+    /// queued is dropped.
+    Escalated,
     /// Its task was cancelled from outside (the runtime shut down); the mailbox is closed and what was queued is dropped.
     Cancelled,
 }
@@ -445,6 +449,7 @@ impl Default for Supervision {
 
 /// What a crash was, given to [`RestartPolicy::on_crash`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Crash {
     /// What the panic said.
     pub reason: String,
@@ -607,7 +612,7 @@ where
 
 /// [`spawn_supervised`] with a [`RestartPolicy`] (a [`Supervision`] is one too).
 pub fn spawn_with_policy<A, F>(
-    mut factory: F,
+    factory: F,
     capacity: usize,
     policy: impl Into<RestartPolicy>,
 ) -> ActorHandle<A::Message>
@@ -615,7 +620,346 @@ where
     A: Actor,
     F: FnMut() -> Option<A> + Send + 'static,
 {
-    let policy: RestartPolicy = policy.into();
+    spawn_inner(factory, capacity, policy.into(), None, None)
+}
+
+/// A message that crashed its actor, given to [`Guard::dead_letter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadLetter<M> {
+    /// The message.
+    pub message: M,
+    /// What the last panic said.
+    pub reason: String,
+    /// How many times it was handled and the actor crashed.
+    pub attempts: u32,
+}
+
+/// What to do with a message that crashes its actor: handle it again by the next life of the actor, up to a limit, and then set it aside instead of letting it crash
+/// every life in turn (a *poison message*). Needs `M: Clone`, because the message is gone into `handle` when it crashes: a copy is kept while it is handled.
+///
+/// Without a guard ([`spawn_with_policy`]) the message that crashed is lost, as it always was.
+///
+/// A message that carries a [`Reply`] cannot be guarded (a reply is not `Clone`, and a question asked twice would be answered once): guard the actors that take
+/// plain messages, or send the answer through a message of its own.
+pub struct Guard<M> {
+    max_attempts: u32,
+    clone: Arc<dyn Fn(&M) -> M + Send + Sync>,
+    dead_letter: Option<Arc<dyn Fn(DeadLetter<M>) + Send + Sync>>,
+}
+
+impl<M> Clone for Guard<M> {
+    fn clone(&self) -> Self {
+        Self {
+            max_attempts: self.max_attempts,
+            clone: Arc::clone(&self.clone),
+            dead_letter: self.dead_letter.clone(),
+        }
+    }
+}
+
+impl<M> std::fmt::Debug for Guard<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guard")
+            .field("max_attempts", &self.max_attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M: Clone + Send + 'static> Guard<M> {
+    /// A message that has crashed the actor `max_attempts` times is set aside (at least 1: a message that crashes once is set aside at once).
+    #[must_use]
+    pub fn new(max_attempts: u32) -> Self {
+        Self {
+            max_attempts: max_attempts.max(1),
+            clone: Arc::new(M::clone),
+            dead_letter: None,
+        }
+    }
+
+    /// Call `handler` with each message that is set aside (also the one being redelivered when the actor is given up on). It runs in the actor's task and must not
+    /// block: send the message somewhere (a log, a queue, an actor).
+    #[must_use]
+    pub fn dead_letter(mut self, handler: impl Fn(DeadLetter<M>) + Send + Sync + 'static) -> Self {
+        self.dead_letter = Some(Arc::new(handler));
+        self
+    }
+}
+
+/// [`spawn_with_policy`] with a [`Guard`] against poison messages.
+pub fn spawn_guarded<A, F>(
+    factory: F,
+    capacity: usize,
+    policy: impl Into<RestartPolicy>,
+    guard: Guard<A::Message>,
+) -> ActorHandle<A::Message>
+where
+    A: Actor,
+    A::Message: Clone,
+    F: FnMut() -> Option<A> + Send + 'static,
+{
+    spawn_inner(factory, capacity, policy.into(), Some(guard), None)
+}
+
+/// What a [`Group`] does when one of its actors crashes or gives up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Strategy {
+    /// Each actor is restarted on its own (what actors outside a group do). [`Group::failed`] still tells when one is given up on.
+    OneForOne,
+    /// When one crashes, all the others are restarted with it, at once and without counting a crash for them: for actors whose state only makes sense together.
+    /// What a sibling was handling at that moment is lost (its mailbox is kept).
+    OneForAll,
+    /// When one is given up on, all the others are stopped with it ([`Exit::Escalated`]) and [`Group::failed`] says which: the failure is passed up to whoever
+    /// holds the group, who decides (start the whole group again, stop the program).
+    Escalate,
+}
+
+struct GroupInner {
+    strategy: Strategy,
+    epoch: tokio::sync::watch::Sender<u64>,
+    failed: tokio::sync::watch::Sender<Option<usize>>,
+    children: std::sync::atomic::AtomicUsize,
+}
+
+/// Actors that fail together: a [`Strategy`] says what one's crash or end means for the others. Cheap to clone.
+#[derive(Clone)]
+pub struct Group {
+    inner: Arc<GroupInner>,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group")
+            .field("strategy", &self.inner.strategy)
+            .field("children", &self.inner.children.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Group {
+    /// An empty group.
+    #[must_use]
+    pub fn new(strategy: Strategy) -> Self {
+        Self {
+            inner: Arc::new(GroupInner {
+                strategy,
+                epoch: tokio::sync::watch::channel(0).0,
+                failed: tokio::sync::watch::channel(None).0,
+                children: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn link(&self) -> GroupLink {
+        GroupLink {
+            index: self.inner.children.fetch_add(1, Ordering::Relaxed),
+            epoch: self.inner.epoch.subscribe(),
+            failed: self.inner.failed.subscribe(),
+            group: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Start an actor in this group (see [`spawn_with_policy`]). Its place in the group is its number, from 0, in the order of these calls.
+    pub fn spawn<A, F>(
+        &self,
+        factory: F,
+        capacity: usize,
+        policy: impl Into<RestartPolicy>,
+    ) -> ActorHandle<A::Message>
+    where
+        A: Actor,
+        F: FnMut() -> Option<A> + Send + 'static,
+    {
+        spawn_inner(factory, capacity, policy.into(), None, Some(self.link()))
+    }
+
+    /// [`spawn`](Self::spawn) with a [`Guard`].
+    pub fn spawn_guarded<A, F>(
+        &self,
+        factory: F,
+        capacity: usize,
+        policy: impl Into<RestartPolicy>,
+        guard: Guard<A::Message>,
+    ) -> ActorHandle<A::Message>
+    where
+        A: Actor,
+        A::Message: Clone,
+        F: FnMut() -> Option<A> + Send + 'static,
+    {
+        spawn_inner(
+            factory,
+            capacity,
+            policy.into(),
+            Some(guard),
+            Some(self.link()),
+        )
+    }
+
+    /// The number of the first actor of the group that was given up on, once there is one.
+    pub async fn failed(&self) -> usize {
+        let mut rx = self.inner.failed.subscribe();
+        loop {
+            if let Some(i) = *rx.borrow_and_update() {
+                return i;
+            }
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// The number of the first actor given up on, if one was.
+    #[must_use]
+    pub fn has_failed(&self) -> Option<usize> {
+        *self.inner.failed.borrow()
+    }
+}
+
+/// An actor's place in a group.
+struct GroupLink {
+    index: usize,
+    epoch: tokio::sync::watch::Receiver<u64>,
+    failed: tokio::sync::watch::Receiver<Option<usize>>,
+    group: Arc<GroupInner>,
+}
+
+enum GroupEvent {
+    /// A sibling crashed and the strategy restarts all.
+    Restart,
+    /// A sibling was given up on and the strategy passes it up.
+    Stop,
+}
+
+impl GroupLink {
+    /// What the others did that concerns this actor; pending for ever when nothing does.
+    async fn event(&mut self) -> GroupEvent {
+        loop {
+            tokio::select! {
+                changed = self.epoch.changed() => {
+                    if changed.is_ok() {
+                        self.epoch.borrow_and_update();
+                        return GroupEvent::Restart;
+                    }
+                    std::future::pending::<()>().await;
+                }
+                changed = self.failed.changed() => {
+                    if changed.is_ok() {
+                        let by = *self.failed.borrow_and_update();
+                        if self.group.strategy == Strategy::Escalate && by.is_some_and(|i| i != self.index) {
+                            return GroupEvent::Stop;
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// This actor crashed: under one-for-all the others restart with it.
+    fn crashed(&mut self) {
+        if self.group.strategy == Strategy::OneForAll {
+            self.group.epoch.send_modify(|e| *e += 1);
+            // this one restarts anyway: its own bump is not news
+            self.epoch.borrow_and_update();
+        }
+    }
+
+    /// This actor was given up on.
+    fn gave_up(&self) {
+        self.group.failed.send_if_modified(|f| {
+            if f.is_none() {
+                *f = Some(self.index);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Wait `wait` before a restart. `false` when the group passed a failure up in the meantime: the actor is to stop, not restart.
+async fn wait_to_restart(link: Option<&mut GroupLink>, wait: Duration) -> bool {
+    let Some(link) = link else {
+        tokio::time::sleep(wait).await;
+        return true;
+    };
+    let sleep = tokio::time::sleep(wait);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            event = link.event() => if matches!(event, GroupEvent::Stop) {
+                return false;
+            },
+        }
+    }
+}
+
+/// What a supervised actor has used of its [`RestartPolicy`]: the restarts counted against the limit (when each was made) and the backoff as far as it has gone.
+struct Restarts {
+    made: Vec<tokio::time::Instant>,
+    backoff: church_schedule::Stepper<()>,
+}
+
+impl Restarts {
+    fn new(policy: &RestartPolicy) -> Self {
+        Self {
+            made: Vec::new(),
+            backoff: policy.backoff.start(),
+        }
+    }
+
+    /// A life that began at `born` has crashed at `now`: how many restarts count against the limit, and the wait before the next (`None`: give up).
+    fn decide(
+        &mut self,
+        policy: &RestartPolicy,
+        born: tokio::time::Instant,
+        now: tokio::time::Instant,
+    ) -> (u32, Option<Duration>) {
+        if policy.healthy_after.is_some_and(|h| now - born >= h) {
+            self.made.clear();
+            self.backoff = policy.backoff.start();
+        }
+        if let Some(window) = policy.within {
+            self.made.retain(|at| now - *at < window);
+        }
+        let counted = u32::try_from(self.made.len()).unwrap_or(u32::MAX);
+        let wait = if counted >= policy.max_restarts {
+            None
+        } else {
+            (self.backoff)(&())
+        };
+        (counted, wait)
+    }
+
+    /// A restart was made at `at`.
+    fn made(&mut self, at: tokio::time::Instant) {
+        self.made.push(at);
+    }
+}
+
+/// How a life ended.
+enum LifeEnd {
+    Done(Result<(), String>),
+    /// A sibling's crash restarts this one.
+    Restart,
+    /// A sibling's end stops this one.
+    Stop,
+}
+
+fn spawn_inner<A, F>(
+    mut factory: F,
+    capacity: usize,
+    policy: RestartPolicy,
+    guard: Option<Guard<A::Message>>,
+    mut link: Option<GroupLink>,
+) -> ActorHandle<A::Message>
+where
+    A: Actor,
+    F: FnMut() -> Option<A> + Send + 'static,
+{
     let (addr, rx) = Addr::<A::Message>::new(capacity);
     let ctx = Context {
         myself: addr.clone(),
@@ -628,49 +972,98 @@ where
             shared,
             shut: false,
         };
-        // the restarts counted against the limit (when each was made), and the backoff as far as it has gone
-        let mut restarts: Vec<tokio::time::Instant> = Vec::new();
-        let mut backoff = policy.backoff.start();
+        let mut restarts = Restarts::new(&policy);
+        // a message that crashed the last life and is handled again by this one first, and how many times it has been handled
+        let mut carry: Option<(A::Message, u32)> = None;
+        macro_rules! set_aside {
+            ($letter:expr, $reason:expr) => {
+                if let (Some(g), Some((message, attempts))) = (&guard, $letter) {
+                    if let Some(handler) = &g.dead_letter {
+                        handler(DeadLetter {
+                            message,
+                            reason: $reason,
+                            attempts,
+                        });
+                    }
+                }
+            };
+        }
         loop {
             let Some(mut actor) = factory() else {
                 mailbox.abandon();
+                set_aside!(carry.take(), "the actor was given up on".to_string());
                 return Exit::GaveUp;
             };
             let born = tokio::time::Instant::now();
-            let life = caught(async {
-                while let Some(m) = mailbox.recv().await {
-                    actor.handle(m, &ctx).await;
-                    mailbox.shared.handled.fetch_add(1, Ordering::Relaxed);
+            // the message being handled, kept for as long as it is (a copy: the actor has the message)
+            let mut current: Option<(A::Message, u32)> = None;
+            let end = {
+                let life = caught(async {
+                    loop {
+                        let (m, attempts) = match carry.take() {
+                            Some(c) => c,
+                            None => match mailbox.recv().await {
+                                Some(m) => (m, 0),
+                                None => break,
+                            },
+                        };
+                        if let Some(g) = &guard {
+                            current = Some(((g.clone)(&m), attempts + 1));
+                        }
+                        actor.handle(m, &ctx).await;
+                        current = None;
+                        mailbox.shared.handled.fetch_add(1, Ordering::Relaxed);
+                    }
+                    actor.stopped().await;
+                });
+                tokio::pin!(life);
+                match link.as_mut() {
+                    None => LifeEnd::Done(life.await),
+                    Some(l) => tokio::select! {
+                        biased;
+                        r = &mut life => LifeEnd::Done(r),
+                        event = l.event() => match event {
+                            GroupEvent::Restart => LifeEnd::Restart,
+                            GroupEvent::Stop => LifeEnd::Stop,
+                        },
+                    },
                 }
-                actor.stopped().await;
-            })
-            .await;
+            };
             // what the actor set going lives and dies with it
             ctx.cancel_timers();
-            let reason = match life {
-                Ok(()) => return Exit::Stopped,
-                Err(reason) => reason,
+            let reason = match end {
+                LifeEnd::Done(Ok(())) => return Exit::Stopped,
+                LifeEnd::Done(Err(reason)) => reason,
+                LifeEnd::Restart => {
+                    // a sibling crashed: this one starts again at once, its crash count untouched
+                    drop(actor);
+                    continue;
+                }
+                LifeEnd::Stop => {
+                    drop(actor);
+                    mailbox.abandon();
+                    return Exit::Escalated;
+                }
             };
             // the actor's state is whatever the panic left: it is dropped, never used again
             drop(actor);
             let crashes = mailbox.shared.crashes.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(l) = link.as_mut() {
+                l.crashed();
+            }
             let now = tokio::time::Instant::now();
-            if policy.healthy_after.is_some_and(|h| now - born >= h) {
-                restarts.clear();
-                backoff = policy.backoff.start();
+            let (counted, wait) = restarts.decide(&policy, born, now);
+            // the message that crashed it: handled again by the next life, or set aside when it has had its attempts
+            if let (Some(g), Some((message, attempts))) = (&guard, current.take()) {
+                if attempts >= g.max_attempts {
+                    set_aside!(Some((message, attempts)), reason.clone());
+                } else {
+                    carry = Some((message, attempts));
+                }
             }
-            if let Some(window) = policy.within {
-                restarts.retain(|at| now - *at < window);
-            }
-            let counted = u32::try_from(restarts.len()).unwrap_or(u32::MAX);
-            let wait = if counted >= policy.max_restarts {
-                None
-            } else {
-                backoff(&())
-            };
             if let Some(hook) = &policy.on_crash {
                 hook(&Crash {
-                    reason,
+                    reason: reason.clone(),
                     crashes,
                     restarts_counted: counted,
                     restart_in: wait,
@@ -678,10 +1071,17 @@ where
             }
             let Some(wait) = wait else {
                 mailbox.abandon();
+                set_aside!(carry.take(), reason);
+                if let Some(l) = &link {
+                    l.gave_up();
+                }
                 return Exit::GaveUp;
             };
-            restarts.push(now);
-            tokio::time::sleep(wait).await;
+            restarts.made(now);
+            if !wait_to_restart(link.as_mut(), wait).await {
+                mailbox.abandon();
+                return Exit::Escalated;
+            }
         }
     });
     ActorHandle { addr, task }

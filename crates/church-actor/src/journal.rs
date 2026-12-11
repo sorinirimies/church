@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// A message waiting to be delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,14 +50,32 @@ pub trait Journal: Send + Sync + 'static {
 /// A [`Journal`] in one file: every entry and every crossing-out is appended, and the file is rewritten without the crossed-out entries when it is opened.
 ///
 /// A record that was only half written when the process died (the last one) is recognised by its checksum and ignored. With `sync` every record is forced to
-/// the disk before the message is sent, which survives a power cut and costs a disk flush per message; without, a record survives the process dying but
-/// possibly not the machine.
+/// the disk before the message is sent, which survives a power cut; without, a record survives the process dying but possibly not the machine.
+///
+/// **Group commit:** with `sync`, writers that arrive while a flush is running do not each start one: they write their record, and the first of them to find no flush
+/// running does one flush for all the records written so far, while the others wait for it. A burst of messages costs a few disk flushes, not one each, and no
+/// caller returns before its own record is on the disk. A lone writer pays one flush, as before.
 pub struct FileJournal {
     path: PathBuf,
     /// The file is written by one caller at a time. A lock, and not a transaction: this is input and output, which a transaction may not do.
     file: Mutex<File>,
     next: AtomicU64,
     sync: bool,
+    /// What group commit counts: records written, records known to be on the disk, whether a flush is running, and the last flush that failed.
+    commit: Mutex<Commit>,
+    flushed: Condvar,
+    /// Flushes of the file, to flush it without holding the lock the writers write under.
+    flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+    flushes: AtomicU64,
+}
+
+#[derive(Default)]
+struct Commit {
+    written: u64,
+    synced: u64,
+    flushing: bool,
+    /// Records up to this number were in a flush that failed, and what it said.
+    failed: Option<(u64, io::ErrorKind, String)>,
 }
 
 impl std::fmt::Debug for FileJournal {
@@ -89,6 +107,17 @@ fn record(body: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// Whether a record with these sizes does not fit the 4-byte length the journal writes (its fixed part is 16 bytes).
+fn too_large(payload: usize, peer: usize, actor: usize) -> bool {
+    u32::try_from(
+        payload
+            .saturating_add(peer)
+            .saturating_add(actor)
+            .saturating_add(16),
+    )
+    .is_err()
+}
+
 fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
     let short = |s: &str| {
         u16::try_from(s.len()).map(u16::to_le_bytes).map_err(|_| {
@@ -98,7 +127,7 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
             )
         })
     };
-    if u32::try_from(e.payload.len() + e.peer.as_str().len() + e.actor.len() + 16).is_err() {
+    if too_large(e.payload.len(), e.peer.as_str().len(), e.actor.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a message too large for the journal",
@@ -193,12 +222,43 @@ impl FileJournal {
         }
         std::fs::rename(&fresh, &path)?;
         let file = OpenOptions::new().append(true).open(&path)?;
-        Ok(Self {
+        let handle = file.try_clone()?;
+        Ok(Self::with_flusher(
+            path,
+            file,
+            live.keys().next_back().map_or(1, |id| id + 1),
+            sync,
+            Box::new(move || handle.sync_data()),
+        ))
+    }
+
+    fn with_flusher(
+        path: PathBuf,
+        file: File,
+        next: u64,
+        sync: bool,
+        flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+    ) -> Self {
+        Self {
             path,
             file: Mutex::new(file),
-            next: AtomicU64::new(live.keys().next_back().map_or(1, |id| id + 1)),
+            next: AtomicU64::new(next),
             sync,
-        })
+            commit: Mutex::new(Commit::default()),
+            flushed: Condvar::new(),
+            flusher,
+            flushes: AtomicU64::new(0),
+        }
+    }
+
+    /// How many times the file was flushed to the disk (with `sync`): fewer than the records written when writers overlapped.
+    #[must_use]
+    pub fn flushes(&self) -> u64 {
+        self.flushes.load(Ordering::Relaxed)
+    }
+
+    fn commit(&self) -> MutexGuard<'_, Commit> {
+        self.commit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn file(&self) -> MutexGuard<'_, File> {
@@ -207,12 +267,48 @@ impl FileJournal {
     }
 
     fn write(&self, record: &[u8]) -> io::Result<()> {
-        let mut file = self.file();
-        file.write_all(record)?;
-        if self.sync {
-            file.sync_data()?;
+        // written under the file lock, and numbered under it too: record n is in the file when `written` says n
+        let number = {
+            let mut file = self.file();
+            file.write_all(record)?;
+            let mut commit = self.commit();
+            commit.written += 1;
+            commit.written
+        };
+        if !self.sync {
+            return Ok(());
         }
-        Ok(())
+        let mut commit = self.commit();
+        loop {
+            if let Some((through, kind, what)) = &commit.failed
+                && number <= *through
+            {
+                return Err(io::Error::new(*kind, what.clone()));
+            }
+            if commit.synced >= number {
+                return Ok(());
+            }
+            if commit.flushing {
+                commit = self
+                    .flushed
+                    .wait(commit)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // nobody is flushing and this record is not on the disk: flush, for every record written so far
+            commit.flushing = true;
+            let through = commit.written;
+            drop(commit);
+            let result = (self.flusher)();
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            commit = self.commit();
+            commit.flushing = false;
+            match result {
+                Ok(()) => commit.synced = commit.synced.max(through),
+                Err(e) => commit.failed = Some((through, e.kind(), e.to_string())),
+            }
+            self.flushed.notify_all();
+        }
     }
 }
 
@@ -233,5 +329,178 @@ impl Journal for FileJournal {
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
         Ok(replay(&bytes).into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("church-group-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        dir.join("j")
+    }
+
+    fn entry(n: u8) -> Entry {
+        Entry {
+            peer: NodeId::new("b"),
+            actor: "sink".into(),
+            payload: vec![n],
+        }
+    }
+
+    fn journal_with(
+        path: &Path,
+        sync: bool,
+        flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+    ) -> FileJournal {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("a file");
+        FileJournal::with_flusher(path.to_path_buf(), file, 1, sync, flusher)
+    }
+
+    /// A flush that takes a while, so that writers pile up behind it.
+    fn slow() -> (
+        Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+        Arc<AtomicU64>,
+    ) {
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        (
+            Box::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(())
+            }),
+            calls,
+        )
+    }
+
+    #[test]
+    fn a_record_is_too_large_exactly_when_its_parts_and_the_fixed_16_bytes_pass_four_gigabytes() {
+        let max = u32::MAX as usize;
+        assert!(!too_large(max - 16, 0, 0), "exactly the largest");
+        assert!(too_large(max - 15, 0, 0), "one byte more");
+        assert!(too_large(max - 16, 1, 0) && too_large(max - 16, 0, 1));
+        assert!(
+            !too_large(max - 18, 1, 1),
+            "the three parts are added, not multiplied"
+        );
+        assert!(
+            too_large(usize::MAX, usize::MAX, usize::MAX),
+            "and cannot overflow"
+        );
+        assert!(!too_large(1_000, 100, 100));
+    }
+
+    #[test]
+    fn writers_that_overlap_share_flushes_and_every_record_is_still_there() {
+        let path = temp("group");
+        let (flusher, calls) = slow();
+        let j = Arc::new(journal_with(&path, true, flusher));
+        let threads: Vec<_> = (0..16u8)
+            .map(|t| {
+                let j = Arc::clone(&j);
+                std::thread::spawn(move || {
+                    for i in 0..5u8 {
+                        j.append(&entry(t * 5 + i)).expect("appended");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("joined");
+        }
+        let flushes = calls.load(Ordering::SeqCst);
+        assert_eq!(flushes, j.flushes());
+        assert!(
+            flushes < 80 / 3,
+            "80 records overlapped by 16 writers took {flushes} flushes, not about 80"
+        );
+        assert!(
+            flushes >= 5,
+            "each writer flushed at least its own last record"
+        );
+        assert_eq!(j.pending().expect("read").len(), 80);
+    }
+
+    #[test]
+    fn a_lone_writer_flushes_once_per_record_and_returns_only_after_its_flush() {
+        let path = temp("lone");
+        let (flusher, calls) = slow();
+        let j = journal_with(&path, true, flusher);
+        let t0 = std::time::Instant::now();
+        for n in 0..3 {
+            j.append(&entry(n)).expect("appended");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(60),
+            "each append waited for its flush"
+        );
+        // a removal is a record too
+        j.remove(1).expect("removed");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn without_sync_nothing_is_flushed() {
+        let path = temp("nosync");
+        let (flusher, calls) = slow();
+        let j = journal_with(&path, false, flusher);
+        for n in 0..10 {
+            j.append(&entry(n)).expect("appended");
+        }
+        assert_eq!((calls.load(Ordering::SeqCst), j.flushes()), (0, 0));
+    }
+
+    #[test]
+    fn a_flush_that_fails_fails_every_writer_waiting_for_it_and_not_the_ones_after_it() {
+        let path = temp("fail");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = Arc::clone(&fail);
+        let j = Arc::new(journal_with(
+            &path,
+            true,
+            Box::new(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                if f.load(Ordering::SeqCst) {
+                    Err(io::Error::other("the disk is gone"))
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+        let threads: Vec<_> = (0..6u8)
+            .map(|n| {
+                let j = Arc::clone(&j);
+                std::thread::spawn(move || j.append(&entry(n)))
+            })
+            .collect();
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|t| t.join().expect("joined"))
+            .collect();
+        assert!(
+            results.iter().all(Result::is_err),
+            "every record was in a flush that failed"
+        );
+        assert!(
+            results[0]
+                .as_ref()
+                .expect_err("an error")
+                .to_string()
+                .contains("the disk is gone")
+        );
+        // the disk is back: later records are flushed and succeed
+        fail.store(false, Ordering::SeqCst);
+        j.append(&entry(99)).expect("a later record is flushed");
     }
 }

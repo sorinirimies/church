@@ -27,4 +27,10 @@ exclude_re = [
   "replace Mailbox<M>::abandon with \\(\\)",
   # shutting the channel at once or when the closing signal (stored by `close`) is next seen: the same messages are handled, in the same order
   "delete ! in Mailbox<M>::recv",
+  # the bytes of `()` are already `vec![]`
+  "replace <impl Persist for \\(\\)>::to_bytes -> Vec<u8> with vec!\\[\\]",
+  # the group's epoch only has to change to wake the others: `watch` wakes them on every `send_modify`, whatever the value
+  "replace \\+= with \\*= in GroupLink::crashed",
+  # `p > 0` or `p >= 0`: with p of 0 the draw is never below 0, so the answer is the same
+  "replace > with >= in Rng::percent",
 ]

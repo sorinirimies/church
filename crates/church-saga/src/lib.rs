@@ -20,9 +20,20 @@
 //! # }
 //! ```
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+
+// durable sagas share their log through an `Arc`: not on a chip with no atomic compare-and-swap
+#[cfg(target_has_atomic = "ptr")]
+mod durable;
+#[cfg(feature = "std")]
+mod file_log;
+
+#[cfg(target_has_atomic = "ptr")]
+pub use durable::{DurableError, DurableSaga, LogEvent, Persist, ResumeError, SagaLog};
+#[cfg(feature = "std")]
+pub use file_log::{FileSagaLog, MemoryLog};
 
 use alloc::boxed::Box;
 use alloc::string::String;

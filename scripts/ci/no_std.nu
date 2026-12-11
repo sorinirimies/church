@@ -21,7 +21,7 @@ export const CRATES = [
     [church-clock [--no-default-features] false]
     [church-stm [--no-default-features] true]
     [church-schedule [--no-default-features] true]
-    [church-saga [] false]
+    [church-saga [--no-default-features] false]
     [church-seal [--no-default-features] false]
     [church-resilience [--no-default-features] true]
 ]

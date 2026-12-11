@@ -1,0 +1,30 @@
+[package]
+name = "church-sim"
+description = "A deterministic simulation of church-actor's delivery core: a virtual clock and a network that loses, repeats, delays, reorders and partitions, from one seed"
+readme = "README.md"
+documentation = "https://docs.rs/church-sim"
+keywords = ["simulation", "testing", "network", "deterministic", "distributed"]
+categories = ["development-tools::testing", "simulation"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "church_sim"
+path = "src/lib.rs"
+
+[dependencies]
+church-actor = { path = "../church-actor", version = "0.7.0" }
+church-schedule = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

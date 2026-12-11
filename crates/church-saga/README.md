@@ -24,6 +24,10 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 
 `cargo run -p church-saga --example checkout` runs it both ways.
 
+**Look before you run:** `saga.plan()` lists the steps (their names, a description you gave with `describe`, and whether each can be undone) without running anything, so a person can confirm it first.
+
+**Survive a crash:** `DurableSaga` writes each step's output to a `SagaLog` (`MemoryLog`, or `FileSagaLog` in a file with a checksum per record). A run cut off by a crash is resumed by the next life: steps in the log are read back and not run again, a failure that was written is undone from where it stopped, and a log that does not fit the saga is refused. Make actions and compensations idempotent by the run's name: a step that was running when the process died runs again.
+
 **Several at once:** `run_all(sagas)` runs independent sagas at the same time and returns how each ended, in order; one failing does not touch the others.
 
 **Typed:** each step receives the output of the one before it, and the saga returns the last step's output, so a mismatch is a compile error. (The Kotlin original passes results

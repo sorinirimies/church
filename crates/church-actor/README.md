@@ -52,6 +52,10 @@ assert_eq!(addr.ask(Msg::Total).await, Ok(5));
 - **Restart policies:** `RestartPolicy` is `Supervision` with more: wait as a `Schedule` says (exponential, capped, jittered), count restarts only within a time window (an actor that crashes once a day is never given up on), reset after a healthy life, and an `on_crash` hook that gets what the panic said. `spawn_with_policy(factory, capacity, policy)`.
 - **Timers:** inside `handle`, `ctx.send_after(delay, message)` and `ctx.send_interval(period, make)`. They end with the actor's life (a crash cancels them), and a tick that finds a full mailbox is skipped, never queued.
 - **Monitors:** `node.monitor(&peer, MonitorConfig::default())` probes a node every second and reports `Up` / `Down` (after 3 failed probes in a row). A partition looks like a crash: the answer is "cannot be told to be up".
+- **Groups:** `Group::new(Strategy::OneForAll)` restarts every member when one crashes (for state that only makes sense together); `Strategy::Escalate` stops the others when one is given up on and `group.failed().await` says which, so the failure is passed up to you.
+- **Poison messages:** `spawn_guarded(.., Guard::new(3).dead_letter(|d| ..))` hands a message that crashed the actor to the next life, up to 3 times, and then sets it aside as a dead letter instead of crashing every life in turn (the message must be `Clone`, so not one that carries a `Reply`).
+- **Journal:** with `sync`, writers that overlap share one disk flush (group commit); a lone writer pays one, as before.
+- **UDP:** `UdpTransport` and `Segmented` (frames larger than a datagram). `Segmented::pacing(16, 1 ms)` lets a 300 kB frame through where back-to-back segments overflow the receiver's buffer and never arrive.
 - **Cost:** an actor is one task and its mailbox a channel: about 0.12 µs per message, next to 0.07 µs for a bare tokio `mpsc`.
 
 ## Actors on other machines

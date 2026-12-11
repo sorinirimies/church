@@ -326,3 +326,54 @@ async fn a_frame_that_completes_leaves_the_others_waiting_in_their_turn() {
         "3 was kept, not 2"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn pacing_waits_between_bursts_of_segments_and_not_before_the_first_or_after_the_last() {
+    let net = MemoryNetwork::new();
+    let a = Segmented::new(net.endpoint(&id("a")), 32).pacing(4, Duration::from_millis(10));
+    let b = Segmented::new(net.endpoint(&id("b")), 32);
+    // 20-byte chunks: 200 bytes is 10 segments, sent as 4 + 4 + 2 with two pauses
+    let t0 = tokio::time::Instant::now();
+    a.send(&id("b"), vec![7; 200]).await.expect("sent");
+    assert_eq!(
+        t0.elapsed(),
+        Duration::from_millis(20),
+        "two pauses between three bursts"
+    );
+    assert_eq!(recv(&b).await, Some((id("a"), vec![7; 200])));
+    // one burst: no pause at all
+    let t1 = tokio::time::Instant::now();
+    a.send(&id("b"), vec![7; 80]).await.expect("sent");
+    assert_eq!(t1.elapsed(), Duration::ZERO);
+    // exactly a multiple of the burst: the pause is between bursts, not after the last
+    let t2 = tokio::time::Instant::now();
+    a.send(&id("b"), vec![7; 160]).await.expect("sent");
+    assert_eq!(t2.elapsed(), Duration::from_millis(10));
+    // a burst of zero is one segment at a time
+    let slow = Segmented::new(net.endpoint(&id("c")), 32).pacing(0, Duration::from_millis(5));
+    let t3 = tokio::time::Instant::now();
+    slow.send(&id("b"), vec![7; 60]).await.expect("sent");
+    assert_eq!(t3.elapsed(), Duration::from_millis(10));
+}
+
+#[tokio::test]
+async fn a_frame_of_300_kb_that_never_arrived_unpaced_arrives_paced_over_real_sockets() {
+    let (a, b) = udp_pair().await;
+    let a = Segmented::new(a, 1_200).pacing(16, Duration::from_millis(1));
+    let b = Arc::new(Segmented::new(b, 1_200));
+    let frame: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from(i % 251).expect("small"))
+        .collect();
+    // the receiver reads while the sender sends, as a node's receiving task does
+    let reader = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { tokio::time::timeout(T, b.receive()).await })
+    };
+    a.send(&id("b"), frame.clone()).await.expect("sent");
+    let got = reader
+        .await
+        .expect("joined")
+        .expect("in time")
+        .expect("a frame");
+    assert_eq!(got, Some((id("a"), frame)));
+}

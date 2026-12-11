@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 /// What a [`Monitor`] knows of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerState {
     /// No probe has finished yet.
     Unknown,
