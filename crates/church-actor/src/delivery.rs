@@ -338,6 +338,20 @@ impl Core {
         payload: Vec<u8>,
         token: u64,
     ) -> u64 {
+        self.send_with(now_ms, peer, actor, payload, token, None)
+    }
+
+    /// [`send`](Self::send) with a resend schedule of its own for this message instead of [`CoreConfig::resend`]: a probe that should try once more and
+    /// then say so, a message that matters more and is tried for longer.
+    pub fn send_with(
+        &mut self,
+        now_ms: u64,
+        peer: &NodeId,
+        actor: &str,
+        payload: Vec<u8>,
+        token: u64,
+        resend: Option<&Schedule<()>>,
+    ) -> u64 {
         let out = self.peers.entry(peer.clone()).or_insert_with(Outgoing::new);
         let seq = out.next;
         out.next += 1;
@@ -347,7 +361,7 @@ impl Core {
             key.clone(),
             Sent {
                 frame: Frame::data(self.session, seq, actor, payload),
-                step: self.config.resend.start(),
+                step: resend.unwrap_or(&self.config.resend).start(),
                 last_delay: None,
                 final_wait: false,
                 token,

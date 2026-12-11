@@ -208,6 +208,8 @@ type Route = Arc<dyn Fn(&NodeId, &[u8]) -> Delivery + Send + Sync>;
 
 /// The name answers to remote questions are sent to. Not a name an actor can be exposed under by accident.
 const REPLY_ROUTE: &str = "\u{0}reply";
+/// Every node accepts and acknowledges what is sent to this name and does nothing with it: what a [`Monitor`](crate::Monitor) sends to know a node is there.
+pub(crate) const PING_ROUTE: &str = "\u{0}ping";
 
 /// The bytes before a question and before its answer: the asker's session and the question's number.
 const TOKEN: usize = 16;
@@ -224,7 +226,7 @@ enum Answered {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     InFlight,
     Acked,
     Undelivered,
@@ -240,7 +242,7 @@ struct Pending {
 }
 
 /// Whether a message is written to the journal.
-enum Keep {
+pub(crate) enum Keep {
     /// Not at all (a question, an answer).
     No,
     /// Write it down now.
@@ -569,6 +571,18 @@ impl<T: Transport> Node<T> {
         payload: Vec<u8>,
         keep: Keep,
     ) -> Result<watch::Receiver<Status>, RemoteError> {
+        self.post_with(peer, actor, payload, keep, None).await
+    }
+
+    /// [`post`](Self::post) with a resend schedule of its own for this message.
+    pub(crate) async fn post_with(
+        &self,
+        peer: &NodeId,
+        actor: &str,
+        payload: Vec<u8>,
+        keep: Keep,
+        resend: Option<Schedule<()>>,
+    ) -> Result<watch::Receiver<Status>, RemoteError> {
         let inner = &self.inner;
         let permit = Arc::clone(&inner.room)
             .acquire_owned()
@@ -587,11 +601,18 @@ impl<T: Transport> Node<T> {
                     bump(&inner.counters.journal_errors);
                     RemoteError::Journal(e.to_string())
                 })?;
-                return Ok(self.posted(entry.payload, peer, actor, Some(id), permit));
+                return Ok(self.posted(
+                    entry.payload,
+                    peer,
+                    actor,
+                    Some(id),
+                    permit,
+                    resend.as_ref(),
+                ));
             }
             _ => None,
         };
-        Ok(self.posted(payload, peer, actor, journal, permit))
+        Ok(self.posted(payload, peer, actor, journal, permit, resend.as_ref()))
     }
 
     /// The second half of [`post`](Self::post): number the message and start delivering it.
@@ -602,6 +623,7 @@ impl<T: Transport> Node<T> {
         actor: &str,
         journal: Option<u64>,
         permit: OwnedSemaphorePermit,
+        resend: Option<&Schedule<()>>,
     ) -> watch::Receiver<Status> {
         let inner = &self.inner;
         let (status_tx, status_rx) = watch::channel(Status::InFlight);
@@ -616,7 +638,9 @@ impl<T: Transport> Node<T> {
         );
         let spawn_driver = {
             let mut shared = locked(&inner.shared);
-            shared.core.send(self.now_ms(), peer, actor, payload, token);
+            shared
+                .core
+                .send_with(self.now_ms(), peer, actor, payload, token, resend);
             !std::mem::replace(&mut shared.driver, true)
         };
         if spawn_driver {
@@ -809,6 +833,9 @@ impl<T: Transport> Node<T> {
 
     /// What an actor name leads to: the answer to a question this node asked, or an exposed actor.
     fn route(&self, actor: &str) -> Option<Route> {
+        if actor == PING_ROUTE {
+            return Some(Arc::new(|_: &NodeId, _: &[u8]| Delivery::Delivered));
+        }
         if actor == REPLY_ROUTE {
             let node = self.clone();
             return Some(Arc::new(move |from: &NodeId, bytes: &[u8]| {

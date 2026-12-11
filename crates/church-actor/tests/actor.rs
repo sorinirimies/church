@@ -342,3 +342,19 @@ async fn questions_queued_behind_a_fatal_crash_are_answered_with_an_error_not_le
     assert!(a.is_empty() && a.is_closed());
     assert_eq!(a.ask(Msg::Get).await, Err(AskError::Closed));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mailbox_says_whether_it_is_empty_and_how_many_wait() {
+    let h = spawn(Counter::default(), 8);
+    let a = h.addr();
+    assert!(a.is_empty());
+    let gate = Arc::new(Notify::new());
+    a.send(Msg::Wait(Arc::clone(&gate))).await.unwrap();
+    tokio::task::yield_now().await; // taken: the actor is busy with it
+    a.send(Msg::Add(1)).await.unwrap();
+    a.send(Msg::Add(1)).await.unwrap();
+    assert_eq!((a.len(), a.is_empty()), (2, false));
+    gate.notify_one();
+    assert_eq!(a.ask(Msg::Get).await, Ok(2));
+    assert!(a.is_empty());
+}

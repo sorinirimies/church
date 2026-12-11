@@ -49,6 +49,9 @@ assert_eq!(addr.ask(Msg::Total).await, Ok(5));
 - **Closing:** what is queued is still handled; a message is either queued before the close or handed back, never lost in between.
 - **Supervision:** `spawn_supervised` starts a new actor from a factory after a crash, up to a limit, after a delay. The message being handled is lost, the others stay
   queued. When an actor is given up on, whoever asked it something is told (`AskError::NoReply`) instead of waiting for ever.
+- **Restart policies:** `RestartPolicy` is `Supervision` with more: wait as a `Schedule` says (exponential, capped, jittered), count restarts only within a time window (an actor that crashes once a day is never given up on), reset after a healthy life, and an `on_crash` hook that gets what the panic said. `spawn_with_policy(factory, capacity, policy)`.
+- **Timers:** inside `handle`, `ctx.send_after(delay, message)` and `ctx.send_interval(period, make)`. They end with the actor's life (a crash cancels them), and a tick that finds a full mailbox is skipped, never queued.
+- **Monitors:** `node.monitor(&peer, MonitorConfig::default())` probes a node every second and reports `Up` / `Down` (after 3 failed probes in a row). A partition looks like a crash: the answer is "cannot be told to be up".
 - **Cost:** an actor is one task and its mailbox a channel: about 0.12 µs per message, next to 0.07 µs for a bare tokio `mpsc`.
 
 ## Actors on other machines
