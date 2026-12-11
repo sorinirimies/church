@@ -259,11 +259,15 @@ where
             ));
             fs::write(aside, &bytes[whole..])?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         if dropped > 0 {
-            // a torn or damaged end: cut it off, or what is written next would hide behind it
-            file.set_len(whole as u64)?;
+            // a torn or damaged end: cut it off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
+            // to has no right to be shortened.
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(whole as u64)?;
         }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let map = TMap::new();
         atomically_blocking(|tx| {
             for (k, v) in &entries {

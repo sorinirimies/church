@@ -179,11 +179,15 @@ impl FileSagaLog {
             ));
             std::fs::write(aside, &bytes[whole..])?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         if whole < bytes.len() {
-            // a torn or damaged end is cut off, or what is written next would hide behind it
-            file.set_len(whole as u64)?;
+            // a torn or damaged end is cut off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
+            // to has no right to be shortened.
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(whole as u64)?;
         }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             path,
             file: Mutex::new(file),

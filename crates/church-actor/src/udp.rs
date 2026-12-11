@@ -118,11 +118,13 @@ impl Transport for UdpTransport {
     async fn receive(&self) -> Result<Option<(NodeId, Vec<u8>)>, UdpError> {
         let mut buf = self.buffer.lock().await;
         loop {
-            let (n, _) = self
-                .socket
-                .recv_from(&mut buf)
-                .await
-                .map_err(UdpError::Io)?;
+            let (n, _) = match self.socket.recv_from(&mut buf).await {
+                Ok(read) => read,
+                // Windows reports an earlier send to a port nobody listens on (an ICMP "unreachable") as an error of the next receive: it says nothing about the
+                // datagrams still to come, and is not this socket failing
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(UdpError::Io(e)),
+            };
             let datagram = &buf[..n];
             // a datagram that is not ours in shape is noise: skipped, not an error
             let Some((&len, rest)) = datagram.split_first() else {
