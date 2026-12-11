@@ -14,7 +14,7 @@ repository = "https://github.com/sorinirimies/church"
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 proptest = "1"
-criterion = { version = "0.5", default-features = false }
+criterion = { version = "0.8", default-features = false }
 async-stm = "0.5"
 # Tests that church-resilience runs on an executor other than tokio.
 smol = "2"
