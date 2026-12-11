@@ -4,7 +4,7 @@
 
 use std/assert
 use runner.nu *
-use ../ci/deps_update.nu [present commit_message series lock_versions downgrades pins pins_changed next_patch upgrade_message]
+use ../ci/deps_update.nu [present commit_message series lock_versions downgrades pins pins_changed next_patch upgrade_message only_dependency_commits]
 use ../ci/publish_crate.nu [already_published package_args]
 use ../ci/apt.nu [commands]
 use ../ci/extra_checks.nu [has_features semver_skip]
@@ -279,4 +279,14 @@ def "test integration_coverage: the report counts the files each crate is in" []
 def "test integration_coverage: every published crate is in the integration tests today" [] {
     let sources = (glob crates/church-integration/tests/*.rs | each {|f| open --raw $f })
     assert equal (uncovered $PUBLISH $sources) []
+}
+
+def "test deps_update: an unattended release only when nothing but dependency bumps came since the last one" [] {
+    assert (only_dependency_commits [])
+    assert (only_dependency_commits ["chore(deps): bump toml from 0.9 to 1.2" "ci(deps): bump softprops/action-gh-release from 2 to 3" "chore(deps): nightly cargo update 2026-12-10" "chore: bump version to 0.8.0"])
+    assert (not (only_dependency_commits ["chore(deps): bump toml" "feat(church-actor): monitors"]))
+    assert (not (only_dependency_commits ["fix: a bug"]))
+    assert (not (only_dependency_commits ["test: more"]))
+    # a bump that only looks like one
+    assert (not (only_dependency_commits ["feat: chore(deps) in the middle"]))
 }

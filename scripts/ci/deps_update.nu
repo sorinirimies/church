@@ -94,6 +94,15 @@ export def next_patch [version: string]: nothing -> string {
     if ($version | str contains "-") { $core | str join "." } else { [$core.0 $core.1 ($core.2 + 1)] | str join "." }
 }
 
+# Whether a patch release may be made unattended from the commits since the last tag (their subjects): only if every one is a dependency bump or the version
+# bump of a release. Anything else (a feature, a fix, a refactor) is work that needs a person to choose the version: the nightly then commits the upgrade and
+# leaves the release to `just release-all`. Without this a nightly raising one requirement would publish unreleased, perhaps breaking, work as a patch.
+export def only_dependency_commits [subjects: list<string>]: nothing -> bool {
+    $subjects | all {|s|
+        ($s | str starts-with "chore(deps)") or ($s | str starts-with "ci(deps)") or ($s | str starts-with "chore: bump version")
+    }
+}
+
 export def upgrade_message [date: string] {
     $"chore\(deps\): upgrade dependencies ($date)"
 }
@@ -130,11 +139,23 @@ def "main update" [] {
     if ("fuzz/Cargo.toml" | path exists) { update_in "fuzz" }
 }
 
+# The subjects of the commits since the last tag (all of them when there is none).
+def commits_since_tag []: nothing -> list<string> {
+    let tag = (do { ^git describe --tags --abbrev=0 } | complete)
+    let range = if $tag.exit_code == 0 { $"($tag.stdout | str trim)..HEAD" } else { "HEAD" }
+    ^git log --format=%s $range | lines
+}
+
 def "main changed" [] {
     let files = present $LOCKFILES
     let r = do { ^git diff --quiet -- ...$files } | complete
-    let release = $AUTO_RELEASE and (manifests | any {|m| pins_changed (committed $m) (open $m) })
-    let changed = $release or $r.exit_code != 0
+    let raised = (manifests | any {|m| pins_changed (committed $m) (open $m) })
+    let releasable = only_dependency_commits (commits_since_tag)
+    if $raised and $AUTO_RELEASE and not $releasable {
+        print -e "requirements were raised, but main has work since the last release that is not a dependency bump: committed without a release"
+    }
+    let release = $AUTO_RELEASE and $raised and $releasable
+    let changed = $raised or $r.exit_code != 0
     # stdout is $GITHUB_OUTPUT: key=value lines only; the human part goes to stderr.
     if $changed { print -e (^git diff --stat) }
     print $"changed=($changed)"
@@ -144,8 +165,11 @@ def "main changed" [] {
 def "main commit" [bot: string, email: string] {
     ^git config user.name $bot
     ^git config user.email $email
-    ^git add ...(present $LOCKFILES (ignored $LOCKFILES))
-    ^git commit -m (commit_message (date now | date to-timezone UTC | format date "%Y-%m-%d"))
+    # the manifests too: they only differ when the requirements were raised and no release was made for it
+    ^git add ...(manifests) ...(present $LOCKFILES (ignored $LOCKFILES))
+    let raised = (manifests | any {|m| pins_changed (committed $m) (open $m) })
+    let date = (date now | date to-timezone UTC | format date "%Y-%m-%d")
+    ^git commit -m (if $raised { upgrade_message $date } else { commit_message $date })
     ^git push origin HEAD:main
 }
 

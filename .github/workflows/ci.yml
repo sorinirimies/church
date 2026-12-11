@@ -98,7 +98,9 @@ jobs:
   # first publish (no baseline on crates.io).
   semver:
     name: semver checks
-    if: github.event_name == 'pull_request'
+    # Not for a Dependabot bump: it cannot change this crate's own API, and until the next release the workspace is (rightly) ahead of what crates.io has, so
+    # the check would fail every bump and keep auto-merge from ever running.
+    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
