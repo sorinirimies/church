@@ -54,9 +54,26 @@ or panic. The random numbers for jitter come from a small built-in generator (no
 
 `church-resilience`'s `Retry` policy is built on this crate.
 
+## Timers for a state machine: `Deadlines`
+
+`Deadlines<T>` is a set of timers that never reads a clock: it stores *when* things are due and says what is due *now*. You pass `now_ms` in (monotonic milliseconds, see `church-clock`), sleep until `next()` by whatever you have, and take what `pop_due(now_ms)` gives, in the order of the deadlines (ties in the order they were set). A timer can be cancelled or moved by its `TimerId`. `church-actor`'s delivery core runs its resends on it.
+
+```rust
+use church_schedule::Deadlines;
+
+let mut timers = Deadlines::new();
+let resend = timers.insert(250, "resend 7");
+timers.insert(100, "ack overdue");
+assert_eq!(timers.next(), Some(100));
+assert_eq!(timers.pop_due(100), Some("ack overdue"));
+assert_eq!(timers.pop_due(100), None); // nothing else is due yet
+timers.cancel(resend);
+assert!(timers.is_empty());
+```
+
 ## Without the standard library
 
-`default-features = false` gives `Schedule` and `Rng` alone, `no_std` (with `alloc`) and with no dependencies: for a sans-io state machine or a
+`default-features = false` gives `Schedule`, `Rng` and `Deadlines` alone, `no_std` (with `alloc`) and with no dependencies: for a sans-io state machine or a
 microcontroller that asks a schedule how long to wait and keeps the time itself. Without a clock, `jittered` seeds from a counter and an address:
 pass a seed from a hardware random source with `jittered_seeded` where runs must differ.
 

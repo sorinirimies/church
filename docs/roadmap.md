@@ -1,16 +1,16 @@
 # Roadmap
 
-What could be added next, from Noren's review of 0.6.0 and our own notes, sorted by what it unlocks. Each item is a mechanism with the policy left
+Church 0.8.0 is released (eight crates). What could be added next, from Noren's review of 0.6.0 and our own notes, sorted by what it unlocks. Each item is a mechanism with the policy left
 to the caller. Nothing here is promised; the order is the proposal.
 
-## 1. Next release (0.7): small, closes real gaps, unblocks Noren
+## 1. Small, closes real gaps (the 0.7 list; what is struck through shipped in 0.7 or 0.8, the rest is still open)
 
 | Item | Crate | Why now |
 |---|---|---|
 | A persistence trait for channel state (hello numbers first), instead of `hellos_seen_from` / `remember_hellos_from` by hand | seal | Noren measured the restart gap: one replay answered and the attacker's address adopted |
-| An injectable hello-number source (wall clock by default, a stored counter on devices) | seal | A device with a clock far behind is locked out: 5 of 5 attempts refused |
+| ~~An injectable hello-number source (wall clock by default, a stored counter on devices)~~ done (`Channel::numbering_hellos_from`; with `std` the default is microseconds since 1970) | seal | A device with a clock far behind is locked out: 5 of 5 attempts refused |
 | `Identity::derive(label)`: labelled sub-identities from one seed (HKDF) | seal | One stored secret, separate keys per protocol |
-| A sans-io deadline set: key to deadline, `next_due()`, `take_due(now)` | schedule | Every state machine hand-writes it; Noren's `next_wake` is one |
+| ~~A sans-io deadline set: key to deadline, `next_due()`, `take_due(now)`~~ done (`church_schedule::Deadlines`: `insert`, `after`, `cancel`, `reschedule`, `pop_due(now_ms)`, `next`; the delivery core runs on it) | schedule | Every state machine hand-writes it; Noren's `next_wake` is one |
 | Decorrelated and full jitter (today only a symmetric spread) | schedule | Standard backoff variants, small |
 | A timeout on a waiting transaction (`atomically` with a deadline) | stm | Not present: today it takes a `TVar` set by a timer and `or_else` |
 | Abort and retry counters per transaction site | stm | Lets a user see when STM is the bottleneck |
@@ -18,7 +18,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 | ~~Per-step timeout and a retry schedule for compensations~~ done (`church_saga::retried` and `bounded`: the sleep and the timer are given, so the crate stays `no_std`) | saga | Today: "wrap them yourself" |
 | Which crate for which problem, cost tables side by side | README | Half there |
 
-## 2. After that (0.8): the larger mechanisms
+## 2. The larger mechanisms (0.8: all done except the resilience MSRV, which is a compiler limit)
 
 | Item | Crate | Note |
 |---|---|---|
