@@ -65,9 +65,14 @@ pub struct FileJournal {
     commit: Mutex<Commit>,
     flushed: Condvar,
     /// Flushes of the file, to flush it without holding the lock the writers write under.
-    flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+    flusher: Flusher,
     flushes: AtomicU64,
 }
+
+/// What flushes the file to the disk (a closure holding a second handle to it). Unwind-safe, as the journal always was.
+type Flusher = Box<
+    dyn Fn() -> io::Result<()> + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+>;
 
 #[derive(Default)]
 struct Commit {
@@ -232,13 +237,7 @@ impl FileJournal {
         ))
     }
 
-    fn with_flusher(
-        path: PathBuf,
-        file: File,
-        next: u64,
-        sync: bool,
-        flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
-    ) -> Self {
+    fn with_flusher(path: PathBuf, file: File, next: u64, sync: bool, flusher: Flusher) -> Self {
         Self {
             path,
             file: Mutex::new(file),
@@ -353,11 +352,7 @@ mod tests {
         }
     }
 
-    fn journal_with(
-        path: &Path,
-        sync: bool,
-        flusher: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
-    ) -> FileJournal {
+    fn journal_with(path: &Path, sync: bool, flusher: Flusher) -> FileJournal {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -367,10 +362,7 @@ mod tests {
     }
 
     /// A flush that takes a while, so that writers pile up behind it.
-    fn slow() -> (
-        Box<dyn Fn() -> io::Result<()> + Send + Sync>,
-        Arc<AtomicU64>,
-    ) {
+    fn slow() -> (Flusher, Arc<AtomicU64>) {
         let calls = Arc::new(AtomicU64::new(0));
         let c = Arc::clone(&calls);
         (

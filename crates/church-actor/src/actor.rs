@@ -422,11 +422,11 @@ pub enum Exit {
     Stopped,
     /// It crashed more often than it was allowed to restart; the mailbox is closed.
     GaveUp,
+    /// Its task was cancelled from outside (the runtime shut down); the mailbox is closed and what was queued is dropped.
+    Cancelled,
     /// A sibling in its [`Group`] gave up and the group's strategy is [`Strategy::Escalate`]: this one was stopped with it; the mailbox is closed and what was
     /// queued is dropped.
     Escalated,
-    /// Its task was cancelled from outside (the runtime shut down); the mailbox is closed and what was queued is dropped.
-    Cancelled,
 }
 
 /// When and how often a crashed actor is started again, in the simplest form: so many restarts, a fixed wait before each. For more, see [`RestartPolicy`].
