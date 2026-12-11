@@ -23,6 +23,7 @@
 mod actor;
 #[cfg(feature = "auth")]
 mod auth;
+pub mod delivery;
 mod durable;
 mod journal;
 #[cfg(feature = "mqtt")]

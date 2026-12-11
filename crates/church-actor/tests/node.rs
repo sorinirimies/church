@@ -338,10 +338,21 @@ async fn a_thousand_messages_over_a_network_that_keeps_losing_frames_arrive_exac
     };
     let mut p = pair(config, 2_000, None);
     let net = p.net.clone();
+    // a network that loses and repeats frames at random: a quarter of the milliseconds arm a loss, another quarter a repeat. It used to arm one of each every
+    // single millisecond, which is the loss of every frame sent after a quiet millisecond: a message left alone (its resends 5 ms apart) could never get
+    // through. Whether that happened depended on how fast the node was (release builds found it at once), not on what it does
     let chaos = tokio::spawn(async move {
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
         loop {
-            net.drop_next(1);
-            net.duplicate_next(1);
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if rng & 3 == 0 {
+                net.drop_next(1);
+            }
+            if (rng >> 8) & 3 == 0 {
+                net.duplicate_next(1);
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     });

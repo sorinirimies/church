@@ -19,4 +19,8 @@ exclude_re = [
   "replace <impl Drop for .*>::drop with \\(\\)",
   # which side goes first in the key derivation: both sides flip together (and equal names are refused at trust), so the keys agree either way
   "replace < with (>|<=) in make_link",
+  # a floor equal to the old floor changes nothing: the block it guards is then a no-op (the receiver's run only ever moves up)
+  "replace > with >= in Seen::finished_below",
+  # the equal-session case is the arm before it, so `>=` and `>` pick the same frames
+  "replace > with >= in Core::on_data",
 ]
