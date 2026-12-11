@@ -20,7 +20,7 @@ path = "src/lib.rs"
 [dependencies]
 # Used without the standard library: a spin lock for the variables, and the hash map the standard library's is built on.
 spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
-hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 
 [features]
 default = ["std"]
