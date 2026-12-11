@@ -4,6 +4,59 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.8.0](https://github.com/sorinirimies/church/compare/v0.7.0...v0.8.0) — 2026-12-11
+
+### ✨ Features
+
+- Automatic rekey on a silent peer (Settings::silent_rekey_ms), church-saga retried and bounded, church-seal wire specification with byte-for-byte test vectors, MSRV 1.90 for church-actor and church-sim; tests: the seven integration tests are shown to fail when what they guard is broken, Sealed accessors, a rekey test over real UDP ([`e042f02`](https://github.com/sorinirimies/church/commit/e042f02f6b16b6b352212da7dcfcfea6ad67750e))
+- Supervision groups (one-for-all, escalate), Guard and dead letters, Segmented::pacing, journal group commit, DurableSaga and SagaLog, church-sim, cargo vet (non-blocking); #[non_exhaustive] on the enums and structs that will grow ([`a2ed105`](https://github.com/sorinirimies/church/commit/a2ed10591c7d34685d92b7830d0dc45760780d05))
+- **church-actor:** Monitors (Node::monitor), actor timers (send_after, send_interval), RestartPolicy (backoff, window, healthy period, crash hook); Core::send_with; fleet integration test ([`b5103fb`](https://github.com/sorinirimies/church/commit/b5103fb5b856f80be8ba2421b4659292989e20ad))
+- **church-actor:** The delivery core as a sans-io state machine (church_actor::delivery::Core), Node runs on it; fixes a starved driver on multi-thread runtimes and a test network that dropped every frame ([`963ef2d`](https://github.com/sorinirimies/church/commit/963ef2dc5d357c8ff67086bbe7e8092e36a63a69))
+- **church-schedule:** Deadlines, a clockless timer set for sans-io code; feat(church-clock): the one Clock trait, shared by resilience and seal (Channel::open_by, key_age_by) ([`5c772d5`](https://github.com/sorinirimies/church/commit/5c772d5fe45eaaee5142315a6de6bfbda9221288))
+- **church-actor:** UdpTransport and Segmented; tests for the durable map and UDP found by mutation testing; coordinator integration test ([`8a57fd6`](https://github.com/sorinirimies/church/commit/8a57fd6e8b6426132d97ae2e8ea188eb4cba8241))
+- **church-actor:** Expose_if/expose_ask_if (who may ask what), DurableMap; feat(church-saga): plan() and describe() ([`335a334`](https://github.com/sorinirimies/church/commit/335a33400a6083e0e319529170198521f0cbf1d5))
+- **church-seal:** Settings::exposed() and a hello budget (max_hellos_per_window), now_ms documented as monotonic; nightly cargo-mutants and an SBOM in the Security workflow ([`a212995`](https://github.com/sorinirimies/church/commit/a2129952af0ef1c78bef62afd712f49075166463))
+- **church-resilience:** No_std (default-features = false), and church-stm's atomically_now ([`4b7d94c`](https://github.com/sorinirimies/church/commit/4b7d94c31737ee7fbd9f3575120c5a901b8643bd))
+- **church-resilience:** Tokio is an optional feature (on by default); any executor through a Timer ([`4a4f511`](https://github.com/sorinirimies/church/commit/4a4f5113ddc2d61152054f5152bb70abd4a5186d))
+
+### 🐛 Bug fixes
+
+- Windows: shorten a torn file through a handle that may write, ignore ConnectionReset on UDP receive; CI shows every Windows failure (--no-fail-fast) ([`d996f9d`](https://github.com/sorinirimies/church/commit/d996f9d665ec30b0e728e5d6b66645a3161f1ee6))
+- **church-actor:** FileJournal stays unwind-safe, Exit keeps its discriminants; test: the 0.7 clock paths of church-resilience still import ([`071fb67`](https://github.com/sorinirimies/church/commit/071fb67556c593f29c8c5fa041ec2ce7156fdd27))
+- **church-seal:** The hello budget is spent only by hellos that pass the tag and replay checks (forged floods no longer lock a peer out); feat(church-actor): DurableMap reports recovery, open_strict, keeps cut bytes aside ([`7a6138a`](https://github.com/sorinirimies/church/commit/7a6138a8f9a8c462c6206ffc1660c691c55289e0))
+
+### 📚 Documentation
+
+- README install section: defaults stay the full std build, three ways to build, feature table with defaults, a compatibility policy ([`603c6b5`](https://github.com/sorinirimies/church/commit/603c6b51d9a79178f08c7b7d6c06c7731d63928f))
+
+### 🧪 Tests
+
+- Integration tests for every crate pairing (durable saga on remote asks, monitor and breaker on one clock, hello flood on real UDP, sim vs Node, registry and saga log restart, one clock, supervised node); FileSagaLog cuts a torn end on open; Sealed::hellos_shed; crypto crates optimised in dev builds; gate check that every published crate is in an integration test ([`17faff1`](https://github.com/sorinirimies/church/commit/17faff1c2400f30673351605b41366552325b58c))
+- **church-seal:** Close the mutation gaps (late hello for keys in use, offers pushed out, fingerprint, not_sent, rng passthrough); mutants.toml excludes zeroize-on-drop and the key-order flip ([`9551b32`](https://github.com/sorinirimies/church/commit/9551b32d734133aa4ca0e2352aec68631e4a6426))
+- Journal corruption cases, runtime timer, a fuzz target for the resilience config ([`cd8efec`](https://github.com/sorinirimies/church/commit/cd8efec7608371a722f853cfccc934f1d58e45d9))
+- **church-actor:** The journal tests remove their directories (125 were left in the temp directory) ([`ee7026e`](https://github.com/sorinirimies/church/commit/ee7026ef1e72dcb7977b3c1f6c751580be756cf9))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-11 ([`3f18a66`](https://github.com/sorinirimies/church/commit/3f18a664ac1db2f8fa413a98431b41d523ef0d1b))
+- Bump spin from 0.10.1 to 0.12.3 in /fuzz (#6) ([`6cd4f0b`](https://github.com/sorinirimies/church/commit/6cd4f0b98c1b2300028c553c264e8c95ae2178b0))
+- Bump toml in /fuzz (#8) ([`da1f353`](https://github.com/sorinirimies/church/commit/da1f353c979903eb4a14f667157f7b80572c3229))
+- Bump spin from 0.10.1 to 0.12.3 (#3) ([`0d36f15`](https://github.com/sorinirimies/church/commit/0d36f151bd809e409c3abe3d066aaf5247ef5764))
+- Bump criterion from 0.5.1 to 0.8.2 (#2) ([`9f55e21`](https://github.com/sorinirimies/church/commit/9f55e2127a592581880cad85d65871999f6ee999))
+- Bump toml from 0.9.12+spec-1.1.0 to 1.2.3+spec-1.1.0 (#4) ([`359dabc`](https://github.com/sorinirimies/church/commit/359dabc9d328cf2ac392a1c0d8c8a005d9b37b07))
+- Bump hashbrown from 0.15.5 to 0.17.2 (#5) ([`ab94e1a`](https://github.com/sorinirimies/church/commit/ab94e1a19e5d6374b062c569e638b741e86996a3))
+
+### 📦 Build
+
+- Church-actor is a workspace dependency, so the version bump reaches church-sim ([`d6a0de4`](https://github.com/sorinirimies/church/commit/d6a0de4c358e096fc93974e3032c7dd15643fc28))
+
+### 🔄 CI and release
+
+- The nightly refreshes the cargo vet exemptions with the lockfile (GitHub and Gitea); supply-chain brought up to date with the merged bumps ([`cd8747b`](https://github.com/sorinirimies/church/commit/cd8747baa397d6c20164bf9cf9a196c799da19e4))
+- Bump softprops/action-gh-release from 2 to 3 (#1) ([`c9d0d0a`](https://github.com/sorinirimies/church/commit/c9d0d0acc4388032a46573e7347efdd66fb502e8))
+- The nightly never publishes unreleased work as a patch, and commits raised requirements without a release; semver job skips Dependabot bumps so auto-merge can run ([`7f40c45`](https://github.com/sorinirimies/church/commit/7f40c45aa607f57d256f706cd19d2ffbf30689b0))
+- Dependabot also bumps Cargo requirements (workspace and fuzz), auto-merged when CI is green ([`3259ba7`](https://github.com/sorinirimies/church/commit/3259ba7a6aa6aabbb6e420cb9f7b6ff59b265640))
+
 ## [0.7.0](https://github.com/sorinirimies/church/compare/v0.6.0...v0.7.0) — 2026-12-10
 
 ### ✨ Features
