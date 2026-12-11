@@ -115,6 +115,12 @@ impl<T> Sealed<T> {
         self.channel().rejected()
     }
 
+    /// Hellos refused for want of budget ([`church_seal::Settings::max_hellos_per_window`]); see [`Channel::hellos_shed`].
+    #[must_use]
+    pub fn hellos_shed(&self) -> u64 {
+        self.channel().hellos_shed()
+    }
+
     /// Frames not sent: to a node not trusted, or while no key was agreed yet (a hello went instead; the node sends the frame again).
     #[must_use]
     pub fn not_sent(&self) -> u64 {

@@ -580,10 +580,12 @@ name = "church-integration"
 version = "0.7.0"
 dependencies = [
  "church-actor",
+ "church-clock",
  "church-resilience",
  "church-saga",
  "church-schedule",
  "church-seal",
+ "church-sim",
  "church-stm",
  "stem-mqtt-broker",
  "tokio",

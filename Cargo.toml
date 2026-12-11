@@ -84,3 +84,22 @@ too_many_lines = "warn"
 [workspace.lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = ["cfg(loom)"]
+
+# The cryptography is compiled optimised in debug builds too: ML-KEM key generation is about 50 times slower unoptimised, which made the tests that make hundreds of
+# hellos (the flood tests of church-integration, church-seal's rekey tests) take seconds and depend on how long they took.
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3

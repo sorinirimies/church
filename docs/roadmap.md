@@ -38,6 +38,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 |---|---|
 | **A written church-seal specification with test vectors** | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
 | Session resumption for church-seal (export, import, skip the 9 kB handshake) | Phones and microcontrollers. Needs care: exported state is a key |
+| Automatic rekey when sealed frames go unanswered (`Sealed` or `Node`) | seal / actor | An exposed peer (`Settings::exposed()`) does not answer frames under unknown keys, so a peer that holds keys the other side dropped (after a storm of its own rekeys, or a restart of the other side) retries into silence until someone calls `rekey`. Found by `church-integration/tests/hello_flood_udp.rs`, which does the rekey by hand |
 | Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first |
 | Persisted receiver de-duplication in church-actor | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
 | Deadline propagation through policies and across nodes | Needs a context type threaded through `Policy` and the wire: a breaking change |

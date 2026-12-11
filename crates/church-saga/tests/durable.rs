@@ -590,3 +590,162 @@ fn a_log_written_by_an_earlier_version_is_still_read() {
     });
     assert_ne!(sum, other_sum);
 }
+
+fn damaged_files(file: &TempFile) -> Vec<std::path::PathBuf> {
+    let name = file
+        .0
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::read_dir(file.0.parent().expect("a directory"))
+        .expect("a directory")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}.damaged-")))
+        })
+        .collect()
+}
+
+#[test]
+fn opening_a_file_log_cuts_a_torn_end_so_that_what_is_written_next_is_read_back() {
+    let file = temp("tear-cut");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    log.append(
+        "r",
+        &LogEvent::Done {
+            step: "a".into(),
+            output: vec![1],
+        },
+    )
+    .expect("written");
+    drop(log);
+    let whole = std::fs::read(&file.0).expect("read");
+    let mut torn = whole.clone();
+    torn.extend_from_slice(&[40, 0, 0, 0, 1, 2]);
+    std::fs::write(&file.0, &torn).expect("written");
+
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(
+        std::fs::read(&file.0).expect("read"),
+        whole,
+        "cut back to the last whole record"
+    );
+    assert!(
+        damaged_files(&file).is_empty(),
+        "a crash's torn end is not damage: nothing to keep"
+    );
+    // behind the cut, a new record is readable; behind the torn bytes it would not have been
+    log.append("r", &LogEvent::Compensated { step: "a".into() })
+        .expect("written");
+    drop(log);
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(log.read("r").expect("read").len(), 2);
+}
+
+#[test]
+fn opening_a_file_log_with_damage_in_the_middle_keeps_the_cut_bytes_aside() {
+    let file = temp("damage-aside");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    for step in ["a", "b", "c"] {
+        log.append(
+            "r",
+            &LogEvent::Done {
+                step: step.into(),
+                output: vec![1],
+            },
+        )
+        .expect("written");
+    }
+    drop(log);
+    let mut bytes = std::fs::read(&file.0).expect("read");
+    let one = bytes.len() / 3;
+    bytes[one + 6] ^= 0xFF; // inside the second record
+    std::fs::write(&file.0, &bytes).expect("written");
+
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(
+        log.read("r").expect("read").len(),
+        1,
+        "reading stops at the damage"
+    );
+    assert_eq!(
+        std::fs::metadata(&file.0).expect("meta").len() as usize,
+        one
+    );
+    let kept = damaged_files(&file);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        std::fs::read(&kept[0]).expect("read"),
+        bytes[one..],
+        "what was cut is kept, byte for byte"
+    );
+    for k in kept {
+        let _ = std::fs::remove_file(k);
+    }
+}
+
+#[test]
+fn opening_a_missing_file_and_a_whole_one_cuts_nothing() {
+    let file = temp("whole");
+    let log = FileSagaLog::open(&file.0, false).expect("a new file");
+    log.append("r", &LogEvent::Compensated { step: "a".into() })
+        .expect("written");
+    drop(log);
+    let before = std::fs::read(&file.0).expect("read");
+    drop(FileSagaLog::open(&file.0, false).expect("opened"));
+    assert_eq!(std::fs::read(&file.0).expect("read"), before);
+    assert!(damaged_files(&file).is_empty());
+}
+
+#[test]
+fn a_torn_end_a_few_records_long_is_a_crashs_and_a_length_run_wild_in_the_middle_is_damage() {
+    let file = temp("heuristic");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    for i in 0..40u8 {
+        log.append(
+            "r",
+            &LogEvent::Done {
+                step: format!("s{i}"),
+                output: vec![i; 100],
+            },
+        )
+        .expect("written");
+    }
+    drop(log);
+    let whole = std::fs::read(&file.0).expect("read");
+
+    // a record of 400 bytes of which 300 were written: far longer than the others' average, still one record's worth: a crash
+    let mut torn = whole.clone();
+    torn.extend_from_slice(&400u32.to_le_bytes());
+    torn.extend_from_slice(&[1; 296]);
+    std::fs::write(&file.0, &torn).expect("written");
+    drop(FileSagaLog::open(&file.0, false).expect("opened"));
+    assert!(
+        damaged_files(&file).is_empty(),
+        "a tear of one record's size is not damage"
+    );
+    assert_eq!(std::fs::read(&file.0).expect("read"), whole);
+
+    // the length of the 5th record becomes huge: it "runs past the end" as a torn one does, but 35 records follow it: damage, and they are kept
+    let mut wild = whole;
+    let mut at = 0;
+    for _ in 0..5 {
+        at += 8 + u32::from_le_bytes(wild[at..at + 4].try_into().expect("four")) as usize;
+    }
+    wild[at..at + 4].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    std::fs::write(&file.0, &wild).expect("written");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(log.read("r").expect("read").len(), 5);
+    let kept = damaged_files(&file);
+    assert_eq!(
+        kept.len(),
+        1,
+        "the records behind the damage are kept aside"
+    );
+    assert_eq!(std::fs::read(&kept[0]).expect("read"), wild[at..]);
+    for k in kept {
+        let _ = std::fs::remove_file(k);
+    }
+}

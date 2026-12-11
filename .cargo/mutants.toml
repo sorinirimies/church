@@ -33,4 +33,7 @@ exclude_re = [
   "replace \\+= with \\*= in GroupLink::crashed",
   # `p > 0` or `p >= 0`: with p of 0 the draw is never below 0, so the answer is the same
   "replace > with >= in Rng::percent",
+  # as for DurableMap: an error from File::open that is not NotFound still fails at the create that follows; a cut to the length the file has is a no-op
+  "replace match guard e.kind\\(\\) == std::io::ErrorKind::NotFound with true in FileSagaLog::open",
+  "replace < with <= in FileSagaLog::open",
 ]

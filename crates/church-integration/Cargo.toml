@@ -10,6 +10,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+church-clock = { workspace = true, features = ["std"] }
+church-sim = { path = "../church-sim" }
 church-stm = { workspace = true, features = ["std"] }
 church-schedule = { workspace = true, features = ["std", "runners"] }
 church-saga = { path = "../church-saga" }

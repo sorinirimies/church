@@ -82,20 +82,30 @@ fn field(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((std::str::from_utf8(s).ok()?, rest))
 }
 
-/// What the whole records of `bytes` say, as (run, event). Reading stops at the first record that is not whole (a crash's torn end, or damage).
-fn replay(mut bytes: &[u8]) -> Vec<(String, LogEvent)> {
-    let mut events = Vec::new();
-    while let Some((len, rest)) = bytes.split_first_chunk::<4>() {
+/// What the whole records of `bytes` say, as (run, event), and what became of the rest.
+struct Replayed {
+    events: Vec<(String, LogEvent)>,
+    /// Bytes taken by the whole records.
+    whole: usize,
+    /// What follows them is the end of one record that was being written (a crash), not damage.
+    torn: bool,
+}
+
+/// Reading stops at the first record that is not whole.
+fn replay(bytes: &[u8]) -> Replayed {
+    let (mut events, mut at, mut largest, mut ran_out) = (Vec::new(), 0usize, 0usize, false);
+    while let Some((len, rest)) = bytes[at..].split_first_chunk::<4>() {
         let Some((body, rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+            ran_out = true;
             break;
         };
-        let Some((sum, rest)) = rest.split_first_chunk::<4>() else {
+        let Some((sum, _)) = rest.split_first_chunk::<4>() else {
+            ran_out = true;
             break;
         };
         if u32::from_le_bytes(*sum) != checksum(body) {
             break;
         }
-        bytes = rest;
         let parsed = (|| {
             let (kind, rest) = body.split_first()?;
             let (run, rest) = field(rest)?;
@@ -115,16 +125,27 @@ fn replay(mut bytes: &[u8]) -> Vec<(String, LogEvent)> {
             };
             Some((run.to_string(), event))
         })();
-        if let Some(entry) = parsed {
-            events.push(entry);
-        }
+        // a record whose checksum is right and whose content is not understood is damage: reading stops there too
+        let Some(entry) = parsed else { break };
+        events.push(entry);
+        let size = 4 + body.len() + 4;
+        largest = largest.max(size);
+        at += size;
     }
-    events
+    let torn = ran_out && bytes.len() - at <= 16 * largest.max(64);
+    Replayed {
+        events,
+        whole: at,
+        torn,
+    }
 }
 
 /// A [`SagaLog`] in one file, for any number of runs: events are appended, each with a checksum, and a record cut short by a crash is ignored.
 /// With `sync` every event is flushed to the disk before the saga goes on (it survives a power cut, and costs a flush per step); without, it survives the
 /// process dying but possibly not the machine. The file only grows: start a new file for a new period of runs.
+///
+/// Opening cuts what a crash left half written at the end, so that what is written next is read back; damage in the middle (bit rot) also stops the reading
+/// there, and the bytes cut are kept in a `.damaged-<time>` file beside the log.
 #[derive(Debug)]
 pub struct FileSagaLog {
     path: PathBuf,
@@ -140,7 +161,29 @@ impl FileSagaLog {
     /// The file could not be opened.
     pub fn open(path: impl AsRef<Path>, sync: bool) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let mut bytes = Vec::new();
+        match File::open(&path) {
+            Ok(mut f) => {
+                f.read_to_end(&mut bytes)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let Replayed { whole, torn, .. } = replay(&bytes);
+        if whole < bytes.len() && !torn {
+            // damage: what is cut is kept beside the file, so that a person can still read it
+            let mut aside = path.clone().into_os_string();
+            aside.push(format!(
+                ".damaged-{}",
+                std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::write(aside, &bytes[whole..])?;
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if whole < bytes.len() {
+            // a torn or damaged end is cut off, or what is written next would hide behind it
+            file.set_len(whole as u64)?;
+        }
         Ok(Self {
             path,
             file: Mutex::new(file),
@@ -168,6 +211,7 @@ impl SagaLog for FileSagaLog {
             .and_then(|mut f| f.read_to_end(&mut bytes))
             .map_err(|e| e.to_string())?;
         Ok(replay(&bytes)
+            .events
             .into_iter()
             .filter(|(r, _)| r == run)
             .map(|(_, e)| e)

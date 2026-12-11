@@ -11,7 +11,8 @@
 #   5. versions agree (Cargo.toml == EXTRA_MANIFESTS)
 #   6. no unused dependencies (cargo machete, installed when missing)
 #   7. the no_std crates built for a RISC-V and an ARM microcontroller (scripts/ci/no_std.nu)
-#   7. nushell script tests
+#   8. every published crate is used by a test of church-integration
+#   9. nushell script tests
 # Project-specific steps (a wasm build, a web bundle, …) go in as extra run_step
 # calls — one place, so every caller gets them.
 #
@@ -53,6 +54,7 @@ def main [--skip-fmt, --skip-test, --skip-nu] {
     }) and $ok
     $ok = (run_step "no_std crates built for chips" { nu scripts/ci/no_std.nu }) and $ok
     $ok = (run_step "versions agree" { nu scripts/ci/check_versions.nu }) and $ok
+    $ok = (run_step "every published crate is in an integration test" { nu scripts/ci/integration_coverage.nu }) and $ok
     $ok = (run_step "unused dependencies (cargo machete)" {
         nu scripts/tools.nu ensure cargo-machete
         cargo machete

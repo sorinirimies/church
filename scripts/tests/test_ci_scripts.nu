@@ -15,6 +15,8 @@ use ../ci/auto_merge.nu [decide checks_green sweep_action]
 use ../ci/actions_update.nu [uses major_of bump PINNED]
 
 use ../ci/no_std.nu [TARGETS NO_ATOMICS CRATES build_args]
+use ../ci/integration_coverage.nu [uncovered appearances]
+use ../project.nu [PUBLISH]
 
 def "test no_std: every no_std crate is built for 32-bit chips" [] {
     assert equal ($CRATES | get crate) [church-clock church-stm church-schedule church-saga church-seal church-resilience]
@@ -258,3 +260,23 @@ def "test lint_audit: fix turns allow into expect and keeps the layout" [] {
 }
 
 def main [] { run-tests }
+
+def "test integration_coverage: a crate no test names is reported, one that is used is not" [] {
+    let sources = ["use church_stm::TVar;" "church_actor::Node::new(); church_seal::Channel::new()"]
+    assert equal (uncovered [church-stm church-actor church-seal church-sim] $sources) [church-sim]
+    assert equal (uncovered [church-stm] []) [church-stm]
+    # a name that only starts like another crate's is not that crate's
+    assert equal (uncovered [church-stm] ["church_stm_extras::x()"]) [church-stm]
+    # the bare word is not a use of it: a comment, a string
+    assert equal (uncovered [church-clock] ["// church_clock is nice"]) [church-clock]
+}
+
+def "test integration_coverage: the report counts the files each crate is in" [] {
+    let files = {"a.rs": "church_stm::x(); church_stm::y()" "b.rs": "church_stm::z() church_actor::w()"}
+    assert equal (appearances [church-stm church-actor church-sim] $files) [{crate: church-stm files: 2} {crate: church-actor files: 1} {crate: church-sim files: 0}]
+}
+
+def "test integration_coverage: every published crate is in the integration tests today" [] {
+    let sources = (glob crates/church-integration/tests/*.rs | each {|f| open --raw $f })
+    assert equal (uncovered $PUBLISH $sources) []
+}
