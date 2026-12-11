@@ -6,7 +6,9 @@
 //!
 //! The file is a snapshot with a log behind it, in one: [`DurableMap::compact`] writes every entry to a new file and renames it over the old one (so a crash
 //! leaves the old or the new, never half), and the log grows from there. It compacts by itself when the log has grown far past what the map holds.
-//! A record cut short by a crash, or damaged, ends the reading, and the file is cut back to the last whole record so that new records are not hidden behind it.
+//! A record cut short by a crash ends the reading and is cut off (the normal result of a crash, reported by [`DurableMap::recovery`]). A record that is damaged (bit rot, a bad block) also
+//! ends the reading, **and the entries behind it are not read**: `open` reports it in [`Recovery::torn_tail_only`] and keeps the cut bytes in a `.damaged-<time>` file beside the
+//! log; [`DurableMap::open_strict`] refuses such a file instead. Check the recovery where a lost entry matters.
 //!
 //! With `sync` on, every record is flushed to the disk before the write returns (a power cut loses nothing acknowledged); off, only a crash of the process
 //! does not lose it.
@@ -91,8 +93,10 @@ fn record(kind: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// What the whole records of `bytes` say, and how many bytes they take (the rest is a torn or damaged end).
-fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> (HashMap<K, V>, u64, usize) {
-    let (mut map, mut records, mut at) = (HashMap::new(), 0u64, 0usize);
+fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> Replayed<K, V> {
+    let (mut map, mut records, mut at, mut largest) = (HashMap::new(), 0u64, 0usize, 0usize);
+    // why the reading stopped before the end: it ran out of bytes (a record being written when the process died) or found what cannot be a record
+    let mut ran_out = false;
     while let Some(len) = bytes
         .get(at..at + 4)
         .and_then(|b| b.try_into().ok())
@@ -109,6 +113,7 @@ fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> (HashMap<K, V>, u
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_le_bytes),
         ) else {
+            ran_out = true;
             break;
         };
         if checksum(body) != sum {
@@ -132,9 +137,39 @@ fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> (HashMap<K, V>, u
             None => map.remove(&key),
         };
         records += 1;
+        largest = largest.max(end + 4 - at);
         at = end + 4;
     }
-    (map, records, at)
+    // a record being written when the process died is at most one record long: a "tear" far longer than the records before it is a length that was damaged
+    let torn = ran_out && bytes.len() - at <= 16 * largest.max(64);
+    Replayed {
+        map,
+        records,
+        whole: at,
+        torn,
+    }
+}
+
+struct Replayed<K, V> {
+    map: HashMap<K, V>,
+    records: u64,
+    /// Bytes taken by the whole records.
+    whole: usize,
+    /// What follows them (if anything) is the end of a record that was being written, not damage.
+    torn: bool,
+}
+
+/// What opening the file found: whether anything was thrown away, and how much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Recovery {
+    /// Whole records read.
+    pub records: u64,
+    /// Bytes after the last whole record that were cut off (0: the file was whole).
+    pub dropped_bytes: u64,
+    /// The cut bytes are the end of one record that was being written when the process died (the expected result of a crash), not damage. A record that
+    /// is whole but does not match its checksum, a length that runs far past the end, and anything after such a place is damage: the entries behind
+    /// it are **not read**, so some are lost. [`DurableMap::open_strict`] refuses a file like that.
+    pub torn_tail_only: bool,
 }
 
 struct Log {
@@ -149,6 +184,7 @@ struct Log {
 pub struct DurableMap<K, V> {
     map: TMap<K, V>,
     log: Mutex<Log>,
+    recovery: Recovery,
 }
 
 impl<K, V> std::fmt::Debug for DurableMap<K, V> {
@@ -169,7 +205,22 @@ where
     ///
     /// The file could not be read, cut back to its last whole record, or opened for writing.
     pub fn open(path: impl AsRef<Path>, sync: bool) -> io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with(path.as_ref(), sync, false)
+    }
+
+    /// [`open`](Self::open), except that a file with **damage** in it is refused (`InvalidData`) and left as it is, for a person to look at, instead of being cut
+    /// back. The end of a record that was being written when the process died is not damage: it is cut, as `open` does. Use it where losing entries without
+    /// being told is worse than not starting.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open`](Self::open), and `InvalidData` for a damaged file.
+    pub fn open_strict(path: impl AsRef<Path>, sync: bool) -> io::Result<Self> {
+        Self::open_with(path.as_ref(), sync, true)
+    }
+
+    fn open_with(path: &Path, sync: bool, strict: bool) -> io::Result<Self> {
+        let path = path.to_path_buf();
         let mut bytes = Vec::new();
         match File::open(&path) {
             Ok(mut f) => {
@@ -178,9 +229,38 @@ where
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let (entries, records, whole) = replay::<K, V>(&bytes);
+        let Replayed {
+            map: entries,
+            records,
+            whole,
+            torn,
+        } = replay::<K, V>(&bytes);
+        let dropped = bytes.len() - whole;
+        let recovery = Recovery {
+            records,
+            dropped_bytes: dropped as u64,
+            torn_tail_only: dropped == 0 || torn,
+        };
+        if strict && !recovery.torn_tail_only {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: damaged after {records} records ({dropped} bytes cannot be read): entries behind it would be lost",
+                    path.display()
+                ),
+            ));
+        }
+        if dropped > 0 && !torn {
+            // damage: what is cut is kept beside the file, so that a person can still read what the map no longer holds
+            let mut aside = path.clone().into_os_string();
+            aside.push(format!(
+                ".damaged-{}",
+                std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+            ));
+            fs::write(aside, &bytes[whole..])?;
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        if whole < bytes.len() {
+        if dropped > 0 {
             // a torn or damaged end: cut it off, or what is written next would hide behind it
             file.set_len(whole as u64)?;
         }
@@ -199,7 +279,15 @@ where
                 sync,
                 records,
             }),
+            recovery,
         })
+    }
+
+    /// What opening found: how many records were read and whether anything was cut off, and whether that was only a crash's torn end or damage. Check
+    /// `torn_tail_only` after [`open`](Self::open) wherever a lost entry would matter.
+    #[must_use]
+    pub fn recovery(&self) -> Recovery {
+        self.recovery
     }
 
     fn log(&self) -> MutexGuard<'_, Log> {

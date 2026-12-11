@@ -385,3 +385,162 @@ fn the_log_compacts_just_past_1024_records_and_just_past_four_times_what_it_hold
     m.insert("key0".into(), "x".into()).unwrap();
     assert_eq!(m.log_records(), 300);
 }
+
+fn damaged_files(dir: &Dir) -> Vec<PathBuf> {
+    std::fs::read_dir(&dir.0)
+        .expect("a directory")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| p.to_string_lossy().contains(".damaged-"))
+        .collect()
+}
+
+fn thousand(dir: &Dir) -> Vec<u8> {
+    let m = Registry::open(dir.file(), false).expect("works");
+    for i in 0..1_000 {
+        m.insert(
+            format!("peer{i:04}"),
+            format!("10.0.{}.{}", i / 250, i % 250),
+        )
+        .expect("works");
+    }
+    drop(m);
+    std::fs::read(dir.file()).expect("works")
+}
+
+#[test]
+fn a_whole_file_and_a_new_one_report_nothing_lost() {
+    let dir = temp("rec-clean");
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert_eq!(
+        (
+            m.recovery().records,
+            m.recovery().dropped_bytes,
+            m.recovery().torn_tail_only
+        ),
+        (0, 0, true)
+    );
+    m.insert("a".into(), "1".into()).unwrap();
+    drop(m);
+    let r = Registry::open(dir.file(), false).unwrap().recovery();
+    assert_eq!((r.records, r.dropped_bytes, r.torn_tail_only), (1, 0, true));
+    assert!(damaged_files(&dir).is_empty());
+}
+
+#[test]
+fn a_crashs_torn_end_is_reported_as_one_and_is_no_reason_to_refuse() {
+    let dir = temp("rec-torn");
+    let bytes = thousand(&dir);
+    let mut torn = bytes.clone();
+    torn.extend_from_slice(&bytes[..20]); // the start of a record that was being written
+    std::fs::write(dir.file(), &torn).unwrap();
+    let m = Registry::open_strict(dir.file(), false).expect("a torn end is not damage");
+    let r = m.recovery();
+    assert_eq!(
+        (r.records, r.dropped_bytes, r.torn_tail_only),
+        (1_000, 20, true)
+    );
+    assert_eq!(m.len(), 1_000);
+    assert!(
+        damaged_files(&dir).is_empty(),
+        "nothing to keep: it was never a record"
+    );
+}
+
+#[test]
+fn one_flipped_bit_in_the_middle_is_reported_kept_aside_and_refused_by_the_strict_open() {
+    let dir = temp("rec-flip");
+    let mut bytes = thousand(&dir);
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(dir.file(), &bytes).unwrap();
+    // strict: refused, and the file is left exactly as it is
+    let err = Registry::open_strict(dir.file(), false).expect_err("damage");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("damaged after"));
+    assert_eq!(std::fs::read(dir.file()).unwrap(), bytes);
+    assert!(damaged_files(&dir).is_empty());
+    // lenient: opens with what is before the damage, and says so
+    let m = Registry::open(dir.file(), false).unwrap();
+    let r = m.recovery();
+    assert!(!r.torn_tail_only, "this is damage, not a crash");
+    assert!(
+        r.records > 400 && r.records < 600,
+        "about half: {}",
+        r.records
+    );
+    assert_eq!(m.len() as u64, r.records);
+    assert!(r.dropped_bytes > 0);
+    // what was cut is kept: all of it, byte for byte
+    let kept = damaged_files(&dir);
+    assert_eq!(kept.len(), 1);
+    let whole = bytes.len() as u64 - r.dropped_bytes;
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), bytes[whole as usize..]);
+    assert_eq!(std::fs::metadata(dir.file()).unwrap().len(), whole);
+}
+
+#[test]
+fn a_block_of_zeros_is_damage_too() {
+    let dir = temp("rec-zeros");
+    let mut bytes = thousand(&dir);
+    let at = bytes.len() / 2;
+    bytes[at..at + 4_096].fill(0);
+    std::fs::write(dir.file(), &bytes).unwrap();
+    assert!(Registry::open_strict(dir.file(), false).is_err());
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert!(!m.recovery().torn_tail_only);
+    assert!(m.len() < 1_000);
+}
+
+#[test]
+fn a_length_damaged_to_run_far_past_the_end_is_damage_and_not_taken_for_a_crash() {
+    let dir = temp("rec-length");
+    let bytes = thousand(&dir);
+    // the length of a record in the middle becomes huge: it "runs past the end", like a torn record would, but hundreds of records follow it
+    let mut damaged = bytes.clone();
+    let mut at = 0;
+    for _ in 0..500 {
+        at += 8 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    damaged[at..at + 4].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    std::fs::write(dir.file(), &damaged).unwrap();
+    let err = Registry::open_strict(dir.file(), false).expect_err("not a torn end");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert!(!m.recovery().torn_tail_only);
+    assert_eq!(m.len(), 500);
+}
+
+#[test]
+fn what_is_written_after_a_cut_is_read_after_the_next_open_and_the_report_is_of_the_open() {
+    let dir = temp("rec-after");
+    let mut bytes = thousand(&dir);
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(dir.file(), &bytes).unwrap();
+    let m = Registry::open(dir.file(), false).unwrap();
+    let kept = m.len();
+    m.insert("new".into(), "1".into()).unwrap();
+    drop(m);
+    let m = Registry::open_strict(dir.file(), false).expect("the cut file is whole now");
+    assert_eq!(m.len(), kept + 1);
+    assert_eq!(m.recovery().dropped_bytes, 0);
+}
+
+#[test]
+fn a_torn_end_of_a_few_records_long_is_still_a_crashs_and_not_damage() {
+    let dir = temp("rec-bound");
+    let m = Registry::open(dir.file(), false).unwrap();
+    for i in 0..10 {
+        m.insert(format!("k{i}"), "v".repeat(100)).unwrap();
+    }
+    drop(m);
+    let mut bytes = std::fs::read(dir.file()).unwrap();
+    // a record of 400 bytes, 300 of them written: three times the size of the others, well under what one record could be
+    bytes.extend_from_slice(&400u32.to_le_bytes());
+    bytes.extend_from_slice(&[1; 296]);
+    std::fs::write(dir.file(), &bytes).unwrap();
+    let m = Registry::open_strict(dir.file(), false).expect("a torn end");
+    assert!(m.recovery().torn_tail_only);
+    assert_eq!(m.recovery().dropped_bytes, 300);
+    assert_eq!(m.len(), 10);
+}

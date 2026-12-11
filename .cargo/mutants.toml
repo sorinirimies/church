@@ -11,4 +11,8 @@ exclude_re = [
   "replace match guard e.kind\\(\\) == io::ErrorKind::NotFound with true",
   # syncing the directory after a rename is a best effort nobody can observe
   "delete ! in DurableMap<K, V>::compact_locked",
+  # truncating to the length the file has is a no-op
+  "replace > with >= in DurableMap<K, V>::open_with",
+  # an 8-byte shift in the size of the largest record, which only sets a heuristic bound (16 times it)
+  "replace \\+ with - in replay",
 ]

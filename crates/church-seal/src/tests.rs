@@ -1130,46 +1130,79 @@ fn the_exposed_preset_is_the_safe_values_and_two_such_peers_still_talk() {
     assert!(b.open("a", &unknown, 5_000).reply.is_empty());
 }
 
+/// `n` genuine hellos from `a` to "b", each numbered above the last (what a peer that keeps trying sends).
+fn fresh_hellos(a: &mut Channel, n: usize) -> Vec<Vec<u8>> {
+    (0..n).map(|_| a.rekey("b").remove(0)).collect()
+}
+
+/// A hello's shape, in a trusted peer's name, with a tag that is wrong.
+fn forged_hello() -> Vec<u8> {
+    [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat()
+}
+
 #[test]
-fn a_flood_of_hellos_costs_a_bounded_amount_of_work_and_the_real_ones_get_through_after_it() {
+fn a_flood_of_genuine_hellos_costs_a_bounded_amount_of_work_and_the_shed_ones_are_looked_at_later()
+{
     let settings = Settings {
         max_hellos_per_window: 3,
         hello_window_ms: 1_000,
         ..Settings::default()
     };
     let (mut a, mut b) = exposed_pair(settings);
-    // each of these has a hello's shape but is nobody's: refused, and only the first 3 are even looked at
-    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
-    for _ in 0..10 {
-        assert!(b.open("a", &junk, 10).rejected);
-    }
+    let hellos = fresh_hellos(&mut a, 10);
+    let rejected: Vec<bool> = hellos.iter().map(|h| b.open("a", h, 10).rejected).collect();
+    assert_eq!(rejected.iter().filter(|r| !**r).count(), 3, "3 looked at");
     assert_eq!(b.hellos_shed(), 7);
-    // from an unknown name nothing is counted: a stranger cannot use up the budget
-    for _ in 0..10 {
-        assert!(b.open("nobody", &junk, 10).rejected);
-    }
+    // a shed hello was not marked as seen: the same one, sent again in the next window, is looked at
+    assert!(!b.open("a", &hellos[9], 1_010).rejected);
     assert_eq!(b.hellos_shed(), 7);
-    // the real handshake in the same window is delayed, not broken ...
-    let first = a.seal("b", b"").frames;
-    let reply = b.open("a", &first[0], 20);
-    assert!(reply.rejected, "no budget left in this window");
-    assert_eq!(b.hellos_shed(), 8);
-    // ... and goes through in the next one
-    let reply = b.open("a", &first[0], 1_010);
-    assert!(!reply.rejected && reply.reply.len() == 1);
-    // a clock that went back starts a window instead of freezing the old one
-    for _ in 0..3 {
-        let _ = b.open("a", &junk, 5);
-    }
-    assert_eq!(b.hellos_shed(), 8);
 }
 
 #[test]
-fn without_a_limit_every_hello_is_looked_at() {
-    let (_, mut b) = pair();
-    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
-    for _ in 0..200 {
+fn forged_hellos_at_any_rate_use_none_of_the_budget_and_cannot_lock_a_peer_out() {
+    let settings = Settings {
+        max_hellos_per_window: 2,
+        hello_window_ms: 1_000,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = exposed_pair(settings);
+    // a flood of hellos in a's name with a wrong tag, from a stranger's name, and with a name b does not know
+    let junk = forged_hello();
+    for _ in 0..5_000 {
         assert!(b.open("a", &junk, 10).rejected);
+        assert!(b.open("nobody", &junk, 10).rejected);
+    }
+    assert_eq!(b.hellos_shed(), 0, "none of it cost budget");
+    // the real peer's hellos in the same window are all looked at (2 of them: that is the budget), and the flood left the whole of it
+    let hellos = fresh_hellos(&mut a, 2);
+    assert!(hellos.iter().all(|h| !b.open("a", h, 10).rejected));
+    assert_eq!(b.hellos_shed(), 0);
+}
+
+#[test]
+fn a_hello_played_back_costs_no_budget() {
+    let settings = Settings {
+        max_hellos_per_window: 2,
+        hello_window_ms: 1_000,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = exposed_pair(settings);
+    let hellos = fresh_hellos(&mut a, 3);
+    assert!(!b.open("a", &hellos[0], 10).rejected); // 1 of 2
+    for _ in 0..1_000 {
+        assert!(b.open("a", &hellos[0], 10).rejected, "a replay is refused");
+    }
+    assert_eq!(b.hellos_shed(), 0, "and does not count");
+    assert!(!b.open("a", &hellos[1], 10).rejected); // 2 of 2
+    assert!(b.open("a", &hellos[2], 10).rejected);
+    assert_eq!(b.hellos_shed(), 1);
+}
+
+#[test]
+fn without_a_limit_every_genuine_hello_is_looked_at() {
+    let (mut a, mut b) = pair();
+    for h in fresh_hellos(&mut a, 50) {
+        assert!(!b.open("a", &h, 10).rejected);
     }
     assert_eq!(b.hellos_shed(), 0);
 }
@@ -1181,11 +1214,11 @@ fn the_window_of_the_hello_budget_ends_exactly_when_it_is_long_and_not_before() 
         hello_window_ms: 1_000,
         ..Settings::default()
     };
-    let (_, mut b) = exposed_pair(settings);
-    let junk = [vec![HELLO], vec![7; OFFER + HASH + 1 + CT_LEN + TAG + 8]].concat();
+    let (mut a, mut b) = exposed_pair(settings);
+    let mut hellos = fresh_hellos(&mut a, 30).into_iter();
     let mut shed_at = |t: u64| {
         let before = b.hellos_shed();
-        let _ = b.open("a", &junk, t);
+        let _ = b.open("a", &hellos.next().expect("a hello left"), t);
         b.hellos_shed() - before
     };
     // the very first moment, and a clock far from zero: the window counts the same
@@ -1204,4 +1237,36 @@ fn the_window_of_the_hello_budget_ends_exactly_when_it_is_long_and_not_before() 
     );
     assert_eq!(shed_at(50_999), 1);
     assert_eq!(shed_at(51_000), 0);
+    // a clock that went back starts a window instead of freezing the old one
+    assert_eq!((shed_at(5), shed_at(5), shed_at(5)), (0, 0, 1));
+}
+
+#[test]
+fn a_retransmitted_hello_is_answered_at_most_once_per_hello_again_ms_and_again_exactly_when_it_has_passed()
+ {
+    let settings = Settings {
+        hello_again_ms: 250,
+        ..Settings::default()
+    };
+    let (mut a, mut b) = exposed_pair(settings);
+    // a asks three times before it hears anything: the same offer, three numbers
+    let hellos: Vec<Vec<u8>> = (0..4).map(|_| a.seal("b", b"").frames.remove(0)).collect();
+    assert_eq!(
+        b.open("a", &hellos[0], 1_000).reply.len(),
+        1,
+        "the first is answered"
+    );
+    assert!(
+        b.open("a", &hellos[1], 1_249).reply.is_empty(),
+        "249 ms later: not again"
+    );
+    assert_eq!(
+        b.open("a", &hellos[2], 1_250).reply.len(),
+        1,
+        "250 ms after the answer: again"
+    );
+    assert!(
+        b.open("a", &hellos[3], 1_499).reply.is_empty(),
+        "counted from the last answer"
+    );
 }

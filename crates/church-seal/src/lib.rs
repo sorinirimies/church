@@ -155,11 +155,12 @@ pub struct Settings {
     /// The least time between two hellos sent in answer to unreadable frames from one peer, and between two answers to hellos that bring nothing new
     /// (sent again, or a recording played back). Default 250 ms.
     pub hello_again_ms: u64,
-    /// The most hellos this channel looks at in one `hello_window_ms`, from all peers together (0 is no limit). A hello that gets past the cheap checks
-    /// costs key agreement (X25519 and ML-KEM-768, about a tenth of a millisecond or more), so on an open endpoint a flood of them is a way to burn this
-    /// peer's CPU. Over the limit a hello is refused at once, with no work done (counted in [`Channel::rejected`] and [`Channel::hellos_shed`]).
-    /// **The price:** a flood of hellos in a trusted peer's name, which fail the check, can use up the budget and delay the real ones: they come again
-    /// ([`hello_again_ms`](Self::hello_again_ms) spaces the answers). Default 0, no limit; [`Settings::exposed`] sets one.
+    /// The most hellos this channel does key agreement for in one `hello_window_ms`, from all peers together (0 is no limit). A hello that is from a trusted
+    /// peer (its tag is right) and numbered above the last one taken costs X25519 and ML-KEM-768 (about 300 microseconds), so a flood of those is a way
+    /// to burn this peer's CPU; only the holder of that peer's hello key can send one. Over the limit such a hello is refused at once, with no work done
+    /// (counted in [`Channel::rejected`] and [`Channel::hellos_shed`]) and **not marked as seen**, so the peer's next hello is looked at.
+    /// A hello with a wrong tag, from an unknown name, or a replay costs next to nothing and uses none of the budget: forged hellos cannot lock a
+    /// peer out. [`hello_again_ms`](Self::hello_again_ms) spaces the answers. Default 0, no limit; [`Settings::exposed`] sets one.
     pub max_hellos_per_window: u32,
     /// The length of the window `max_hellos_per_window` counts in, in the milliseconds of the `now_ms` given to [`Channel::open`]. Default 1 000.
     pub hello_window_ms: u64,
@@ -1195,14 +1196,10 @@ impl Channel {
     /// Take a hello. `None` when it is not one the two identities could have made; otherwise the hello to answer with, if the peer still lacks
     /// something from this peer.
     fn take_hello(&mut self, from: &str, frame: &[u8], now_ms: u64) -> Option<Option<Vec<u8>>> {
-        if !self.peers.contains_key(from) {
-            return None;
-        }
-        if !self.hello_budget_allows(now_ms) {
-            self.shed += 1;
-            return None;
-        }
-        let peer = self.peers.get_mut(from)?;
+        // the cheap checks come first (a name, a tag: about 2 us, a replay: nothing), and only a hello that passes them spends budget. A flood of forged
+        // hellos in a trusted peer's name therefore uses none of the budget and cannot lock that peer out; what the budget caps is the key agreement
+        // (about 300 us) that only a holder of the peer's hello key can ask for
+        let peer = self.peers.get(from)?;
         if !hello_is_from(peer, from, &self.me, frame) {
             return None;
         }
@@ -1211,6 +1208,12 @@ impl Channel {
         if peer.hello_seen.is_some_and(|seen| n <= seen) {
             return None;
         }
+        if !self.hello_budget_allows(now_ms) {
+            // not marked as seen: the same hello, sent again, is looked at when there is budget
+            self.shed += 1;
+            return None;
+        }
+        let peer = self.peers.get_mut(from)?;
         peer.hello_seen = Some(n);
         let rest = frame.get(HELLO_HEAD..frame.len() - TAG)?;
         let (offer, rest) = rest.split_at_checked(OFFER)?;
