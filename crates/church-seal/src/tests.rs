@@ -614,9 +614,16 @@ fn a_frame_with_a_genuine_header_and_a_forged_body_does_not_move_the_chain() {
     assert!(b.open("a", &forged, 0).rejected);
     let state = &b.peers["a"].links[0].recv;
     assert_eq!((state.chain.next, state.skipped.len()), (0, 0));
-    for (n, f) in frames.iter().enumerate() {
+    assert_eq!(b.open("a", &frames[5], 0).message, Some(vec![5]));
+    assert_eq!(b.peers["a"].links[0].recv.skipped.len(), 5);
+    let mut bad_body = frames[0].clone();
+    *bad_body.last_mut().expect("tag") ^= 1;
+    assert!(b.open("a", &bad_body, 0).rejected);
+    assert_eq!(b.peers["a"].links[0].recv.skipped.len(), 5);
+    for (n, f) in frames[..5].iter().enumerate() {
         assert_eq!(b.open("a", f, 0).message, Some(vec![n as u8]));
     }
+    assert!(b.open("a", &frames[0], 0).rejected);
 }
 
 /// A generator that gives the same numbers every run.
@@ -2274,6 +2281,85 @@ fn someone_with_the_classical_secret_of_a_peer_forges_hellos_but_never_gets_work
 }
 
 #[test]
+fn connection_peers_authenticate_before_any_application_data() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (sa, sb) = (
+        Zeroizing::new(ia.secret_bytes()),
+        Zeroizing::new(ib.secret_bytes()),
+    );
+    let (mut a, mut b) = (Channel::new("a", ia), Channel::new("b", ib));
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    let mut flight = a.rekey_at("b", 0).remove(0);
+    for i in 0..3 {
+        let output = if i % 2 == 0 {
+            b.open_authenticated("a", &flight, i)
+        } else {
+            a.open_authenticated("b", &flight, i)
+        };
+        assert!(!output.opened.rejected && output.opened.message.is_none());
+        assert!(
+            output.authentication.is_none(),
+            "a hello is not peer authentication"
+        );
+        flight = output
+            .opened
+            .reply
+            .into_iter()
+            .next()
+            .expect("control reply");
+    }
+    assert_eq!(flight[0], CONFIRM);
+    let mut forged = flight.clone();
+    *forged.last_mut().expect("tag") ^= 1;
+    assert!(a.open_authenticated("b", &forged, 3).opened.rejected);
+    let output = a.open_authenticated("b", &flight, 3);
+    assert_eq!(
+        output.authentication,
+        Some(PeerAuthentication {
+            fingerprint: pb.fingerprint(),
+            kind: AuthenticationKind::FullHandshake
+        })
+    );
+    let reciprocal = &output.opened.reply[0];
+    let answer = b.open_authenticated("a", reciprocal, 4);
+    assert_eq!(
+        answer.authentication,
+        Some(PeerAuthentication {
+            fingerprint: pa.fingerprint(),
+            kind: AuthenticationKind::FullHandshake
+        })
+    );
+    // Any further confirmation is idempotent and produces no additional response.
+    let duplicate = a.open_authenticated("b", &answer.opened.reply[0], 5);
+    assert!(duplicate.authentication.is_none() && duplicate.opened.reply.is_empty());
+    assert!(
+        b.open_authenticated("a", reciprocal, 6)
+            .authentication
+            .is_none()
+    );
+    let (mut a2, mut b2) = (
+        Channel::new("a", Identity::from_secret_bytes(&sa)),
+        Channel::new("b", Identity::from_secret_bytes(&sb)),
+    );
+    assert!(a2.trust("b", &pb) && b2.trust("a", &pa));
+    assert!(a2.open_authenticated("b", &flight, 0).opened.rejected);
+    assert!(b2.open_authenticated("a", reciprocal, 0).opened.rejected);
+    assert!(!a2.is_ready("b") && !b2.is_ready("a"));
+}
+
+#[test]
+fn a_hello_from_an_identity_other_than_the_pairing_pin_cannot_authenticate() {
+    let (mut a, mut b) = pair();
+    assert!(b.trust("a", &Identity::generate().public()));
+    let hello = a.rekey_at("b", 0).remove(0);
+    let output = b.open_authenticated("a", &hello, 0);
+    assert!(output.opened.rejected);
+    assert!(output.authentication.is_none());
+    assert!(output.opened.reply.is_empty());
+}
+
+#[test]
 fn lost_confirmation_retries_control_without_sealing_under_a_pending_link() {
     let (ia, ib) = (Identity::generate(), Identity::generate());
     let (pa, pb) = (ia.public(), ib.public());
@@ -2387,6 +2473,36 @@ fn resumed_duo(settings: Settings) -> Duo {
         pa,
         pb,
     }
+}
+
+#[test]
+fn resumed_data_proves_possession_of_a_root_not_fresh_identity_authentication() {
+    let d = resumed_duo(resume_settings());
+    let (mut a, mut b) = restarted(
+        &d,
+        resume_settings(),
+        Some(&d.a.export_sessions()),
+        Some(&d.b.export_sessions()),
+    );
+    let request = a.seal("b", b"queued").frames.remove(0);
+    let first = b.open_authenticated("a", &request, 0);
+    assert!(first.authentication.is_none());
+    let ack = a.open_authenticated("b", &first.opened.reply[0], 1);
+    assert!(ack.authentication.is_none());
+    let data = frame(&mut a, b"on resumed keys");
+    let seen = b.open_authenticated("a", &data, 2);
+    assert_eq!(
+        seen.authentication,
+        Some(PeerAuthentication {
+            fingerprint: d.pa.fingerprint(),
+            kind: AuthenticationKind::Resumption
+        })
+    );
+    assert_eq!(
+        seen.opened.message.as_deref(),
+        Some(&b"on resumed keys"[..])
+    );
+    assert!(b.open_authenticated("a", &data, 3).authentication.is_none());
 }
 
 #[test]

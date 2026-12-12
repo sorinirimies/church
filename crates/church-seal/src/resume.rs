@@ -103,7 +103,9 @@ fn resumed_link(
         kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
         Some(out)
     };
-    Link::from_schedule(key, i_am_first, now_ms)
+    let mut link = Link::from_schedule(key, i_am_first, now_ms)?;
+    link.authentication = crate::AuthenticationKind::Resumption;
+    Some(link)
 }
 
 fn remember(peer: &mut Peer, root: [u8; 32]) {

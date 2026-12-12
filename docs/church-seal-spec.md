@@ -262,6 +262,12 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 
 **Authentication** comes from the static identities: only a holder of the peer's **two** secret keys can decapsulate `ct_id` (so only it can derive `s_id`), and only the pair can make a hello tag (it needs `agreed`). Possession is also provable alone: `PublicIdentity::challenge` and `Identity::prove` give a challenge only the holder of both secrets can answer.
 
+**Pinned-peer threat model.** Assume an active adversary controls the transport, can recover X25519 secrets and forge Ed25519 signatures, but cannot compromise endpoints, replace out-of-band pins, break ML-KEM-768, or defeat HKDF/HMAC/AEAD. The full-handshake design is intended to prevent impersonation of **either** pinned peer at session-key confirmation under these assumptions. Ed25519 is not part of Seal; an outer transport's identity is not a substitute for the Seal pin. Without a secret PSK the adversary can still forge hello tags, consume the handshake budget, and cause denial of service. An accepted hello or `is_ready` is not an identity-authentication event. This is a security claim to review, not a proof established by vectors or tests.
+
+**Resumption is different.** A resumed session confirms possession of a retained symmetric root, not fresh possession of either ML-KEM identity key. A stolen current root can permit resumed impersonation; fresh nonces do not repair that compromise. A stale but valid checkpoint can also revive revoked state unless the deployment supplies trusted freshness. Use full handshakes only where fresh identity authentication is required.
+
+**Transport integration.** For a reliable ordered connection, create a fresh `Channel`, pin the peer out of band, disable resumption, send a hello with `rekey_at`, then drive `open_authenticated` on both ends. Send all replies before application data. Authorize only after a `FullHandshake` event for the expected fingerprint, and still enforce application grants independently. Bound frame lengths before allocating, use a handshake deadline, and discard the channel on disconnect or failure. No fallback to outer-transport identity. `open_authenticated` adds reciprocal confirmations using the existing frame format; the original `open` behavior is unchanged.
+
 **Not claimed.**
 
 - **No audit.** Nothing here has been reviewed by a cryptographer. ML-KEM comes from the `ml-kem` crate, which describes itself as unaudited. Treat the design as a proposal.

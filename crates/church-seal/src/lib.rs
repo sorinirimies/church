@@ -558,7 +558,62 @@ enum Key {
     TooFar,
 }
 
+enum OpenData {
+    Message(Vec<u8>),
+    Rejected,
+    TooFar,
+}
+
 impl Receiving {
+    fn open(&mut self, n: u64, header: &[u8], sealed: &[u8], settings: &Settings) -> OpenData {
+        if n >= MESSAGE_LIMIT {
+            return OpenData::Rejected;
+        }
+        // Stage only forward changes. Never copy the retained map or consume a key before authentication.
+        let mut staged = (n >= self.chain.next).then(|| Self {
+            chain: self.chain.clone(),
+            skipped: BTreeMap::new(),
+        });
+        let key = match &mut staged {
+            Some(receiving) => receiving.key_for(n, settings),
+            None => self.skipped.get(&n).copied().map_or(Key::Gone, Key::Use),
+        };
+        let mut key = match key {
+            Key::Use(key) => key,
+            Key::Gone => return OpenData::Rejected,
+            Key::TooFar => return OpenData::TooFar,
+        };
+        let opened = ChaCha20Poly1305::new(&key.into()).decrypt(
+            &Nonce::default(),
+            Payload {
+                msg: sealed,
+                aad: header,
+            },
+        );
+        key.zeroize();
+        let Ok(message) = opened else {
+            return OpenData::Rejected;
+        };
+        if let Some(mut receiving) = staged {
+            core::mem::swap(&mut self.chain, &mut receiving.chain);
+            for (number, key) in core::mem::take(&mut receiving.skipped) {
+                self.skipped.insert(number, key);
+            }
+            self.trim(settings.max_skipped);
+        } else if let Some(mut used) = self.skipped.remove(&n) {
+            used.zeroize();
+        }
+        OpenData::Message(message)
+    }
+
+    fn trim(&mut self, limit: usize) {
+        while self.skipped.len() > limit {
+            if let Some((_, mut old)) = self.skipped.pop_first() {
+                old.zeroize();
+            }
+        }
+    }
+
     /// The key for message `n`, moving the chain past it; the keys of the messages jumped over are kept (the newest `max_skipped` of them).
     fn key_for(&mut self, n: u64, settings: &Settings) -> Key {
         if n < self.chain.next {
@@ -570,11 +625,7 @@ impl Receiving {
         loop {
             let (i, key) = self.chain.step();
             if i == n {
-                while self.skipped.len() > settings.max_skipped {
-                    if let Some((_, mut old)) = self.skipped.pop_first() {
-                        old.zeroize();
-                    }
-                }
+                self.trim(settings.max_skipped);
                 return Key::Use(key);
             }
             if n - i <= settings.max_skipped as u64 {
@@ -592,6 +643,8 @@ impl Receiving {
 struct Link {
     /// Names the keys on the wire.
     kid: [u8; KEY_ID],
+    authentication: AuthenticationKind,
+    proof_seen: bool,
     /// Authenticates a frame's header (which keys, which number) before any message key is derived for it.
     send_header: [u8; 32],
     recv_header: [u8; 32],
@@ -640,7 +693,8 @@ impl Drop for Mine {
 
 impl Mine {
     fn new(to: &PublicIdentity, rng: &mut Rng) -> Option<Self> {
-        let (ciphertext, secret) = encapsulate(&encapsulation_key(&to.kem)?, rng);
+        let (ciphertext, shared) = encapsulate(&encapsulation_key(&to.kem)?, rng);
+        let secret = Zeroizing::new(shared);
         let mut once = [0u8; 32];
         rng.fill_bytes(&mut once);
         let once_x = StaticSecret::from(once);
@@ -655,7 +709,7 @@ impl Mine {
         Some(Self {
             hash: short(&Sha256::digest(&offer)),
             offer,
-            secret: secret.into(),
+            secret: (*secret).into(),
             once_x,
             once_dk,
         })
@@ -940,6 +994,14 @@ fn make_link(
 }
 
 impl Link {
+    fn take_proof(&mut self, public: &PublicIdentity, report: bool) -> Option<PeerAuthentication> {
+        let first = !core::mem::replace(&mut self.proof_seen, true);
+        (report && first).then(|| PeerAuthentication {
+            fingerprint: public.fingerprint(),
+            kind: self.authentication,
+        })
+    }
+
     fn from_schedule(
         key: impl Fn(&[u8]) -> Option<[u8; 32]>,
         i_am_first: bool,
@@ -961,6 +1023,8 @@ impl Link {
             pair(b"confirm first to second", b"confirm second to first")?;
         Some(Self {
             kid: short(&key(b"key id")?),
+            authentication: AuthenticationKind::FullHandshake,
+            proof_seen: false,
             send_header,
             recv_header,
             send_confirm,
@@ -1024,6 +1088,36 @@ pub struct Opened {
     pub reply: Vec<Vec<u8>>,
     /// The frame was refused: from a peer not trusted, not made with keys this peer shares, altered, or a repeat.
     pub rejected: bool,
+}
+
+/// How the peer obtained the keys whose possession was confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthenticationKind {
+    /// A full hybrid handshake with the configured, pinned identities.
+    FullHandshake,
+    /// A symmetric handshake using a retained root. Does not freshly authenticate identity keys.
+    Resumption,
+}
+
+/// First proof that the peer holds a particular link's keys. Not an application authorization decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerAuthentication {
+    /// Fingerprint of the pinned peer for this link.
+    pub fingerprint: [u8; 32],
+    /// How the peer obtained these keys.
+    pub kind: AuthenticationKind,
+}
+
+/// Frame processing plus an optional one-time proof of peer authentication for the link.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct AuthenticatedOpen {
+    /// Accepted message or handshake replies, as with [`Channel::open`].
+    pub opened: Opened,
+    /// Present only on the first valid confirmation or authenticated data for this link, never on a hello.
+    pub authentication: Option<PeerAuthentication>,
 }
 
 /// One peer's end of the secure channels it has with the peers it trusts. See the [crate] for what it gives.
@@ -1509,13 +1603,40 @@ impl Channel {
     /// Take a frame that arrived in `peer`'s name. `now_ms` is **monotonic milliseconds since any fixed start** (the meaning of `church_resilience::Clock::now_ms`, or `Instant::elapsed`), never the wall clock, which can jump back and forward: it is only ever subtracted from an earlier `now_ms` given to this channel. It spaces out the hellos sent in answer to frames that
     /// cannot be opened, counts the window of [`Settings::max_hellos_per_window`], and dates new keys for [`key_age_ms`](Self::key_age_ms). See [`Opened`] for what comes back.
     pub fn open(&mut self, peer: &str, frame: &[u8], now_ms: u64) -> Opened {
+        self.open_inner(peer, frame, now_ms, false).opened
+    }
+
+    /// Process a frame and report the first proof of peer authentication for a link.
+    ///
+    /// For an authorization boundary, use a fresh channel per connection, pin the expected identity from an independent pairing step, and
+    /// disable resumption if fresh identity authentication is required. Close and discard the channel on disconnect or handshake failure.
+    /// Have both sides use this method and send every returned reply: on a reliable ordered transport a reciprocal confirmation lets both sides
+    /// authenticate without sending application data first. Use a transport-level handshake deadline, and do not fall back to weaker authorization.
+    /// A proof establishes key possession for this link, not permission to access resources or proof that a peer is still online.
+    pub fn open_authenticated(
+        &mut self,
+        peer: &str,
+        frame: &[u8],
+        now_ms: u64,
+    ) -> AuthenticatedOpen {
+        self.open_inner(peer, frame, now_ms, true)
+    }
+
+    fn open_inner(
+        &mut self,
+        peer: &str,
+        frame: &[u8],
+        now_ms: u64,
+        report: bool,
+    ) -> AuthenticatedOpen {
+        let mut authentication = None;
         let opened = match frame.first() {
             Some(&HELLO) => self.take_hello(peer, frame, now_ms).map(|reply| Opened {
                 reply: reply.into_iter().collect(),
                 ..Opened::default()
             }),
-            Some(&DATA) => Some(self.take_data(peer, frame, now_ms)),
-            Some(&CONFIRM) => self.take_confirm(peer, frame).then(Opened::default),
+            Some(&DATA) => Some(self.take_data(peer, frame, now_ms, report, &mut authentication)),
+            Some(&CONFIRM) => self.take_confirm(peer, frame, report, &mut authentication),
             Some(&RESUME_REQ) => self.take_resume_req(peer, frame, now_ms),
             Some(&RESUME_ACK) => self.take_resume_ack(peer, frame, now_ms),
             _ => None,
@@ -1533,7 +1654,10 @@ impl Channel {
             p.heard_at = Some(now_ms);
             p.silent_since = None;
         }
-        opened
+        AuthenticatedOpen {
+            opened,
+            authentication,
+        }
     }
 
     /// Take a hello. `None` when it is not one the two identities could have made; otherwise the hello to answer with, if the peer still lacks
@@ -1672,28 +1796,41 @@ impl Channel {
     }
 
     /// Take a confirmation: the peer has these keys, so messages may now be sealed under them. Whether it was genuine.
-    fn take_confirm(&mut self, from: &str, frame: &[u8]) -> bool {
-        let Some(peer) = self.peers.get_mut(from) else {
-            return false;
-        };
-        let Some((body, tag)) = frame.split_last_chunk::<TAG>() else {
-            return false;
-        };
-        let Some(kid) = body.get(1..).and_then(|k| <[u8; KEY_ID]>::try_from(k).ok()) else {
-            return false;
-        };
-        let Some(link) = peer.links.iter_mut().find(|l| l.kid == kid) else {
-            return false;
-        };
-        // Confirmation never proves freshness or updates the silence timer.
+    fn take_confirm(
+        &mut self,
+        from: &str,
+        frame: &[u8],
+        report: bool,
+        authentication: &mut Option<PeerAuthentication>,
+    ) -> Option<Opened> {
+        let peer = self.peers.get_mut(from)?;
+        let (body, tag) = frame.split_last_chunk::<TAG>()?;
+        let kid = <[u8; KEY_ID]>::try_from(body.get(1..)?).ok()?;
+        let link = peer.links.iter_mut().find(|l| l.kid == kid)?;
+        // Confirmation never proves liveness or updates the silence timer.
         if !tag_is_right(&link.recv_confirm, &[body], tag) {
-            return false;
+            return None;
         }
         link.send_ok = true;
-        true
+        *authentication = link.take_proof(&peer.public, report);
+        Some(Opened {
+            reply: authentication
+                .is_some()
+                .then(|| confirm(link))
+                .into_iter()
+                .collect(),
+            ..Opened::default()
+        })
     }
 
-    fn take_data(&mut self, from: &str, frame: &[u8], now_ms: u64) -> Opened {
+    fn take_data(
+        &mut self,
+        from: &str,
+        frame: &[u8],
+        now_ms: u64,
+        report: bool,
+        authentication: &mut Option<PeerAuthentication>,
+    ) -> Opened {
         let refused = Opened {
             rejected: true,
             ..Opened::default()
@@ -1731,15 +1868,10 @@ impl Channel {
         if !tag_is_right(&link.recv_header, &[header], header_tag) {
             return refused;
         }
-        if n >= MESSAGE_LIMIT || (n < link.recv.chain.next && !link.recv.skipped.contains_key(&n)) {
-            return refused;
-        }
-        // On a copy: the chain moves only for a message that opens.
-        let mut receiving = link.recv.clone();
-        let mut key = match receiving.key_for(n, &settings) {
-            Key::Use(key) => key,
-            Key::Gone => return refused,
-            Key::TooFar => {
+        let message = match link.recv.open(n, header, sealed, &settings) {
+            OpenData::Message(message) => message,
+            OpenData::Rejected => return refused,
+            OpenData::TooFar => {
                 // more was lost in a row than is derived for one frame: new keys instead
                 let mut out = refused;
                 if let Some(mine) = Mine::new(&peer.public.clone(), &mut self.rng) {
@@ -1755,19 +1887,8 @@ impl Channel {
                 return out;
             }
         };
-        let opened = ChaCha20Poly1305::new(&key.into()).decrypt(
-            &Nonce::default(),
-            Payload {
-                msg: sealed,
-                aad: header,
-            },
-        );
-        key.zeroize();
-        let Ok(message) = opened else {
-            return refused;
-        };
-        link.recv = receiving;
         link.send_ok = true;
+        *authentication = link.take_proof(&peer.public, report);
         let order = link.order;
         // only the peer could have sealed it: if these keys are newer than the ones in use, they are the ones in use now. The keys they replace are
         // kept for receiving (frames under them may still be on their way) until newer ones again are proven; anything older goes. So does everything

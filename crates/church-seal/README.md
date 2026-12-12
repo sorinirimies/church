@@ -177,6 +177,12 @@ Per message it is one AEAD and three HMACs (the two steps of the key chain and t
 4. **Forgetting.** A message key is dropped when used, and every secret is overwritten when it goes (`zeroize`). When the first message under new keys
    opens, the one-time secrets behind them are replaced; the keys they replace are kept for receiving only, until newer ones again are proven.
 
+## Gate access on a pinned peer
+
+For paired devices on a reliable ordered connection, give each connection a fresh `Channel`, trust the peer's independently verified Seal identity, and leave resumption off (the default). Start the handshake with `rekey_at`. Both sides call `open_authenticated` on incoming frames and send all replies in order. Grant access only after a `FullHandshake` event for the expected fingerprint, not on an accepted hello or `is_ready()`. Close on handshake failure or deadline and do not fall back to the transport's identity. Keep application grants, framing limits, and reconnect policy in the application.
+
+This is the intended authentication boundary, not an independent cryptographic review. See the [threat model](../../docs/church-seal-spec.md#9-reasoning-and-what-is-not-claimed).
+
 ## How it is checked
 
 The ML-KEM 0.3 migration keeps the existing wire vectors and the public RNG API.
