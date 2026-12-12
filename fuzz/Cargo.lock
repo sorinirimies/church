@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "church-actor"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "church-schedule",
  "church-stm",
@@ -106,11 +106,11 @@ dependencies = [
 
 [[package]]
 name = "church-clock"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "church-resilience"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-lock",
  "church-clock",
@@ -125,21 +125,21 @@ dependencies = [
 
 [[package]]
 name = "church-saga"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "church-schedule",
 ]
 
 [[package]]
 name = "church-schedule"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "church-seal"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chacha20poly1305",
  "church-clock",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "church-stm"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "hashbrown",
  "loom",

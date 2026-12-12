@@ -4,6 +4,27 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.10.0](https://github.com/sorinirimies/church/compare/v0.9.0...v0.10.0) — 2026-12-12
+
+### ✨ Features
+
+- **seal:** Report pinned peer authentication ([`2a271c5`](https://github.com/sorinirimies/church/commit/2a271c56d30c27c54b35f50e382d5f8b433006ca))
+- Add per-policy timers and executor-neutral scheduling ([`fdf66f3`](https://github.com/sorinirimies/church/commit/fdf66f3fcf310c8f3b929af4a3988af7c6b176b9))
+
+### 🐛 Bug fixes
+
+- **seal:** Migrate to stable ML-KEM dependency graph ([`af49bdf`](https://github.com/sorinirimies/church/commit/af49bdf653f6dd1466453350127442d625f4b19d))
+- Exercise sealed resumption with realistic retry time ([`6ef7133`](https://github.com/sorinirimies/church/commit/6ef7133ca453c1cd3071ee0f3e994d9b12ae99d8))
+
+### 📚 Documentation
+
+- Add stained-glass lambda logo ([`ced72a8`](https://github.com/sorinirimies/church/commit/ced72a80ff63fd0eb401079d36845b8346713756))
+- Separate seal upgrade from installation notes ([`56f86f6`](https://github.com/sorinirimies/church/commit/56f86f697ee7c412e7c08670d8fe5b7588f66bc7))
+
+### 📦 Build
+
+- **seal:** Keep fuzz lockfile aligned with ML-KEM ([`f449001`](https://github.com/sorinirimies/church/commit/f44900147780a88845cc1454430effbadfa487f7))
+
 ## [0.9.0](https://github.com/sorinirimies/church/compare/v0.8.0...v0.9.0) — 2026-12-12
 
 ### 🐛 Bug fixes
