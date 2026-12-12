@@ -118,6 +118,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-saga"
+version = "0.8.0"
+dependencies = [
+ "church-schedule",
+]
+
+[[package]]
 name = "church-schedule"
 version = "0.8.0"
 dependencies = [
@@ -146,6 +153,7 @@ version = "0.8.0"
 dependencies = [
  "hashbrown",
  "loom",
+ "smallvec",
  "spin",
 ]
 
@@ -154,7 +162,10 @@ name = "church-stm-fuzz"
 version = "0.0.0"
 dependencies = [
  "church-actor",
+ "church-clock",
  "church-resilience",
+ "church-saga",
+ "church-schedule",
  "church-seal",
  "church-stm",
  "libfuzzer-sys",

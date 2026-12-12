@@ -311,7 +311,7 @@ just release-all X.Y.Z    # bump, changelog, tag, push everywhere; the Release w
 
 ```
 crates/     one crate per idea
-fuzz/       cargo-fuzz targets
+fuzz/       cargo-fuzz targets (14: frames, seal input and resumption, saved state, durable files, delivery core, STM model, schedule and deadline arithmetic, config)
 interop/    the Kotlin half of the interop check
 scripts/    all tooling, Nushell only, each script with tests
 docs/       design notes

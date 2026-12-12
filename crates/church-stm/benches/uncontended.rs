@@ -27,6 +27,16 @@ fn bench(c: &mut Criterion) {
             }))
         });
     });
+    g.bench_function("stm/read_atomic", |b| b.iter(|| black_box(v.read_atomic())));
+    g.bench_function("stm/modify_atomic", |b| {
+        b.iter(|| black_box(v.modify_atomic(|n| n.wrapping_add(1))))
+    });
+    g.bench_function("stm/write_atomic", |b| {
+        b.iter(|| v.write_atomic(black_box(3)))
+    });
+    g.bench_function("stm/swap_atomic", |b| {
+        b.iter(|| black_box(v.swap_atomic(black_box(3))))
+    });
     let (a, z) = (TVar::new(1_000_000u64), TVar::new(0u64));
     g.bench_function("stm/move_between_two", |b| {
         b.iter(|| {

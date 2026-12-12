@@ -214,7 +214,9 @@ pub(crate) fn store_one<T>(var: &TVar<T>, value: T)
 where
     T: Clone + Send + Sync + 'static,
 {
-    let boxed: Arc<dyn Any + Send + Sync> = Arc::new(value.clone());
+    // one allocation, made once; a copy of the value is made only if the short way keeps failing
+    let value = Arc::new(value);
+    let boxed: Arc<dyn Any + Send + Sync> = value.clone();
     for _ in 0..FAST_TRIES {
         let Some(in_flight) = InFlight::enter() else {
             break;
@@ -228,7 +230,7 @@ where
         crate::sync::pause();
     }
     crate::run::atomically_now(|tx| {
-        tx.write(var, value.clone());
+        tx.write(var, T::clone(&value));
         Ok(())
     });
 }
@@ -507,7 +509,7 @@ impl Tx {
             return true;
         }
         // a transaction running alone lets no commit through
-        let Some(_in_flight) = InFlight::enter() else {
+        let Some(in_flight) = InFlight::enter() else {
             return false;
         };
         // one variable written, and nothing else read: take it, check it and install, in one visit to the variable
@@ -520,6 +522,8 @@ impl Tx {
             if let Some(seen) = seen {
                 return match commit_one(&*w.var, seen, &w.value) {
                     Ok(woken) => {
+                        // the gate is given back before the wake-ups, as in `update_one`: a transaction waiting to run alone need not wait for them
+                        drop(in_flight);
                         woken.into_iter().for_each(Waker::wake);
                         true
                     }

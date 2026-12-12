@@ -9,7 +9,11 @@ fuzz_target!(|data: &[u8]| {
     let accounts: Vec<TVar<i64>> = (0..4).map(|_| TVar::new(100)).collect();
     let mut deposited = 0i64;
     for chunk in data.chunks(3) {
-        let [kind, a, b] = [*chunk.first().unwrap_or(&0), *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let [kind, a, b] = [
+            *chunk.first().unwrap_or(&0),
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let (x, y) = (usize::from(a % 4), usize::from(b % 4));
         let amount = i64::from(a / 4);
         match kind % 3 {

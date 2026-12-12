@@ -20,7 +20,11 @@ fn handshake(a: &mut Channel, b: &mut Channel) {
     while !frames.is_empty() {
         let mut next = Vec::new();
         for f in frames {
-            let opened = if to_b { b.open("a", &f, 0) } else { a.open("b", &f, 0) };
+            let opened = if to_b {
+                b.open("a", &f, 0)
+            } else {
+                a.open("b", &f, 0)
+            };
             next.extend(opened.reply);
         }
         frames = next;
@@ -30,7 +34,10 @@ fn handshake(a: &mut Channel, b: &mut Channel) {
 
 fuzz_target!(|data: &[u8]| {
     let (sa, sb) = seeds();
-    let (ia, ib) = (Identity::from_secret_bytes(sa), Identity::from_secret_bytes(sb));
+    let (ia, ib) = (
+        Identity::from_secret_bytes(sa),
+        Identity::from_secret_bytes(sb),
+    );
     let (pa, pb) = (ia.public(), ib.public());
     let (mut a, mut b) = (Channel::new("a", ia), Channel::new("b", ib));
     a.trust("b", &pb);
@@ -42,7 +49,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = b.identify(data);
     for name in ["a", "b", "nobody"] {
         let opened = b.open(name, data, 0);
-        assert!(opened.message.is_none() || name == "a", "opened a frame from a peer not trusted");
+        assert!(
+            opened.message.is_none() || name == "a",
+            "opened a frame from a peer not trusted"
+        );
     }
     if let Some(frame) = genuine.first() {
         let mut changed = frame.clone();
@@ -57,6 +67,10 @@ fuzz_target!(|data: &[u8]| {
     }
     // the channel still works: a new message from a is read by b
     let sealing = a.seal("b", b"after");
-    let got: Vec<_> = sealing.frames.iter().filter_map(|f| b.open("a", f, 0).message).collect();
+    let got: Vec<_> = sealing
+        .frames
+        .iter()
+        .filter_map(|f| b.open("a", f, 0).message)
+        .collect();
     assert_eq!(got, [b"after".to_vec()], "the channel broke");
 });

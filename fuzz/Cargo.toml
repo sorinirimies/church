@@ -13,6 +13,9 @@ church-stm = { path = "../crates/church-stm" }
 church-seal = { path = "../crates/church-seal" }
 church-actor = { path = "../crates/church-actor", default-features = false }
 church-resilience = { path = "../crates/church-resilience", features = ["config"] }
+church-schedule = { path = "../crates/church-schedule" }
+church-clock = { path = "../crates/church-clock" }
+church-saga = { path = "../crates/church-saga" }
 
 # Not part of the main workspace (needs nightly).
 [workspace]
@@ -41,6 +44,76 @@ bench = false
 [[bin]]
 name = "resilience_config"
 path = "fuzz_targets/resilience_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_state"
+path = "fuzz_targets/seal_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "actor_dedupe"
+path = "fuzz_targets/actor_dedupe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "actor_versioned"
+path = "fuzz_targets/actor_versioned.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_id"
+path = "fuzz_targets/node_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schedule_params"
+path = "fuzz_targets/schedule_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clock_deadline"
+path = "fuzz_targets/clock_deadline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stm_model"
+path = "fuzz_targets/stm_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "durable_files"
+path = "fuzz_targets/durable_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_resume"
+path = "fuzz_targets/seal_resume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delivery_core"
+path = "fuzz_targets/delivery_core.rs"
 test = false
 doc = false
 bench = false
