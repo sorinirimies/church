@@ -18,10 +18,17 @@ loom::lazy_static! {
 pub(crate) trait Erased: Send + Sync {
     /// The version of the value now in the variable, or `None` while a commit holds it locked.
     fn version(&self) -> Option<u64>;
-    /// The version of the value, read while the caller holds the lock itself.
-    fn locked_version(&self) -> u64;
-    /// Take the commit lock of this variable if it is free. A commit never waits for a lock (it gives up and runs again), so two commits can never deadlock.
-    fn try_lock(&self) -> bool;
+    /// Take the commit lock of this variable if it is free **and**, when `seen` is given, it still holds the version the transaction read: one visit to the
+    /// variable for both. A commit never waits for a lock (it gives up and runs again), so two commits can never deadlock.
+    fn try_lock_at(&self, seen: Option<u64>) -> Locked;
+    /// A commit of one variable alone: take it if it is free and still at `seen` (when given), install `value` stamped with the version `next` draws, and release it,
+    /// all in one visit. The waiters to wake are returned.
+    fn commit_one(
+        &self,
+        seen: Option<u64>,
+        value: Arc<dyn Any + Send + Sync>,
+        next: fn() -> u64,
+    ) -> Result<Vec<Waker>, Locked>;
     /// Release a lock taken with [`Erased::try_lock`] without changing the value (the commit was abandoned).
     fn unlock(&self);
     /// Replace the value (a `Arc<T>` of this variable's own type), stamp it with `version` and release the lock; the waiters that were watching it are returned to be woken.
@@ -32,6 +39,17 @@ pub(crate) trait Erased: Send + Sync {
     /// Forget the waker of `waiter`: it was woken through another variable, finished, or was dropped. Without this a variable that never changes
     /// would keep the waker of every transaction that ever waited on it.
     fn unwatch(&self, waiter: u64);
+}
+
+/// Why a variable could not be taken for a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Locked {
+    /// Taken.
+    Got,
+    /// Another commit holds it: it may be free in a moment.
+    Busy,
+    /// Free, but no longer at the version that was read: the transaction must run again.
+    Stale,
 }
 
 /// A name for one waiting transaction, unique in the process.
@@ -73,17 +91,42 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         (!s.locked).then_some(s.version)
     }
 
-    fn locked_version(&self) -> u64 {
-        lock(&self.slot).version
-    }
-
-    fn try_lock(&self) -> bool {
+    fn try_lock_at(&self, seen: Option<u64>) -> Locked {
         let mut s = lock(&self.slot);
         if s.locked {
-            return false;
+            return Locked::Busy;
+        }
+        if seen.is_some_and(|v| v != s.version) {
+            return Locked::Stale;
         }
         s.locked = true;
-        true
+        Locked::Got
+    }
+
+    fn commit_one(
+        &self,
+        seen: Option<u64>,
+        value: Arc<dyn Any + Send + Sync>,
+        next: fn() -> u64,
+    ) -> Result<Vec<Waker>, Locked> {
+        // a write log entry always holds the type of its own variable
+        let Ok(value) = value.downcast::<T>() else {
+            return Ok(Vec::new());
+        };
+        let mut s = lock(&self.slot);
+        if s.locked {
+            return Err(Locked::Busy);
+        }
+        if seen.is_some_and(|v| v != s.version) {
+            return Err(Locked::Stale);
+        }
+        // the new version is drawn with the variable held, as a longer commit draws it with all of its variables held
+        s.version = next();
+        s.value = value;
+        Ok(core::mem::take(&mut s.waiters)
+            .into_iter()
+            .map(|(_, waker)| waker)
+            .collect())
     }
 
     fn unlock(&self) {
@@ -161,10 +204,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::atomically_now(|tx| {
-            tx.write(self, value.clone());
-            Ok(())
-        });
+        crate::tx::store_one(self, value);
     }
 
     /// Replace the value with `f` of it, as a transaction of its own, and return the new value. `f` may run more than once.
@@ -172,7 +212,10 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::atomically_now(|tx| tx.modify(self, &mut f))
+        crate::tx::update_one(self, |old| {
+            let new = f(old.clone());
+            (new.clone(), new)
+        })
     }
 
     /// Put `value` in and return what the variable held, as a transaction of its own.
@@ -180,7 +223,7 @@ impl<T: Send + Sync + 'static> TVar<T> {
     where
         T: Clone,
     {
-        crate::run::atomically_now(|tx| tx.swap(self, value.clone()))
+        crate::tx::update_one(self, |old| (value.clone(), old.clone()))
     }
 
     pub(crate) fn erased(&self) -> Arc<dyn Erased> {

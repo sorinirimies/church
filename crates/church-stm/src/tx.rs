@@ -7,10 +7,11 @@
 
 use crate::map::HashMap;
 use crate::sync::{Arc, AtomicU64, Ordering};
-use crate::tvar::{Erased, TVar};
+use crate::tvar::{Erased, Locked, TVar};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::task::Waker;
+use smallvec::SmallVec;
 
 #[cfg(not(loom))]
 static CLOCK: AtomicU64 = AtomicU64::new(0);
@@ -19,40 +20,97 @@ loom::lazy_static! {
     static ref CLOCK: AtomicU64 = AtomicU64::new(0);
 }
 
-/// The gate between ordinary commits and a transaction that runs alone. The low bits count the commits in flight (from their first lock to their
-/// last install); the top bit is set by a transaction that has lost too often and now runs with no commit beside it.
-#[cfg(not(loom))]
-static GATE: AtomicU64 = AtomicU64::new(0);
-#[cfg(loom)]
-loom::lazy_static! {
-    static ref GATE: AtomicU64 = AtomicU64::new(0);
+/// How many counters the commits in flight are spread over. With many threads one shared counter is a cache line that every write commit must own in turn, which
+/// makes commits to different variables wait for each other: each thread counts on a counter of its own (several threads may share one), and the rare transaction that
+/// has to know that no commit is in flight adds them up. Loom and chips without threads have one.
+#[cfg(all(not(loom), feature = "std"))]
+const STRIPES: usize = 64;
+#[cfg(not(all(not(loom), feature = "std")))]
+const STRIPES: usize = 1;
+
+/// A counter alone on its cache line (128 bytes covers the adjacent-line prefetch of x86 and the lines of Apple chips).
+#[repr(align(128))]
+struct Stripe(AtomicU64);
+
+/// The gate between ordinary commits and a transaction that runs alone: the commits in flight (from their first lock to their last install), counted per stripe, and
+/// a flag set by a transaction that has lost too often and now runs with no commit beside it.
+///
+/// A commit adds one to its stripe and then looks at the flag; a transaction that wants to run alone sets the flag and then waits for every stripe to be empty. Both
+/// orders are sequentially consistent, so one of the two always sees the other: either the commit sees the flag and steps back, or the claim sees the commit and waits.
+struct Gate {
+    alone: AtomicU64,
+    counts: [Stripe; STRIPES],
 }
 
-const ALONE: u64 = 1 << 63;
+impl Gate {
+    #[cfg(not(loom))]
+    const fn new() -> Self {
+        Self {
+            alone: AtomicU64::new(0),
+            counts: [const { Stripe(AtomicU64::new(0)) }; STRIPES],
+        }
+    }
+
+    #[cfg(loom)]
+    fn new() -> Self {
+        Self {
+            alone: AtomicU64::new(0),
+            counts: core::array::from_fn(|_| Stripe(AtomicU64::new(0))),
+        }
+    }
+
+    fn in_flight(&self) -> u64 {
+        self.counts.iter().map(|s| s.0.load(Ordering::SeqCst)).sum()
+    }
+}
+
+#[cfg(not(loom))]
+static GATE: Gate = Gate::new();
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref GATE: Gate = Gate::new();
+}
+
+/// The stripe of the calling thread: threads are dealt the stripes in turn the first time they commit.
+#[cfg(all(not(loom), feature = "std"))]
+fn my_stripe() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::thread_local! {
+        static MINE: usize = usize::try_from(NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES as u64).unwrap_or(0);
+    }
+    MINE.with(|m| *m)
+}
+#[cfg(not(all(not(loom), feature = "std")))]
+fn my_stripe() -> usize {
+    0
+}
 
 /// A commit's pass through the gate; gives it back when dropped.
 struct InFlight {
-    counted: bool,
+    /// The stripe it was counted on; `None` when a transaction that runs alone on this thread is the one committing (it holds the gate itself).
+    stripe: Option<usize>,
 }
 
 impl InFlight {
     /// `None` while a transaction runs alone: the commit gives up and runs again.
     fn enter() -> Option<Self> {
         if crate::sync::runs_alone() {
-            return Some(Self { counted: false });
+            return Some(Self { stripe: None });
         }
-        if GATE.fetch_add(1, Ordering::SeqCst) & ALONE != 0 {
-            GATE.fetch_sub(1, Ordering::SeqCst);
+        let i = my_stripe();
+        GATE.counts[i].0.fetch_add(1, Ordering::SeqCst);
+        if GATE.alone.load(Ordering::SeqCst) != 0 {
+            GATE.counts[i].0.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(Self { counted: true })
+        Some(Self { stripe: Some(i) })
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if self.counted {
-            GATE.fetch_sub(1, Ordering::SeqCst);
+        if let Some(i) = self.stripe {
+            GATE.counts[i].0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -67,12 +125,12 @@ impl Alone {
     pub(crate) fn claim() -> Option<Self> {
         if !crate::sync::CAN_RUN_ALONE
             || crate::sync::runs_alone()
-            || GATE.fetch_or(ALONE, Ordering::SeqCst) & ALONE != 0
+            || GATE.alone.fetch_or(1, Ordering::SeqCst) != 0
         {
             return None;
         }
         // the commits already past the gate finish first: each holds it for the few instructions of an install
-        while GATE.load(Ordering::SeqCst) & !ALONE != 0 {
+        while GATE.in_flight() != 0 {
             crate::sync::pause();
         }
         crate::sync::set_runs_alone(true);
@@ -83,8 +141,96 @@ impl Alone {
 impl Drop for Alone {
     fn drop(&mut self) {
         crate::sync::set_runs_alone(false);
-        GATE.fetch_and(!ALONE, Ordering::SeqCst);
+        GATE.alone.fetch_and(!1, Ordering::SeqCst);
     }
+}
+
+/// The next version of the clock: one more than the last commit's.
+pub(crate) fn next_version() -> u64 {
+    CLOCK.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Commit one variable alone (see [`Erased::commit_one`]), spinning a little while another commit holds it. The caller has passed the gate.
+pub(crate) fn commit_one(
+    var: &dyn Erased,
+    seen: Option<u64>,
+    value: &Arc<dyn Any + Send + Sync>,
+) -> Result<Vec<Waker>, Locked> {
+    let mut spins = 0;
+    loop {
+        match var.commit_one(seen, Arc::clone(value), next_version) {
+            Err(Locked::Busy) if spins < SPINS => {
+                spins += 1;
+                core::hint::spin_loop();
+                #[cfg(loom)]
+                loom::thread::yield_now();
+            }
+            other => return other,
+        }
+    }
+}
+
+/// How many times a one-variable update tries before it hands over to a full transaction (which can claim to run alone, so it always ends).
+const FAST_TRIES: u32 = 24;
+
+/// Read `var`, compute its new value with `f` (no lock is held while `f` runs, so it may do anything, and runs again when someone wrote in between)
+/// and install it: a transaction of one variable with no logs. It passes the gate and draws its version from the clock like any commit, so a
+/// transaction running alone and the readers of the clock cannot tell the difference.
+pub(crate) fn update_one<T, R>(var: &TVar<T>, mut f: impl FnMut(&T) -> (T, R)) -> R
+where
+    T: Clone + Send + Sync + 'static,
+{
+    for _ in 0..FAST_TRIES {
+        let Some((version, current)) = var.inner.snapshot() else {
+            crate::sync::pause();
+            continue;
+        };
+        let (value, result) = f(&current);
+        drop(current);
+        let Some(in_flight) = InFlight::enter() else {
+            break;
+        };
+        let value: Arc<dyn Any + Send + Sync> = Arc::new(value);
+        match commit_one(&*var.inner, Some(version), &value) {
+            Ok(woken) => {
+                drop(in_flight);
+                woken.into_iter().for_each(Waker::wake);
+                return result;
+            }
+            Err(_) => drop(in_flight),
+        }
+    }
+    // it keeps losing: a full transaction has the means to win in the end
+    crate::run::atomically_now(|tx| {
+        let current = tx.read(var)?;
+        let (value, result) = f(&current);
+        tx.write(var, value);
+        Ok(result)
+    })
+}
+
+/// Replace the value of `var` without looking at it: a blind write.
+pub(crate) fn store_one<T>(var: &TVar<T>, value: T)
+where
+    T: Clone + Send + Sync + 'static,
+{
+    let boxed: Arc<dyn Any + Send + Sync> = Arc::new(value.clone());
+    for _ in 0..FAST_TRIES {
+        let Some(in_flight) = InFlight::enter() else {
+            break;
+        };
+        let done = commit_one(&*var.inner, None, &boxed);
+        drop(in_flight);
+        if let Ok(woken) = done {
+            woken.into_iter().for_each(Waker::wake);
+            return;
+        }
+        crate::sync::pause();
+    }
+    crate::run::atomically_now(|tx| {
+        tx.write(var, value.clone());
+        Ok(())
+    });
 }
 
 /// How many times a commit tries a lock another commit holds before it gives up and runs again.
@@ -153,14 +299,14 @@ const LINEAR: usize = 16;
 
 /// The variables a transaction has read, in the order they were first read. Found by a search in order while there are few, by an index when there are many.
 struct Reads {
-    list: Vec<ReadEntry>,
+    list: SmallVec<[ReadEntry; 4]>,
     index: Option<HashMap<u64, usize>>,
 }
 
 impl Reads {
     fn new() -> Self {
         Self {
-            list: Vec::new(),
+            list: SmallVec::new(),
             index: None,
         }
     }
@@ -191,7 +337,7 @@ impl Reads {
 
 /// The writes of a transaction, sorted by variable id (the order commits lock in).
 #[derive(Clone, Default)]
-struct Writes(Vec<(u64, WriteEntry)>);
+struct Writes(SmallVec<[(u64, WriteEntry); 2]>);
 
 impl Writes {
     fn find(&self, id: u64) -> Result<usize, usize> {
@@ -364,36 +510,52 @@ impl Tx {
         let Some(_in_flight) = InFlight::enter() else {
             return false;
         };
+        // one variable written, and nothing else read: take it, check it and install, in one visit to the variable
+        if let [(id, w)] = self.writes.0.as_slice() {
+            let seen = match self.reads.list.as_slice() {
+                [] => Some(None),
+                [r] if r.id == *id => Some(Some(r.version)),
+                _ => None,
+            };
+            if let Some(seen) = seen {
+                return match commit_one(&*w.var, seen, &w.value) {
+                    Ok(woken) => {
+                        woken.into_iter().for_each(Waker::wake);
+                        true
+                    }
+                    Err(_) => false,
+                };
+            }
+        }
         // the writes are sorted, so the locks held at any moment are the first `held` of them: no list is kept to know which to give back
         let release = |held: usize| {
             self.writes.0[..held]
                 .iter()
                 .for_each(|(_, w)| w.var.unlock())
         };
-        for (held, (_, w)) in self.writes.0.iter().enumerate() {
+        for (held, (id, w)) in self.writes.0.iter().enumerate() {
+            // a variable that was read too is checked as it is taken: one visit for both
+            let seen = self.reads.get(*id).map(|r| r.version);
             // a lock is held only for the few instructions of an install: a short spin usually gets it, and avoids a whole attempt run again
-            let mut got = w.var.try_lock();
+            let mut got = w.var.try_lock_at(seen);
             for _ in 0..SPINS {
-                if got {
+                if got != Locked::Busy {
                     break;
                 }
                 core::hint::spin_loop();
-                got = w.var.try_lock();
+                got = w.var.try_lock_at(seen);
             }
-            if !got {
+            if got != Locked::Got {
                 release(held);
                 return false;
             }
         }
-        // a read that is also a write is locked by us: its version cannot change under us, but it must still be the one we read
-        let valid = self.reads.list.iter().all(|r| {
-            if self.writes.find(r.id).is_ok() {
-                // our own lock hides the version from `version()`: compare through the slot instead
-                r.var.locked_version() == r.version
-            } else {
-                r.var.version() == Some(r.version)
-            }
-        });
+        // what was only read must still be at the version that was read (what was also written is checked above, with the lock)
+        let valid = self
+            .reads
+            .list
+            .iter()
+            .all(|r| self.writes.find(r.id).is_ok() || r.var.version() == Some(r.version));
         if !valid {
             release(self.writes.0.len());
             return false;
@@ -428,5 +590,120 @@ impl Tx {
             watched.push(r.var);
         }
         Some(watched)
+    }
+}
+
+#[cfg(all(test, not(loom), feature = "std"))]
+mod gate_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// The gate is one for the whole process, and these tests look at all of it: they take turns.
+    static TURN: StdMutex<()> = StdMutex::new(());
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_commit_counts_on_its_stripe_and_gives_it_back() {
+        let _t = turn();
+        let before = GATE.in_flight();
+        let a = InFlight::enter().expect("open");
+        let b = InFlight::enter().expect("open");
+        assert_eq!(GATE.in_flight(), before + 2);
+        drop(a);
+        assert_eq!(GATE.in_flight(), before + 1);
+        drop(b);
+        assert_eq!(GATE.in_flight(), before);
+    }
+
+    #[test]
+    fn threads_are_dealt_different_stripes_and_all_counts_return_to_zero_after_a_storm() {
+        let _t = turn();
+        let stripes: Vec<usize> = (0..STRIPES * 2)
+            .map(|_| std::thread::spawn(my_stripe).join().expect("a thread"))
+            .collect();
+        let distinct: std::collections::BTreeSet<_> = stripes.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            STRIPES,
+            "every stripe is used: {distinct:?}"
+        );
+        let vars: Vec<TVar<u64>> = (0..8).map(TVar::new).collect();
+        let hs: Vec<_> = (0..32)
+            .map(|t| {
+                let vars = vars.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200usize {
+                        let v = &vars[(t + i) % vars.len()];
+                        if i % 2 == 0 {
+                            v.modify_atomic(|n| n + 1);
+                        } else {
+                            v.write_atomic(1);
+                        }
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().for_each(|h| h.join().expect("a thread"));
+        assert_eq!(GATE.in_flight(), 0, "no commit left itself counted");
+        assert!(GATE.counts.iter().all(|s| s.0.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    fn a_transaction_that_runs_alone_waits_for_a_commit_in_flight_on_another_thread_and_shuts_the_gate()
+     {
+        let _t = turn();
+        let held = std::thread::spawn(|| {
+            let guard = InFlight::enter().expect("open");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(guard);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        let alone = Alone::claim().expect("claimed");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(60),
+            "it waited for the commit that was past the gate: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(GATE.in_flight(), 0);
+        // while it runs alone, a commit on another thread is turned away, and on this one it passes (it is the one alone)
+        assert!(
+            std::thread::spawn(|| InFlight::enter().is_none())
+                .join()
+                .expect("a thread")
+        );
+        assert!(InFlight::enter().expect("the one alone").stripe.is_none());
+        // a second claim does not get it
+        assert!(
+            std::thread::spawn(|| Alone::claim().is_none())
+                .join()
+                .expect("a thread")
+        );
+        drop(alone);
+        assert!(
+            std::thread::spawn(|| InFlight::enter().is_some())
+                .join()
+                .expect("a thread"),
+            "open again"
+        );
+        held.join().expect("the holder");
+        assert_eq!(GATE.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_commit_turned_away_leaves_no_count_behind() {
+        let _t = turn();
+        let alone = Alone::claim().expect("claimed");
+        for _ in 0..10 {
+            std::thread::spawn(|| assert!(InFlight::enter().is_none()))
+                .join()
+                .expect("a thread");
+        }
+        drop(alone);
+        assert_eq!(GATE.in_flight(), 0);
     }
 }

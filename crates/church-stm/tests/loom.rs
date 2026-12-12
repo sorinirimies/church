@@ -126,3 +126,69 @@ fn a_waiter_on_two_variables_is_woken_by_either_and_never_left_asleep() {
         waiter.join().unwrap();
     });
 }
+
+#[test]
+fn two_modify_atomic_calls_lose_no_update() {
+    loom::model(|| {
+        let v = TVar::new(0u32);
+        let ts: Vec<_> = (0..2)
+            .map(|_| {
+                let v = v.clone();
+                thread::spawn(move || {
+                    v.modify_atomic(|n| n + 1);
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
+        assert_eq!(v.read_atomic(), 2);
+    });
+}
+
+#[test]
+fn a_modify_atomic_and_a_transaction_on_the_same_variable_lose_no_update() {
+    loom::model(|| {
+        let v = TVar::new(0u32);
+        let t = {
+            let v = v.clone();
+            thread::spawn(move || {
+                atomically_blocking(|tx| tx.modify(&v, |n| n + 1).map(drop));
+            })
+        };
+        v.modify_atomic(|n| n + 1);
+        t.join().unwrap();
+        assert_eq!(v.read_atomic(), 2);
+    });
+}
+
+#[test]
+fn a_reader_of_two_variables_never_sees_half_of_two_single_variable_writes_done_by_one_transaction()
+{
+    // the single-variable commit and the two-variable one meet: a reader of both sees either state of the pair, never a mix
+    loom::model(|| {
+        let (a, b) = (TVar::new(0u32), TVar::new(0u32));
+        let writer = {
+            let (a, b) = (a.clone(), b.clone());
+            thread::spawn(move || {
+                atomically_blocking(|tx| {
+                    tx.write(&a, 1);
+                    tx.write(&b, 1);
+                    Ok(())
+                });
+            })
+        };
+        let other = {
+            let a = a.clone();
+            thread::spawn(move || a.write_atomic(1))
+        };
+        let seen = atomically_blocking(|tx| Ok((tx.read(&a)?, tx.read(&b)?)));
+        // `a` may be 1 early (the single write) and `b` is 1 only with the pair: a is never 0 while b is 1
+        assert!(
+            !(seen.0 == 0 && seen.1 == 1),
+            "b was seen without a: {seen:?}"
+        );
+        writer.join().unwrap();
+        other.join().unwrap();
+    });
+}

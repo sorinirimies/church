@@ -21,6 +21,8 @@ path = "src/lib.rs"
 # Used without the standard library: a spin lock for the variables, and the hash map the standard library's is built on.
 spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+# The first few entries of a transaction's logs live inside the transaction: no allocation for a small one.
+smallvec = "1"
 
 [features]
 default = ["std"]
@@ -43,6 +45,10 @@ harness = false
 
 [[bench]]
 name = "uncontended"
+harness = false
+
+[[bench]]
+name = "disjoint"
 harness = false
 
 [target.'cfg(loom)'.dependencies]
