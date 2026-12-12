@@ -5,9 +5,9 @@ on:
     - cron: "0 4 * * *"
   push:
     branches: [main]
-    paths: ["fuzz/**", "src/**", "Cargo.lock"]
+    paths: ["fuzz/**", "crates/**", "Cargo.lock"]
   pull_request:
-    paths: ["fuzz/**", "src/**", "Cargo.lock"]
+    paths: ["fuzz/**", "crates/**", "Cargo.lock"]
   workflow_dispatch:
 
 env:
@@ -30,6 +30,12 @@ jobs:
           version: "0.116.1"
       - name: Install system packages
         run: nu scripts/ci/apt.nu
+      - name: Restore the fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
       - name: Fuzz each target for 60s
         run: nu scripts/ci/fuzz_all.nu --secs 60
       - name: Upload crashes

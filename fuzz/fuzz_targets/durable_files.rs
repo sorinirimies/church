@@ -6,12 +6,38 @@ use church_actor::{DurableMap, FileJournal, Journal};
 use church_saga::{FileSagaLog, LogEvent, SagaLog};
 use libfuzzer_sys::fuzz_target;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// One directory for the whole process, in RAM when the machine has it (`/dev/shm`): an input costs a few small writes, not disk syncs, and what a recovery keeps beside a
+/// file (the `.damaged-` copies) lands in it too, so emptying it is the whole clean-up.
+fn dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = if std::path::Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let d = base.join(format!("church-fuzz-{}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("a temporary directory");
+        d
+    })
+}
 
 fn path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("church-fuzz-{}-{name}", std::process::id()))
+    dir().join(name)
+}
+
+fn empty() {
+    if let Ok(entries) = std::fs::read_dir(dir()) {
+        entries.flatten().for_each(|e| {
+            let _ = std::fs::remove_file(e.path());
+        });
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
+    empty();
     let p = path("map");
     std::fs::write(&p, data).expect("a temporary file");
     if let Ok(map) = DurableMap::<String, String>::open(&p, false) {
@@ -30,16 +56,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(again.len() >= before.min(1));
     }
     let _ = DurableMap::<String, String>::open_strict(&p, false);
-    let _ = std::fs::remove_file(&p);
-    // the damaged copies a recovery keeps beside the file
-    if let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) {
-        let prefix = format!("church-fuzz-{}-", std::process::id());
-        for e in dir.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    empty();
 
     let p = path("saga");
     std::fs::write(&p, data).expect("a temporary file");
@@ -62,20 +79,12 @@ fuzz_target!(|data: &[u8]| {
             "an appended event was not read back"
         );
     }
-    let _ = std::fs::remove_file(&p);
-    if let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) {
-        let prefix = format!("church-fuzz-{}-", std::process::id());
-        for e in dir.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    empty();
 
     let p = path("journal");
     std::fs::write(&p, data).expect("a temporary file");
     if let Ok(j) = FileJournal::open(&p, false) {
         let _ = j.pending();
     }
-    let _ = std::fs::remove_file(&p);
+    empty();
 });

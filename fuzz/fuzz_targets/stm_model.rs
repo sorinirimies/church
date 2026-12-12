@@ -1,9 +1,9 @@
 #![no_main]
 //! Random operations on a handful of variables, run in order on one thread, against a plain `Vec` as the model: every way of reading and writing (a transaction of any size, `modify_atomic`,
-//! `swap_atomic`, `write_atomic`, `read_atomic`, `or_else`, a transaction that fails after writing) must leave exactly what the model says, and give the same answers.
-//! Sizes go past the inline logs (4 reads, 2 writes) and past the order-searched logs (16).
+//! `swap_atomic`, `write_atomic`, `read_atomic`, `or_else`, a transaction that writes and then fails with an error: nothing of it stays) must leave exactly what the model says, and give the same answers.
+//! Arithmetic wraps on both sides, so a build with overflow checks on (`cargo fuzz run -a`) agrees with one without. Sizes go past the inline logs (4 reads, 2 writes) and past the order-searched logs (16).
 
-use church_stm::{TVar, atomically_blocking};
+use church_stm::{TVar, atomically_blocking, atomically_try_blocking};
 use libfuzzer_sys::fuzz_target;
 
 const VARS: usize = 24;
@@ -26,8 +26,8 @@ fuzz_target!(|data: &[u8]| {
                 model[a] = amount;
             }
             2 => {
-                let new = vars[a].modify_atomic(|x| x + amount);
-                model[a] += amount;
+                let new = vars[a].modify_atomic(|x| x.wrapping_add(amount));
+                model[a] = model[a].wrapping_add(amount);
                 assert_eq!(new, model[a]);
             }
             3 => {
@@ -40,14 +40,14 @@ fuzz_target!(|data: &[u8]| {
                 let count = n % VARS + 1;
                 let idx: Vec<usize> = (0..count).map(|k| (a + k) % VARS).collect();
                 let sum = atomically_blocking(|tx| {
-                    let mut s = 0;
+                    let mut s = 0i64;
                     for &i in &idx {
-                        s += tx.read(&vars[i])?;
+                        s = s.wrapping_add(tx.read(&vars[i])?);
                     }
                     tx.write(&vars[b], s);
                     Ok(s)
                 });
-                let want: i64 = idx.iter().map(|&i| model[i]).sum();
+                let want = idx.iter().fold(0i64, |s, &i| s.wrapping_add(model[i]));
                 assert_eq!(sum, want);
                 model[b] = want;
             }
@@ -68,16 +68,31 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(back, model[b]);
             }
             6 => {
-                // a transaction that writes and then gives up: nothing of it stays
-                let r: Option<()> = atomically_blocking(|tx| {
+                // a transaction that writes and then fails with an error: none of it stays; and one that writes and returns a value (even `None`): all of it does
+                let failed: Result<(), i64> = atomically_try_blocking(|tx| {
                     tx.write(&vars[a], amount + 1_000_000);
                     tx.write(&vars[b], amount + 2_000_000);
-                    Ok(None)
+                    Ok(Err(amount))
                 });
-                // `None` is a result, not an abort: the writes stay
-                assert!(r.is_none());
-                model[a] = amount + 1_000_000;
-                model[b] = amount + 2_000_000;
+                assert_eq!(failed, Err(amount));
+                assert_eq!(
+                    vars[a].read_atomic(),
+                    model[a],
+                    "a failed transaction left a write"
+                );
+                assert_eq!(
+                    vars[b].read_atomic(),
+                    model[b],
+                    "a failed transaction left a write"
+                );
+                if n % 2 == 0 {
+                    let kept: Option<()> = atomically_blocking(|tx| {
+                        tx.write(&vars[a], amount + 3_000_000);
+                        Ok(None)
+                    });
+                    assert!(kept.is_none());
+                    model[a] = amount + 3_000_000;
+                }
             }
             7 => {
                 // or_else: the first branch writes and retries (so its write is dropped), the second wins
@@ -88,12 +103,12 @@ fuzz_target!(|data: &[u8]| {
                             tx.retry::<()>()
                         },
                         |tx| {
-                            tx.modify(&vars[b], |x| x + amount)?;
+                            tx.modify(&vars[b], |x| x.wrapping_add(amount))?;
                             Ok(())
                         },
                     )
                 });
-                model[b] += amount;
+                model[b] = model[b].wrapping_add(amount);
             }
             _ => {
                 // a swap between two variables in one transaction (a == b is a no-op)
