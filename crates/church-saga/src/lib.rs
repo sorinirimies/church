@@ -123,7 +123,9 @@ impl<T, E> Outcome<T, E> {
     /// Whether the saga failed and everything that had succeeded was undone.
     #[must_use]
     pub fn fully_compensated(&self) -> bool {
-        self.result.is_err() && self.compensation_failures.is_empty()
+        self.result.is_err()
+            && self.compensation_failures.is_empty()
+            && self.completed.len() == self.compensated.len()
     }
 }
 
