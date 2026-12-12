@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 /// One directory for the whole process, in RAM when the machine has it (`/dev/shm`): an input costs a few small writes, not disk syncs, and what a recovery keeps beside a
 /// file (the `.damaged-` copies) lands in it too, so emptying it is the whole clean-up.
+///
+/// A fuzzer is stopped, not asked to leave, so its directory stays behind: the next process removes those of processes that are gone.
 fn dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -18,10 +20,37 @@ fn dir() -> &'static PathBuf {
         } else {
             std::env::temp_dir()
         };
-        let d = base.join(format!("church-fuzz-{}", std::process::id()));
+        sweep(&base);
+        let d = base.join(format!("{PREFIX}{}", std::process::id()));
         std::fs::create_dir_all(&d).expect("a temporary directory");
         d
     })
+}
+
+const PREFIX: &str = "church-fuzz-";
+
+/// Remove the directories left by fuzz processes that no longer run. Only where `/proc` says which processes do (Linux); a directory of a process that
+/// is alive (another fuzz job beside this one) is not touched.
+fn sweep(base: &std::path::Path) {
+    let proc = std::path::Path::new("/proc");
+    if !proc.join("self").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PREFIX))
+            .and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && !proc.join(pid.to_string()).exists()
+        {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn path(name: &str) -> PathBuf {

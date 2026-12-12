@@ -7,7 +7,7 @@ use runner.nu *
 use ../remotes.nu [REMOTES targets git_args]
 use ../tools.nu [TOOLS TARGETS missing install_args]
 use ../gitea_run.nu [dispatch_url]
-use ../ci/fuzz_all.nu [fuzz_args toolchains FALLBACK_DAYS]
+use ../ci/fuzz_all.nu [fuzz_args toolchains secs_for FALLBACK_DAYS WEIGHTS]
 use ../test_redis.nu [run_args url_of test_args CONTAINER]
 use ../interop_kotlin.nu [plan]
 
@@ -77,6 +77,19 @@ def "test gitea_run: dispatch url" [] {
 def "test fuzz_all: the chosen toolchain with a time limit" [] {
     assert equal (fuzz_args nightly parse 30) [+nightly fuzz run parse -- -max_total_time=30]
     assert equal (fuzz_args nightly-2026-10-25 parse 30) [+nightly-2026-10-25 fuzz run parse -- -max_total_time=30]
+}
+
+def "test fuzz_all: a slow target gets a multiple of the time, the others the time asked for" [] {
+    assert equal (secs_for parse 60) 60
+    assert equal (secs_for seal_resume 60) (60 * $WEIGHTS.seal_resume)
+    assert ($WEIGHTS | values | all {|w| $w > 1 }) "a weight of 1 or less is not a weight"
+}
+
+def "test fuzz_all: every weighted target exists" [] {
+    let targets = (open ($env.FILE_PWD | path join ".." ".." "fuzz" "Cargo.toml") | get bin | get name)
+    for t in ($WEIGHTS | columns) {
+        assert ($t in $targets) $"($t) has a weight and is not a fuzz target"
+    }
 }
 
 def "test fuzz_all: latest nightly first then dated fallbacks" [] {

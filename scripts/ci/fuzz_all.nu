@@ -10,11 +10,22 @@
 # run falls back to an older nightly (FALLBACK_DAYS ago) and says so. A crash
 # while fuzzing still fails the run.
 #
+# A target that runs few inputs a second gets a multiple of the time (WEIGHTS).
+#
 # Usage: nu scripts/ci/fuzz_all.nu [--secs 60]
 # ──────────────────────────────────────────────────────────────────────────────
 
 # How many days back the fallback nightlies are.
 export const FALLBACK_DAYS = [7 14]
+
+# How many times the time of an ordinary target a slow one gets. seal_resume
+# builds two channels with ML-KEM keys for every input (some 50 inputs a second).
+export const WEIGHTS = {seal_resume: 4}
+
+# The seconds a target is fuzzed for: `secs`, times its weight if it has one.
+export def secs_for [target: string, secs: int] {
+    $secs * ($WEIGHTS | get --optional $target | default 1)
+}
 
 # The toolchains to try, newest first: nightly, then nightly-YYYY-MM-DD fallbacks.
 export def toolchains [today: datetime] {
@@ -46,7 +57,8 @@ def main [--secs: int = 60] {
     let targets = ^cargo $"+($tc)" fuzz list | lines | where {|l| $l | is-not-empty }
     if ($targets | is-empty) { print -e "no fuzz targets"; exit 1 }
     for t in $targets {
-        print -e $"(ansi cyan)▶(ansi reset) ($t) for ($secs)s on ($tc)"
-        ^cargo ...(fuzz_args $tc $t $secs)
+        let s = secs_for $t $secs
+        print -e $"(ansi cyan)▶(ansi reset) ($t) for ($s)s on ($tc)"
+        ^cargo ...(fuzz_args $tc $t $s)
     }
 }
