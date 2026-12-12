@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Church</title>
+  <desc id="desc">A luminous lambda set into a mosaic of violet, blue, teal, and amber stained glass.</desc>
+  <defs>
+    <path id="arch" d="M64 5C47 18 21 39 21 65v42a15 15 0 0 0 15 15h56a15 15 0 0 0 15-15V65C107 39 81 18 64 5Z"/>
+    <clipPath id="window"><use href="#arch"/></clipPath>
+    <radialGradient id="radiance" gradientUnits="userSpaceOnUse" cx="64" cy="26" r="64">
+      <stop stop-color="#FFF3CA" stop-opacity=".9"/>
+      <stop offset=".38" stop-color="#FFD7AE" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#FFD7AE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#F9AB68" stop-opacity=".29"/>
+      <stop offset=".58" stop-color="#F9AB68" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#F9AB68" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="64" cy="29" rx="62" ry="29" fill="url(#halo)"/>
+  <use href="#arch" fill="#372A68"/>
+  <g clip-path="url(#window)" stroke="#20183C" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M64 1 80 28 63 45 44 31Z" fill="#F3AE69"/>
+    <path d="M64 1 44 31 14 52 22 10Z" fill="#7D6AC4"/>
+    <path d="M64 1 80 28 115 56 104 8Z" fill="#AB77BD"/>
+    <path d="M44 31 63 45 37 66 14 52Z" fill="#9B7BD4"/>
+    <path d="M80 28 115 56 88 66 63 45Z" fill="#7566C4"/>
+    <path d="M14 52 37 66 43 91 15 109Z" fill="#4D87AE"/>
+    <path d="M37 66 63 45 67 77 43 91Z" fill="#493883"/>
+    <path d="M63 45 88 66 67 77Z" fill="#513A8A"/>
+    <path d="M88 66 115 56 114 99 91 89Z" fill="#567BB3"/>
+    <path d="M67 77 88 66 91 89 71 109Z" fill="#5E4E9D"/>
+    <path d="M43 91 67 77 71 109 47 128Z" fill="#5952A0"/>
+    <path d="M15 109 43 91 47 128 17 128Z" fill="#478F9B"/>
+    <path d="M47 128 71 109 95 127Z" fill="#9672B7"/>
+    <path d="M71 109 91 89 114 99 113 129 95 127Z" fill="#438B98"/>
+  </g>
+  <g clip-path="url(#window)" fill="url(#radiance)">
+    <path d="M64 9 79 28 63 44 45 31Z"/>
+    <path d="M64 23 33 64 26 82Z" opacity=".65"/>
+    <path d="M64 23 102 65 104 83Z" opacity=".55"/>
+    <path d="M64 23 50 88 66 112Z" opacity=".45"/>
+  </g>
+  <use href="#arch" fill="none" stroke="#21183D" stroke-width="6"/>
+  <use href="#arch" fill="none" stroke="#AE96DB" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M43 97 63 65m-13-19 13 19 23 32" stroke="#30204F" stroke-width="16"/>
+    <path d="M63 65 43 97" stroke="#D3C1FF" stroke-width="9"/>
+    <path d="M50 46 63 65 86 97" stroke="#FFF1D8" stroke-width="9"/>
+  </g>
+</svg>
