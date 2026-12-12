@@ -2,6 +2,7 @@
 /dist/
 /RELEASE_NOTES.md
 /fuzz/target/
+/checks/seal-iroh/target/
 /fuzz/corpus/
 /fuzz/artifacts/
 .DS_Store
