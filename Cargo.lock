@@ -676,6 +676,7 @@ dependencies = [
  "hashbrown",
  "loom",
  "proptest",
+ "smallvec",
  "spin",
  "tokio",
 ]

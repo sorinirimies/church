@@ -60,7 +60,7 @@ cheap however big the map gets); adding or removing a key copies its bucket's li
 
 ## Waiting with a limit, and seeing the cost
 
-`atomically_timeout(timer, f)` (async: any future is the timer) and `atomically_timeout_blocking(limit, f)` give up with `None` when a retry waits too long. A `Site` counts attempts, commits, conflicts, waits and runs alone for the transactions it runs, so you can see whether STM is the bottleneck. `cargo bench -p church-stm --bench uncontended` measures a transaction against a `Mutex`: about 36 ns to read one variable against 4 ns.
+`atomically_timeout(timer, f)` (async: any future is the timer) and `atomically_timeout_blocking(limit, f)` give up with `None` when a retry waits too long. A `Site` counts attempts, commits, conflicts, waits and runs alone for the transactions it runs, so you can see whether STM is the bottleneck. `cargo bench -p church-stm --bench uncontended` measures a transaction against a `Mutex` (machine busy, so ranges): reading one variable 27 to 31 ns against 4 ns, adding to one 64 to 76 ns against 4 ns, moving between two 130 to 145 ns against 8 ns. `modify_atomic`, `swap_atomic` and `write_atomic` skip the logs. `cargo bench -p church-stm --bench disjoint` shows what threads that share no variable still pay for: the clock.
 
 ## Without the standard library
 
