@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 # One version for every crate; `just bump X.Y.Z` edits it (and EXTRA_MANIFESTS).
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT OR Apache-2.0"
@@ -44,11 +44,11 @@ futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Shared dependency versions live here; crates use `dep = { workspace = true }`.
 # Without their default features: each member says what it needs (so a crate can take them without std or tokio).
-church-stm = { path = "crates/church-stm", version = "0.8.0", default-features = false }
-church-clock = { path = "crates/church-clock", version = "0.8.0", default-features = false }
-church-schedule = { path = "crates/church-schedule", version = "0.8.0", default-features = false }
-church-seal = { path = "crates/church-seal", version = "0.8.0" }
-church-actor = { path = "crates/church-actor", version = "0.8.0" }
+church-stm = { path = "crates/church-stm", version = "0.9.0", default-features = false }
+church-clock = { path = "crates/church-clock", version = "0.9.0", default-features = false }
+church-schedule = { path = "crates/church-schedule", version = "0.9.0", default-features = false }
+church-seal = { path = "crates/church-seal", version = "0.9.0" }
+church-actor = { path = "crates/church-actor", version = "0.9.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

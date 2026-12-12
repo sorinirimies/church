@@ -4,6 +4,23 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.9.0](https://github.com/sorinirimies/church/compare/v0.8.0...v0.9.0) — 2026-12-12
+
+### 🐛 Bug fixes
+
+- **saga:** Require completed steps to be compensated ([`31e402f`](https://github.com/sorinirimies/church/commit/31e402ff8dd97f637342befc62f4562ebe1c1719))
+- Separate sealed channel directions and refresh resumption keys ([`d7f717a`](https://github.com/sorinirimies/church/commit/d7f717aac9b399941ac76bf785450bb8669c165f))
+- Harden sealed handshakes and persisted session state ([`1973dc8`](https://github.com/sorinirimies/church/commit/1973dc88926e1fcaef3519ebf77b7374b7cf3d0f))
+- Harden actor delivery and durable saga recovery ([`a92bccc`](https://github.com/sorinirimies/church/commit/a92bccc975030786979e07b1a72ebb31ef32aa5d))
+
+### 📚 Documentation
+
+- Roadmap and READMEs for 0.8.0 (0.7 list marked, integration tests, mutation testing, spec, MSRV, vet, Deadlines in the schedule README) ([`d5947c1`](https://github.com/sorinirimies/church/commit/d5947c116904caf2c8133046853621e619d1dd2c))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-12 ([`bd2e8db`](https://github.com/sorinirimies/church/commit/bd2e8dbbaceffa8576b22d74b1b3b5a49079d9f4))
+
 ## [0.8.0](https://github.com/sorinirimies/church/compare/v0.7.0...v0.8.0) — 2026-12-11
 
 ### ✨ Features
