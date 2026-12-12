@@ -40,7 +40,7 @@ Each crate stands alone: take one, or all eight.
 | State that is owned by one task and talked to by messages | `church-actor`: `spawn`, `ask` | 0.12 µs a message; a crash restarts the actor by a `RestartPolicy`, and a `Group` can restart or stop its members together |
 | Messages between machines that must arrive once and in order, over MQTT or UDP | `church-actor`: `Node`, `UdpTransport`, `MqttTransport` | delivery is at-least-once, so make handlers idempotent; 6 µs on an in-memory network |
 | A node must know that another is there | `Node::monitor` | a cut network looks the same as a crash |
-| The same, and the traffic must be secret and authentic | `church-seal` under it (`Sealed`) | handshake 0.7 ms and about 9 kB per pair; 49 bytes a frame; no cryptographer has read it |
+| The same, and the traffic must be secret and authentic | `church-seal` under it (`Sealed`) | hybrid X25519 + ML-KEM-768 handshake; 49 bytes overhead per data frame; not independently audited |
 | A peer is open to strangers | `Settings::exposed()`, `max_hellos_per_window`, `silent_rekey_ms`, `expose_if` | the budget is spent only by genuine hellos; the preset answers nothing it does not know |
 | A call may be slow, overloaded or down | `church-resilience`: breaker, bulkhead, limiters, retry, hedge | one call through a policy is 0.1 to 0.5 µs; a chain of four is 1.1 µs |
 | Something must be tried again | `church-schedule` | `Schedule` is a value: exponential, jitter (symmetric, full, equal, decorrelated), caps |
@@ -111,7 +111,11 @@ Every no_std crate is built for a RISC-V and an ARM microcontroller in the quali
 for a chip without atomics, and the no_std builds of church-stm, church-seal and church-resilience run their own tests on the host. They have not
 been run on hardware yet.
 
-### Compatibility
+### Upgrading sealed peers to 0.9
+
+Upgrade both ends together. The key schedule and resumption frames changed; establish fresh sessions instead of restoring older roots. For opt-in resumption, use one protected checkpoint for replay counters and roots. See the [seal README](crates/church-seal/README.md).
+
+## Compatibility
 
 - **Default features never lose anything.** A minor release may add a feature, or move something behind one that is on by default.
 - **`default-features = false` can mean less over time.** church-stm (0.7) and church-resilience (0.8) became `no_std` without their defaults; if you

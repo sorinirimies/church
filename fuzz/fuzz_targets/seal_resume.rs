@@ -34,6 +34,7 @@ fn talk(
     b: &mut Channel,
     mut frames: Vec<Vec<u8>>,
     mut to_b: bool,
+    now_ms: u64,
 ) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     for _ in 0..16 {
@@ -43,9 +44,9 @@ fn talk(
         let mut next = Vec::new();
         for f in frames {
             let opened = if to_b {
-                b.open("a", &f, 0)
+                b.open("a", &f, now_ms)
             } else {
-                a.open("b", &f, 0)
+                a.open("b", &f, now_ms)
             };
             got.extend(opened.message);
             next.extend(opened.reply);
@@ -62,9 +63,19 @@ fn saved() -> &'static (Vec<u8>, Vec<u8>) {
     SAVED.get_or_init(|| {
         let (mut a, mut b) = pair();
         let first = a.seal("b", b"one").frames;
-        talk(&mut a, &mut b, first, true);
-        let back = b.seal("a", b"two").frames;
-        talk(&mut a, &mut b, back, false);
+        assert!(talk(&mut a, &mut b, first, true, 0).is_empty());
+        let forward = a.seal("b", b"one");
+        assert!(forward.sealed);
+        assert_eq!(
+            talk(&mut a, &mut b, forward.frames, true, 0),
+            [b"one".to_vec()]
+        );
+        let back = b.seal("a", b"two");
+        assert!(back.sealed);
+        assert_eq!(
+            talk(&mut a, &mut b, back.frames, false, 0),
+            [b"two".to_vec()]
+        );
         (a.export_sessions(), b.export_sessions())
     })
 }
@@ -97,15 +108,17 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     // after all that, the genuine peers still reach each other
-    let mut got = talk(&mut a, &mut b, first.frames, true);
-    let mut sealed = first.sealed;
-    for _ in 0..3 {
-        if sealed {
+    let mut got = talk(&mut a, &mut b, first.frames, true, 0);
+    // Retry after the protocol's reply cooldown and budget window, not in the same instant.
+    let settings = settings();
+    let tick = settings.hello_again_ms.max(settings.hello_window_ms).max(1);
+    for attempt in 1..=u64::from(settings.resume_attempts) + 3 {
+        if got.iter().any(|m| m == b"after") {
             break;
         }
-        let sealing = a.seal("b", b"after");
-        got.extend(talk(&mut a, &mut b, sealing.frames, true));
-        sealed = sealing.sealed;
+        let now_ms = attempt * tick;
+        let sealing = a.seal_at("b", b"after", now_ms);
+        got.extend(talk(&mut a, &mut b, sealing.frames, true, now_ms));
     }
     assert!(
         got.iter().any(|m| m == b"after"),

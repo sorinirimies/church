@@ -1,7 +1,6 @@
 # Roadmap
 
-Church 0.8.0 is released (eight crates). What could be added next, from Noren's review of 0.6.0 and our own notes, sorted by what it unlocks. Each item is a mechanism with the policy left
-to the caller. Nothing here is promised; the order is the proposal.
+Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships eight crates. This page records open work and earlier milestones; shipped behavior is documented in the crate READMEs.
 
 ## 1. Small, closes real gaps (the 0.7 list; what is struck through shipped in 0.7 or 0.8, the rest is still open)
 
@@ -37,7 +36,7 @@ to the caller. Nothing here is promised; the order is the proposal.
 | Item | Note |
 |---|---|
 | ~~**A written church-seal specification with test vectors**~~ done (`docs/church-seal-spec.md` and `crates/church-seal/tests/vectors.json`; what is still missing is a review by a cryptographer, a formal model, and a second implementation to check it against) | The precondition for the data plane, for an audit, and for a Kotlin or Swift peer. Highest value of everything here, but it is writing, not code |
-| ~~Session resumption for church-seal (export, import, skip the 9 kB handshake)~~ done (`Settings::resume`, `export_sessions` / `import_sessions`, `Sealed::with_session_store`; spec section 6A) | Phones and microcontrollers. Needs care: exported state is a key |
+| ~~Session resumption for church-seal (export, import, skip the 9 kB handshake)~~ done (`Settings::resume`, `export_sessions` / `import_sessions`, `Sealed::with_checkpoint_store`; spec section 6A) | Phones and microcontrollers. Needs care: exported state is a key |
 | ~~Automatic rekey when sealed frames go unanswered (`Sealed` or `Node`)~~ done (`Settings::silent_rekey_ms`, `Channel::seal_at` / `wants_rekey` / `rekey_at`; `Sealed` does it itself; on in `Settings::exposed()` at 10 s) | seal / actor | An exposed peer (`Settings::exposed()`) does not answer frames under unknown keys, so a peer that holds keys the other side dropped (after a storm of its own rekeys, or a restart of the other side) retries into silence until someone calls `rekey`. Found by `church-integration/tests/hello_flood_udp.rs`, which does the rekey by hand |
 | Post-quantum hello authentication without a pre-shared key | A KEM-based tag costs a round trip or a larger hello; design first. Analysed in the spec (section 6A): what a holder of the classical key can and cannot do is tested; the KEM-based tag itself is **not built**: it needs a protocol decision, not code |
 | ~~Persisted receiver de-duplication in church-actor~~ done (`DedupeStore`, `FileDedupeStore`, `NodeConfig::dedupe_store`) | Narrows "make handlers idempotent"; cannot remove it (handing over and recording are two steps) |
@@ -59,7 +58,8 @@ to the caller. Nothing here is promised; the order is the proposal.
 
 - Durable replay rejects duplicate step names and incompatible event histories before effects. An uncertain forward log write pauses without rollback and reports completed effects; restore the log and reconcile before resuming.
 - The delivery driver cannot drain ACKs from a pending dedupe save. Resends below one millisecond take one tick; the end of the clock cannot requeue a due timer forever. These paths have direct regression tests, including the `Node` driver running concurrently with a paused save.
-- Independent review of `church-seal` is still open. The spec records what to hand to the reviewer and what the vectors do not establish.
+- `church-seal` 0.9 adds atomic checkpoints, identity-bound roots, directional authentication keys, fresh resumption inputs from both peers, and a per-direction message cap. Upgrade peers together and establish fresh sessions. The resumption fuzz harness checks both directions before restart and advances time between retries.
+- Open: time-based key and root expiry, a formal protocol model, independent interoperability vectors, and independent cryptographic review. See the [verification plan](church-seal-v3.md).
 
 ## Not planned
 

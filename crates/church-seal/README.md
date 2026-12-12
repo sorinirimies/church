@@ -105,7 +105,7 @@ A peer that restarts forgets which hellos it has seen and which keys it held. Tw
 
 - `Sealed::with_store` keeps the hello numbers, so a replayed hello is still refused after a restart.
 - `Settings { resume: true, .. }` with `Sealed::with_checkpoint_store` commits replay counters and secret roots together before sending dependent output. Resumption uses a 49-byte request and a 65-byte answer instead of the 9 kB handshake. Use an authenticated, confidential store with trusted freshness; a plaintext file and checksum are not rollback protection. After an uncertain restart, skip resumption and run the full handshake.
-- `CSR2` binds stored roots to both identities and the PSK. Old `CSR1` roots are refused and must be replaced by a fresh handshake. Peers must upgrade together: the current handshake uses directional header and confirmation keys, and resumption now carries both peers' fresh nonces. Root records from earlier schedules are not used. Section 6A of [the spec](../../docs/church-seal-spec.md) describes resumption and its limits.
+- `CSR2` binds stored roots to both identities and the PSK. Upgrade peers together from 0.8 and establish fresh sessions. The 0.9 key schedule uses directional header and confirmation keys, and resumption authenticates fresh nonces from both peers. Legacy `CSR1` records and roots from earlier key schedules cannot resume. Keep trust provisioning separate from saved roots. Section 6A of [the spec](../../docs/church-seal-spec.md) describes resumption and its limits.
 
 `Identity::derive(label)` gives separate identities for separate protocols from one stored secret.
 
