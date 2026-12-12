@@ -4,7 +4,7 @@
 //! The order is **record, then acknowledge**: after a frame is taken, [`Node`](crate::Node) saves the changed memory *before* the acknowledgement is sent. A crash after the
 //! acknowledgement therefore finds the message recorded. A crash between the actor getting the message and the record being saved still delivers it twice (the sender
 //! got no acknowledgement and sends again): this **narrows** the duplicates to that moment, it cannot remove them (handing over and recording are two steps), so handlers
-//! stay idempotent.
+//! stay idempotent. If the save returns an error, the node counts it and acknowledges anyway; a crash can then lose the receiver's memory even after the ACK.
 //!
 //! It costs a save per changed frame: a file with a flush each. Use it where messages are few and each matters; the memory is bounded by `dedupe_window` and
 //! `max_senders`, and a save writes all of it.

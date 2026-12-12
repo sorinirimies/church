@@ -96,7 +96,8 @@ on; the next life of the node sends what is left.
 - `Failover` joins two transports: the second carries the frames while the first fails, and the first is tried again after a sticky time.
 - `Versioned` writes the current version of a message and reads older ones.
 - `Asker::ask_by(question, deadline)` carries what is left of the budget to the other node; `Reply::remaining()` shows it, and an expired question gets `RemoteAskError::Expired`.
-- `NodeConfig::dedupe_store` keeps the receiver's memory of what it has handled across a restart (`FileDedupeStore`). Handlers should still be idempotent: handing over and recording are two steps.
+- `NodeConfig::dedupe_store` keeps the receiver's memory of what it has handled across a restart (`FileDedupeStore`). The node holds ACKs until the save returns, without blocking unrelated sends in the delivery driver. A failed save is counted and the ACK still goes out. Handlers should still be idempotent: handing over and recording are two steps.
+- Resend delays below 1 ms are treated as one tick of the delivery clock, so even a zero-delay schedule cannot keep a single poll busy forever.
 - `NodeId::from_fingerprint` makes a name nobody else can choose from a public identity's fingerprint.
 
 ## Limits and trust

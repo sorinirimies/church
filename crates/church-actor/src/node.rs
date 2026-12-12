@@ -16,7 +16,7 @@
 //! makes two nodes agree.
 
 use crate::actor::{Addr, Reply, SendError};
-use crate::delivery::{Core, CoreConfig, Event, Inbox, Verdict};
+use crate::delivery::{Core, CoreConfig, Event, Inbox, Transmit, Verdict};
 use crate::journal::{Entry, Journal};
 use crate::transport::Transport;
 use crate::wire::{Codec, CodecError, NodeId};
@@ -278,6 +278,8 @@ struct Inner<T> {
     transport: T,
     config: NodeConfig,
     shared: Mutex<Shared>,
+    /// Serializes persisted receive batches, even if `start` was called more than once.
+    dedupe_write: tokio::sync::Mutex<()>,
     /// Time zero of the core's clock: the node's `now_ms` is the milliseconds since it, on tokio's clock (so a test that pauses time moves the node too).
     start: tokio::time::Instant,
     /// Wakes the driver when a deadline earlier than the one it sleeps to was set.
@@ -384,6 +386,7 @@ impl<T: Transport> Node<T> {
                     core,
                     driver: false,
                 }),
+                dedupe_write: tokio::sync::Mutex::new(()),
                 start: tokio::time::Instant::now(),
                 wake: Notify::new(),
                 pending: Mutex::new(HashMap::new()),
@@ -765,7 +768,11 @@ impl<T: Transport> Node<T> {
         for event in events {
             self.ended(event);
         }
-        for t in transmits {
+        self.transmit(transmits).await;
+    }
+
+    async fn transmit(&self, frames: impl IntoIterator<Item = Transmit>) {
+        for t in frames {
             if self.inner.transport.send(&t.to, t.bytes).await.is_err() {
                 bump(&self.inner.counters.transport_errors);
             }
@@ -868,26 +875,31 @@ impl<T: Transport> Node<T> {
     }
 
     async fn on_frame(&self, from: &NodeId, bytes: &[u8]) {
-        let remembered = {
-            // frames are handled one at a time (by the receiving task), and the core's handlers run inside it: they must not call back into the node's sending
-            let mut shared = locked(&self.inner.shared);
-            shared
+        let mut inbox = RouteInbox { node: self };
+        // Core handlers run under the core lock: they must not call back into the node's sending.
+        if let Some(store) = &self.inner.config.dedupe_store {
+            let writer = self.inner.dedupe_write.lock().await;
+            let (acks, remembered) = {
+                let mut shared = locked(&self.inner.shared);
+                let acks = shared
+                    .core
+                    .on_frame_deferred(self.now_ms(), from, bytes, &mut inbox);
+                (acks, shared.core.take_dedupe_if_changed())
+            };
+            // ACKs stay local while the store writes; the driver can still transmit unrelated data.
+            // If the save fails, count it and acknowledge anyway (duplicates remain possible after restart).
+            if let Some(bytes) = remembered
+                && store.save(&bytes).is_err()
+            {
+                bump(&self.inner.counters.dedupe_errors);
+            }
+            drop(writer);
+            self.transmit(acks).await;
+        } else {
+            locked(&self.inner.shared)
                 .core
-                .on_frame(self.now_ms(), from, bytes, &mut RouteInbox { node: self });
-            self.inner
-                .config
-                .dedupe_store
-                .as_ref()
-                .and_then(|_| shared.core.take_dedupe_if_changed())
-        };
-        // record, then acknowledge: what changed is saved before the acknowledgements that are in the core go on the wire (in the flush below). A save that fails is
-        // counted and the acknowledgements go anyway: a duplicate after a restart is the worse case, not a message that is never acknowledged.
-        if let (Some(store), Some(bytes)) = (&self.inner.config.dedupe_store, remembered)
-            && store.save(&bytes).is_err()
-        {
-            bump(&self.inner.counters.dedupe_errors);
+                .on_frame(self.now_ms(), from, bytes, &mut inbox);
         }
-        // acknowledgements for what arrived, and the outcome of what was acknowledged
         self.flush().await;
     }
 

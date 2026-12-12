@@ -26,7 +26,9 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 
 **Look before you run:** `saga.plan()` lists the steps (their names, a description you gave with `describe`, and whether each can be undone) without running anything, so a person can confirm it first.
 
-**Survive a crash:** `DurableSaga` writes each step's output to a `SagaLog` (`MemoryLog`, or `FileSagaLog` in a file with a checksum per record). A run cut off by a crash is resumed by the next life: steps in the log are read back and not run again, a failure that was written is undone from where it stopped, and a log that does not fit the saga is refused. Make actions and compensations idempotent by the run's name: a step that was running when the process died runs again.
+**Survive a crash:** `DurableSaga` writes each step's output to a `SagaLog` (`MemoryLog`, or `FileSagaLog` in a file with a checksum per record). A run cut off by a crash is resumed by the next life: steps in the log are read back and not run again, a failure that was written is undone from where it stopped, and a log that does not fit the saga is refused. Give each step a unique name, and run only one executor per run name. Make actions and compensations idempotent by the run's name: a step that was running when the process died runs again.
+
+**Uncertain write:** if the log cannot confirm a forward step's outcome, the saga returns `DurableError::Log` without rolling back. A completed action can still be applied and is listed in `Outcome::completed`. Restore the log, reconcile effects if needed, and rebuild the same run to resume. Do not assume an error means the record was never written.
 
 **Flaky steps, hung steps:** the crate is `no_std` and has no timer, so the waiting is given. `retried(schedule, sleep, || attempt)` (feature `retry`, on with `std`; it needs `church-schedule`, which needs atomics) calls an operation again after each delay of a `church-schedule` `Schedule` (the last error is returned), and `bounded(timer, step)` gives up on a step when the timer you pass finishes first. Wrap an undo that fails now and then in `retried`, and a call that may hang in `bounded`.
 

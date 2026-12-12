@@ -353,6 +353,75 @@ async fn the_memory_is_saved_before_the_acknowledgement_goes_out() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_driver_keeps_sending_but_cannot_take_an_ack_from_a_pending_save() {
+    struct PausedStore {
+        entered: tokio::sync::Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DedupeStore for PausedStore {
+        fn load(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn save(&self, _: &[u8]) -> Result<(), String> {
+            self.entered.notify_one();
+            self.release
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    let net = MemoryNetwork::new();
+    let (release, wait) = std::sync::mpsc::channel();
+    let store = Arc::new(PausedStore {
+        entered: tokio::sync::Notify::new(),
+        release: Mutex::new(wait),
+    });
+    let a = net.endpoint(&id("a"));
+    let b = node(&net, "b", Some(store.clone()), None);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 8);
+    b.expose("sink", &actor.addr(), number());
+    let _hb = b.start();
+    a.send(&id("b"), data(1, 1, 1, 7))
+        .await
+        .expect("incoming message");
+    let bound = Duration::from_secs(2);
+    tokio::time::timeout(bound, store.entered.notified())
+        .await
+        .expect("save started");
+
+    b.remote(&id("a"), "sink", number())
+        .send(&8)
+        .await
+        .expect("post outbound data");
+    let (_, frame) = tokio::time::timeout(bound, a.receive())
+        .await
+        .expect("driver still working")
+        .expect("receive")
+        .expect("frame");
+    assert_eq!(
+        Frame::decode(&frame).expect("valid frame").kind,
+        church_actor::Kind::Data
+    );
+
+    release.send(()).expect("allow save to finish");
+    tokio::time::timeout(bound, async {
+        loop {
+            let (_, frame) = a.receive().await.expect("receive").expect("frame");
+            if Frame::decode(&frame).expect("valid frame").kind == church_actor::Kind::Ack {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ack after save");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_store_that_cannot_be_read_holds_damage_or_cannot_be_written_is_counted_and_the_node_goes_on()
  {

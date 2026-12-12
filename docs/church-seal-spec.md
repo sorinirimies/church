@@ -270,6 +270,8 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 - **Identity compromise.** A stolen identity secret lets the thief be that peer from then on, and read what it recorded **if** it also has the session's one-time secrets (it does not, after the keys are in use: that is the forward secrecy). There is no revocation beyond not trusting the identity any more.
 - **Replay of data** is refused by the chain (a number is used once) and by the hello numbers; a **replay across restarts** of a peer that did not keep its highest taken hello number is possible for one hello (the reference stores `hellos_seen_from` and gives it back with `remember_hellos_from`).
 
+**Independent review checklist.** Review the handshake and resumption state machines against the security claims in this section, including state after restart or failed persistence. Check implementation conformance against the wire specification and `crates/church-seal/tests/vectors.json`. Record scope, revision, assumptions, findings, and unresolved questions before describing any part as independently reviewed. The vectors are conformance checks, not evidence of cryptographic security.
+
 ## 10. Versions
 
 This is **version 2** (it is in the salts and labels: `church-seal v2`). A change to any byte on the wire or to any derivation is a **new version**, a minor release of the crate at least, and a change to this document and to the vectors.

@@ -55,6 +55,12 @@ to the caller. Nothing here is promised; the order is the proposal.
 - `DurableSaga` with `SagaLog` / `FileSagaLog`, journal group commit, `church-sim`, `cargo vet` (non-blocking), `#[non_exhaustive]` on `RemoteAskError`, `NodeStats`, `PeerState`, `Event`, `Exit`, `Crash` (0.8).
 - `church-clock` (the one `Clock`), `Deadlines` in church-schedule, the sans-io delivery core, monitors, actor timers and restart policies, `expose_if` / `expose_ask_if`, `DurableMap`, `UdpTransport` and `Segmented`, `Saga::plan` (0.8).
 
+## Recovery review follow-up
+
+- Durable replay rejects duplicate step names and incompatible event histories before effects. An uncertain forward log write pauses without rollback and reports completed effects; restore the log and reconcile before resuming.
+- The delivery driver cannot drain ACKs from a pending dedupe save. Resends below one millisecond take one tick; the end of the clock cannot requeue a due timer forever. These paths have direct regression tests, including the `Node` driver running concurrently with a paused save.
+- Independent review of `church-seal` is still open. The spec records what to hand to the reviewer and what the vectors do not establish.
+
 ## Not planned
 
 - `no_std` for church-actor: its delivery is a state machine now (`delivery::Core`), but `Node`, actors and timers are tokio; the core could move to a `no_std` crate when someone needs it.

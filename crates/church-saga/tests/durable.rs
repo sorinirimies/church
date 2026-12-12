@@ -352,7 +352,7 @@ async fn an_output_that_does_not_decode_is_corrupt_and_fails_the_saga_instead_of
 }
 
 #[tokio::test]
-async fn a_log_that_cannot_be_written_fails_the_step_and_the_saga_undoes_what_it_did() {
+async fn an_unconfirmed_done_write_stops_without_claiming_the_action_was_undone() {
     struct Full;
     impl SagaLog for Full {
         fn append(&self, _: &str, _: &LogEvent) -> Result<(), String> {
@@ -370,8 +370,10 @@ async fn a_log_that_cannot_be_written_fails_the_step_and_the_saga_undoes_what_it
         ("reserve", &DurableError::Log("disk full".into()))
     );
     assert_eq!(failure.error.to_string(), "the saga log failed: disk full");
-    // the action ran (it could not be written down), and so its compensation ran: but that cannot be written either
     assert_eq!(seen(&p), ["reserve"]);
+    assert_eq!(outcome.completed, ["reserve"]);
+    assert!(outcome.compensated.is_empty());
+    assert!(!outcome.fully_compensated());
     // a log that cannot be read is an error at the start
     struct Unreadable;
     impl SagaLog for Unreadable {
@@ -393,6 +395,161 @@ async fn a_log_that_cannot_be_written_fails_the_step_and_the_saga_undoes_what_it
         r.expect_err("unreadable"),
         ResumeError::Log("no such device".into())
     );
+}
+
+#[tokio::test]
+async fn replay_rejects_failed_step_drift_and_invalid_event_sequences_before_running_any_effect() {
+    let done = || LogEvent::Done {
+        step: "reserve".into(),
+        output: 2u32.to_bytes(),
+    };
+    let failed = |step: &str| LogEvent::Failed {
+        step: step.into(),
+        message: "declined".into(),
+    };
+    let undone = |step: &str| LogEvent::Compensated { step: step.into() };
+    for history in [
+        vec![done(), failed("old_charge"), undone("reserve")],
+        vec![done(), failed("ship")],
+        vec![done(), undone("reserve")],
+        vec![done(), failed("charge"), undone("ship")],
+        vec![
+            done(),
+            failed("charge"),
+            undone("reserve"),
+            undone("reserve"),
+        ],
+        vec![failed("reserve"), done()],
+        vec![done(), failed("charge"), failed("charge")],
+    ] {
+        let log = Arc::new(MemoryLog::new());
+        for event in &history {
+            log.append("o", event).expect("written");
+        }
+        let p = plan(None);
+        assert!(
+            matches!(
+                saga("o", log, &p).run(1).await,
+                Err(ResumeError::Mismatch { .. })
+            ),
+            "{history:?}"
+        );
+        assert!(seen(&p).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn replay_accepts_compensations_recorded_out_of_order_after_a_retry() {
+    let log = Arc::new(MemoryLog::new());
+    for event in [
+        LogEvent::Done {
+            step: "reserve".into(),
+            output: 2u32.to_bytes(),
+        },
+        LogEvent::Done {
+            step: "charge".into(),
+            output: 20u32.to_bytes(),
+        },
+        LogEvent::Failed {
+            step: "ship".into(),
+            message: "no stock".into(),
+        },
+        // Charge failed to compensate on the first attempt and was recorded on a later retry.
+        LogEvent::Compensated {
+            step: "reserve".into(),
+        },
+        LogEvent::Compensated {
+            step: "charge".into(),
+        },
+    ] {
+        log.append("o", &event).expect("written");
+    }
+    let p = plan(None);
+    let outcome = saga("o", log, &p).run(1).await.expect("valid history");
+    assert!(outcome.fully_compensated());
+    assert!(seen(&p).is_empty());
+}
+
+#[tokio::test]
+async fn duplicate_step_names_are_rejected_even_for_a_new_run() {
+    let saga = DurableSaga::start(
+        "o",
+        Arc::new(MemoryLog::new()),
+        "same",
+        |_: u32| async { panic!("must not run") },
+        |_: u32| async { Ok(()) },
+    )
+    .expect("read log")
+    .then(
+        "same",
+        |n| async move { Ok::<_, String>(n) },
+        |_| async { Ok(()) },
+    );
+    assert!(matches!(
+        saga.run(1).await,
+        Err(ResumeError::Mismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_uncertain_forward_write_does_not_undo_predecessors_and_resume_uses_the_log() {
+    struct Interrupted {
+        inner: MemoryLog,
+        keep_record: bool,
+        lose_confirmation: std::sync::atomic::AtomicBool,
+    }
+
+    impl SagaLog for Interrupted {
+        fn read(&self, run: &str) -> Result<Vec<LogEvent>, String> {
+            self.inner.read(run)
+        }
+
+        fn append(&self, run: &str, event: &LogEvent) -> Result<(), String> {
+            if matches!(event, LogEvent::Done { step, .. } | LogEvent::Failed { step, .. } if step == "charge")
+                && self.lose_confirmation.swap(false, Ordering::Relaxed)
+            {
+                if self.keep_record {
+                    self.inner.append(run, event)?;
+                }
+                return Err("write outcome unknown".into());
+            }
+            self.inner.append(run, event)
+        }
+    }
+
+    for keep_record in [false, true] {
+        for fail_at in [None, Some("charge")] {
+            let log: Arc<dyn SagaLog> = Arc::new(Interrupted {
+                inner: MemoryLog::new(),
+                keep_record,
+                lose_confirmation: true.into(),
+            });
+            let first = plan(fail_at);
+            let outcome = saga("o", log.clone(), &first).run(1).await.expect("runs");
+            assert!(matches!(
+                outcome.failure().expect("log error").error,
+                DurableError::Log(_)
+            ));
+            assert_eq!(seen(&first), ["reserve", "charge"]);
+            assert!(outcome.compensated.is_empty());
+            assert!(!outcome.fully_compensated());
+
+            let next = plan(fail_at);
+            let resumed = saga("o", log, &next).run(1).await.expect("resumes");
+            assert_eq!(resumed.is_success(), fail_at.is_none());
+            let terminal = if fail_at.is_none() {
+                "ship"
+            } else {
+                "undo reserve"
+            };
+            let calls = seen(&next);
+            if keep_record {
+                assert_eq!(calls, [terminal]);
+            } else {
+                assert_eq!(calls, ["charge", terminal]);
+            }
+        }
+    }
 }
 
 #[test]

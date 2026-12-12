@@ -119,6 +119,33 @@ fn a_message_is_sent_at_once_acknowledged_and_reported_with_its_token() {
 }
 
 #[test]
+fn sub_tick_resends_wait_for_the_next_tick() {
+    for delay in [Duration::ZERO, Duration::from_micros(999)] {
+        let (mut a, _) = pair(Schedule::constant(delay));
+        a.send(0, &id("b"), "sink", vec![1], 0);
+        assert_eq!(a.next_deadline(), Some(1));
+        a.poll(0);
+        assert_eq!(drain(&mut a).len(), 1);
+        a.poll(1);
+        assert_eq!(drain(&mut a).len(), 1);
+        assert_eq!(a.next_deadline(), Some(2));
+    }
+}
+
+#[test]
+fn a_resend_at_the_end_of_the_clock_cannot_reschedule_itself() {
+    let (mut a, _) = pair(Schedule::constant(ms(50)));
+    a.send(u64::MAX - 1, &id("b"), "sink", vec![1], 0);
+    assert_eq!(a.next_deadline(), Some(u64::MAX));
+    a.poll(u64::MAX);
+    assert_eq!(a.next_deadline(), None);
+    assert!(matches!(
+        a.poll_event(),
+        Some(Event::Undelivered { token: 0, .. })
+    ));
+}
+
+#[test]
 fn a_message_not_acknowledged_is_sent_again_on_the_schedule_to_the_millisecond() {
     let (mut a, _) = pair(Schedule::constant(ms(100)).take(3));
     a.send(1_000, &id("b"), "sink", vec![1], 0);

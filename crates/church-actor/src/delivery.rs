@@ -107,7 +107,7 @@ pub enum Event {
 #[derive(Clone)]
 pub struct CoreConfig {
     /// When to send a message again while it is not acknowledged: one delay per resend; when the schedule ends the last resend gets the last delay once more for
-    /// its acknowledgement, then the message is given up on.
+    /// its acknowledgement, then the message is given up on. Delays below one millisecond take one tick.
     pub resend: Schedule<()>,
     /// How many message numbers per sender the receiver remembers beyond the contiguous run.
     pub dedupe_window: usize,
@@ -434,11 +434,13 @@ impl Core {
             (None, None) => None,
         };
         match delay {
-            Some(d) => {
+            Some(d) if now_ms < u64::MAX => {
+                // The clock ticks in milliseconds. Never reinsert a timer due in this same poll.
+                let d = d.max(Duration::from_millis(1));
                 s.last_delay = Some(d);
                 s.timer = Some(self.timers.after(now_ms, d, key.clone()));
             }
-            None => self.give_up(key),
+            _ => self.give_up(key),
         }
     }
 
@@ -618,6 +620,19 @@ impl Core {
     /// The next frame to put on the wire.
     pub fn poll_transmit(&mut self) -> Option<Transmit> {
         self.transmits.pop_front()
+    }
+
+    /// Process a frame and detach its acknowledgements before a driver can drain them.
+    pub(crate) fn on_frame_deferred(
+        &mut self,
+        now_ms: u64,
+        from: &NodeId,
+        bytes: &[u8],
+        inbox: &mut impl Inbox,
+    ) -> VecDeque<Transmit> {
+        let queued = self.transmits.len();
+        self.on_frame(now_ms, from, bytes, inbox);
+        self.transmits.split_off(queued)
     }
 
     /// The next thing that became of a message.

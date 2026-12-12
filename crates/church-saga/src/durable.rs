@@ -30,18 +30,20 @@
 //! - A step that failed before the crash is **not** retried on resume: the saga goes on undoing. The error is the text that was written ([`DurableError::Recorded`]).
 //! - A log that does not fit the saga (other steps, other order) is refused ([`ResumeError::Mismatch`]) and nothing is run.
 //!
-//! The error of the saga is [`DurableError<E>`]: your error, or one from the log. A write to the log that fails fails the step (a step whose output cannot be
-//! written down cannot be promised to resume).
+//! If writing a forward step's outcome fails, the run stops without compensating. The write might have taken effect (for example, a flush failed after an
+//! append); rolling back then could leave the log claiming that effects still exist when they do not. Restore the log, reconcile any uncertain effects, then
+//! rebuild the same run and resume using idempotent actions. Use one runner at a time for each run name.
 
-use crate::{Outcome, PlannedStep, Saga};
+use crate::{Journal, Outcome, PlannedStep, Saga, Stage, compensate};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A value that can be written to a [`SagaLog`] and read back.
 pub trait Persist: Sized {
@@ -151,7 +153,7 @@ pub trait SagaLog: Send + Sync {
 pub enum DurableError<E> {
     /// A step or a compensation returned this.
     Step(E),
-    /// The log could not be written.
+    /// The log could not be written. The record may or may not have taken effect. A forward-step log error stops the run before rollback.
     Log(String),
     /// This step failed in an earlier life of the run (the text its error gave), and is not tried again.
     Recorded(String),
@@ -175,7 +177,7 @@ impl<E: fmt::Display> fmt::Display for DurableError<E> {
 pub enum ResumeError {
     /// The log could not be read.
     Log(String),
-    /// The log has steps this saga does not have in this order: another version of the saga wrote it. Nothing was run.
+    /// The plan has duplicate names, or the recorded events are not a valid history of this plan. Nothing was run.
     Mismatch {
         /// The steps of the saga, in order.
         saga: Vec<String>,
@@ -204,13 +206,67 @@ struct Progress {
     done: BTreeMap<String, Vec<u8>>,
     order: Vec<String>,
     failed: Option<(String, String)>,
-    compensated: Vec<String>,
+    compensated: BTreeSet<String>,
+    valid: bool,
+}
+
+impl Progress {
+    fn read(events: Vec<LogEvent>) -> Self {
+        let mut progress = Self {
+            done: BTreeMap::new(),
+            order: Vec::new(),
+            failed: None,
+            compensated: BTreeSet::new(),
+            valid: true,
+        };
+        for event in events {
+            progress.valid &= match event {
+                LogEvent::Done { step, output } => {
+                    progress.order.push(step.clone());
+                    progress.failed.is_none() && progress.done.insert(step, output).is_none()
+                }
+                LogEvent::Failed { step, message } => {
+                    progress.failed.replace((step, message)).is_none()
+                }
+                LogEvent::Compensated { step } => {
+                    // A failed compensation does not stop the others. It may be recorded on a later resume, so order is not enforced here.
+                    progress.failed.is_some()
+                        && progress.done.contains_key(&step)
+                        && progress.compensated.insert(step)
+                }
+            };
+        }
+        progress
+    }
+
+    fn check(&self, plan: &[PlannedStep]) -> Result<(), ResumeError> {
+        let mut names = BTreeSet::new();
+        let unique = plan.iter().all(|step| names.insert(step.name));
+        let log = || {
+            self.order
+                .iter()
+                .chain(self.failed.iter().map(|(step, _)| step))
+        };
+        let fits = self.order.len() + usize::from(self.failed.is_some()) <= plan.len()
+            && log()
+                .zip(plan)
+                .all(|(recorded, step)| recorded == step.name);
+        if self.valid && unique && fits {
+            return Ok(());
+        }
+        Err(ResumeError::Mismatch {
+            saga: plan.iter().map(|step| step.name.to_string()).collect(),
+            log: log().cloned().collect(),
+        })
+    }
 }
 
 struct Ctx {
     run: String,
     log: Arc<dyn SagaLog>,
     progress: Progress,
+    // An action completed, but writing its output failed. Include it in Outcome::completed even though the stage returned an error.
+    unrecorded_action: AtomicBool,
 }
 
 impl Ctx {
@@ -258,26 +314,11 @@ where
         CFut: Future<Output = Result<(), E>> + Send + 'a,
     {
         let events = log.read(run).map_err(ResumeError::Log)?;
-        let mut progress = Progress {
-            done: BTreeMap::new(),
-            order: Vec::new(),
-            failed: None,
-            compensated: Vec::new(),
-        };
-        for event in events {
-            match event {
-                LogEvent::Done { step, output } => {
-                    progress.order.push(step.clone());
-                    progress.done.insert(step, output);
-                }
-                LogEvent::Failed { step, message } => progress.failed = Some((step, message)),
-                LogEvent::Compensated { step } => progress.compensated.push(step),
-            }
-        }
         let ctx = Arc::new(Ctx {
             run: run.to_string(),
             log,
-            progress,
+            progress: Progress::read(events),
+            unrecorded_action: AtomicBool::new(false),
         });
         let saga = Saga::start(
             name,
@@ -332,22 +373,30 @@ where
     ///
     /// The log does not fit this saga ([`ResumeError::Mismatch`]): nothing was run.
     pub async fn run(self, input: In) -> Result<Outcome<Out, DurableError<E>>, ResumeError> {
-        let saga_steps: Vec<String> = self
-            .saga
-            .plan()
-            .iter()
-            .map(|p| p.name.to_string())
-            .collect();
-        let log_steps = &self.ctx.progress.order;
-        if log_steps.len() > saga_steps.len()
-            || log_steps.iter().zip(&saga_steps).any(|(a, b)| a != b)
-        {
-            return Err(ResumeError::Mismatch {
-                saga: saga_steps,
-                log: log_steps.clone(),
-            });
-        }
-        Ok(self.saga.run(input).await)
+        self.ctx.progress.check(&self.saga.plan)?;
+        let Stage {
+            undos,
+            mut completed,
+            result,
+        } = (self.saga.stage)(input, Journal::off()).await;
+        let (compensated, compensation_failures) = match &result {
+            Err(failure)
+                if matches!(failure.error, DurableError::Log(_) | DurableError::Corrupt) =>
+            {
+                if self.ctx.unrecorded_action.load(Ordering::Relaxed) {
+                    completed.push(failure.step);
+                }
+                (Vec::new(), Vec::new())
+            }
+            Err(_) => compensate(undos, self.saga.on_compensation_failure).await,
+            Ok(_) => (Vec::new(), Vec::new()),
+        };
+        Ok(Outcome {
+            result,
+            completed,
+            compensated,
+            compensation_failures,
+        })
     }
 }
 
@@ -380,16 +429,22 @@ where
                         step: name.to_string(),
                         output: out.to_bytes(),
                     })
-                    .map_err(DurableError::Log)?;
+                    .map_err(|error| {
+                        ctx.unrecorded_action.store(true, Ordering::Relaxed);
+                        DurableError::Log(error)
+                    })?;
                     Ok(out)
                 }
                 Err(e) => {
                     let message = e.to_string();
-                    // written so that a crash during the undoing does not try the step again; a write that fails does not hide the step's own error
-                    let _ = ctx.write(&LogEvent::Failed {
+                    // Do not start rollback unless the decision to roll back was recorded.
+                    ctx.write(&LogEvent::Failed {
                         step: name.to_string(),
-                        message,
-                    });
+                        message: message.clone(),
+                    })
+                    .map_err(|error| {
+                        DurableError::Log(alloc::format!("{error} (step failed: {message})"))
+                    })?;
                     Err(DurableError::Step(e))
                 }
             }
@@ -411,7 +466,7 @@ where
     let ctx = Arc::clone(ctx);
     move |out| {
         Box::pin(async move {
-            if ctx.progress.compensated.iter().any(|s| s == name) {
+            if ctx.progress.compensated.contains(name) {
                 return Ok(());
             }
             compensation(out).await.map_err(DurableError::Step)?;
