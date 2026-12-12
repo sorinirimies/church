@@ -5,7 +5,7 @@ cargo add church-saga
 ```
 
 Sagas for async Rust: a typed chain of steps, each with a **compensation** that undoes it. If a step fails, the compensations of the steps that already succeeded run,
-newest first, so an operation across services that cannot share a transaction ends either done or undone.
+newest first. Compensation can fail, and irreversible effects cannot be undone.
 
 ```rust
 use church_saga::Saga;
@@ -32,21 +32,21 @@ let outcome = Saga::start("reserve stock", |qty: u32| async move { reserve(qty).
 
 **Flaky steps, hung steps:** the crate is `no_std` and has no timer, so the waiting is given. `retried(schedule, sleep, || attempt)` (feature `retry`, on with `std`; it needs `church-schedule`, which needs atomics) calls an operation again after each delay of a `church-schedule` `Schedule` (the last error is returned), and `bounded(timer, step)` gives up on a step when the timer you pass finishes first. Wrap an undo that fails now and then in `retried`, and a call that may hang in `bounded`.
 
-**Several at once:** `run_all(sagas)` runs independent sagas at the same time and returns how each ended, in order; one failing does not touch the others.
+**Several at once:** `run_all(sagas)` runs independent sagas at the same time and returns how each ended, in order; one failing does not touch the others. `run_all_guarded(sagas, |index, rollback| ...)` hands off pending compensations for each unfinished saga if the batch is dropped. A running action or compensation still needs reconciliation; completed outcomes are returned only if the batch finishes.
 
 **Typed:** each step receives the output of the one before it, and the saga returns the last step's output, so a mismatch is a compile error. (The Kotlin original passes results
 as `Any` and casts.) A compensation receives what its step produced, so the id to release is the one the step returned.
 
-**Honest outcomes:** `Outcome` says which steps completed, which were compensated, and which compensations *failed*; a saga is `fully_compensated()` only when none did. A failed
+**Honest outcomes:** `Outcome` says which steps completed, which were compensated, and which compensations *failed*; a saga is `fully_compensated()` only when every completed step was compensated and none failed. A completed irreversible step is not listed as compensated. A failed
 compensation means something is left undone and a person or a retry must deal with it; `OnCompensationFailure::Stop` ends the rollback at the first one, the default continues.
 `StepFailure` and `CompensationFailure` are errors (`Display`, and `Error` with your error as the source), so they go into `anyhow` or a log line as they are.
 
-**Cancellation:** a saga future dropped mid-way leaves its compensations unrun with `run` (there is no async drop in Rust): run it to the end, or in a task you do not cancel. `run_guarded(input, |rollback| ...)` (with `std`) does better: when the future is dropped half way (a timeout, a `select!`), the compensations of the steps that had succeeded are handed to your callback as a `Rollback`, which you run on a task (`|r| { tokio::spawn(r.run()); }`). The step that was running when the drop came is not compensated, because it did not finish: make steps safe to cancel.
+**Cancellation:** a saga future dropped mid-way leaves its compensations unrun with `run` (there is no async drop in Rust): run it to the end, or in a task you do not cancel. `run_guarded(input, |rollback| ...)` (with `std`) does better: when the future is dropped half way (a timeout, a `select!`), the compensations of the steps that had succeeded are handed to your callback as a `Rollback`, which you run on a task (`|r| { tokio::spawn(r.run()); }`). During rollback, the callback gets compensations not yet started. A step or compensation running when dropped is not handed over; make it safe to cancel and reconcile partial effects.
 Compensations are not retried: wrap them with `church-resilience`'s `Retry` if they can fail transiently.
 
 ## Dropped halfway
 
-A saga whose future is dropped stops where it is. `run_guarded(input, on_cancel)` hands what was done to `on_cancel` as a `Rollback` instead (`steps()` names them, `run()` compensates): spawn it, or log it. The step that was running when the future was dropped is not compensated, because nobody knows how far it got.
+A saga whose future is dropped stops where it is. `run_guarded(input, on_cancel)` hands what was done to `on_cancel` as a `Rollback` instead (`steps()` names them, `run()` compensates): spawn it, or log it. The action or compensation running when dropped is not handed over: nobody knows how far it got.
 
 ## Without the standard library
 

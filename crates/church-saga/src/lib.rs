@@ -120,7 +120,7 @@ impl<T, E> Outcome<T, E> {
         self.result.as_ref().err()
     }
 
-    /// Whether the saga failed and everything that had succeeded was undone.
+    /// Whether the saga failed and every completed step was compensated. Completed irreversible steps make this false.
     #[must_use]
     pub fn fully_compensated(&self) -> bool {
         self.result.is_err()
@@ -286,12 +286,29 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
         C: FnOnce(Next) -> CFut + Send + 'a,
         CFut: Future<Output = Result<(), E>> + Send + 'a,
     {
+        self.then_step(name, action, compensation, true)
+    }
+
+    fn then_step<Next, A, AFut, C, CFut>(
+        self,
+        name: &'static str,
+        action: A,
+        compensation: C,
+        reversible: bool,
+    ) -> Saga<'a, In, Next, E>
+    where
+        Next: Send + Clone + 'a,
+        A: FnOnce(Out) -> AFut + Send + 'a,
+        AFut: Future<Output = Result<Next, E>> + Send + 'a,
+        C: FnOnce(Next) -> CFut + Send + 'a,
+        CFut: Future<Output = Result<(), E>> + Send + 'a,
+    {
         let previous = self.stage;
         let mut plan = self.plan;
         plan.push(PlannedStep {
             name,
             description: String::new(),
-            reversible: true,
+            reversible,
         });
         Saga {
             plan,
@@ -314,14 +331,16 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
                     };
                     match action(out).await {
                         Ok(next) => {
-                            let kept = next.clone();
-                            journal.keep(
-                                &mut undos,
-                                Undo {
-                                    step: name,
-                                    run: Box::new(move || Box::pin(compensation(kept))),
-                                },
-                            );
+                            if reversible {
+                                let kept = next.clone();
+                                journal.keep(
+                                    &mut undos,
+                                    Undo {
+                                        step: name,
+                                        run: Box::new(move || Box::pin(compensation(kept))),
+                                    },
+                                );
+                            }
                             completed.push(name);
                             Stage {
                                 undos,
@@ -341,7 +360,7 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
         }
     }
 
-    /// A step with nothing to undo (a read, or something that cannot be undone and must come last).
+    /// A step without a compensation. If it succeeds and a later step fails, the outcome cannot be fully compensated, even if the step was read-only.
     pub fn then_irreversible<Next, A, AFut>(
         self,
         name: &'static str,
@@ -352,11 +371,7 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
         A: FnOnce(Out) -> AFut + Send + 'a,
         AFut: Future<Output = Result<Next, E>> + Send + 'a,
     {
-        let mut saga = self.then(name, action, |_| async { Ok(()) });
-        if let Some(last) = saga.plan.last_mut() {
-            last.reversible = false;
-        }
-        saga
+        self.then_step(name, action, |_| async { Ok(()) }, false)
     }
 
     /// Say in words what the step added last does, for [`plan`](Self::plan). Nothing runs differently.
@@ -409,8 +424,8 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
     /// cannot wait, so what to do with it is yours: run it on a task (`|r| { tokio::spawn(r.run()); }`), or keep it to run later. Only called when something had
     /// succeeded and the saga had not finished (a saga that ran to its end, or was dropped before its first step succeeded, calls nothing).
     ///
-    /// The step that was running when the drop came is **not** compensated: it did not finish, so nothing says what it did. Make steps safe to cancel
-    /// (the effect happens at the end, or is idempotent by a key).
+    /// A step or compensation running when dropped is **not** handed over: it may have partly run. Make each safe to cancel and reconcile its effects.
+    /// During rollback, the callback receives only the compensations not yet started.
     #[cfg(feature = "std")]
     pub async fn run_guarded<G>(self, input: In, on_cancel: G) -> Outcome<Out, E>
     where
@@ -435,18 +450,12 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
             },
         )
         .await;
-        // finished: from here the guard has nothing to do, whatever happens to this future
-        guard.on_cancel = None;
-        let undos = core::mem::take(
-            &mut *shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
         let (compensated, compensation_failures) = if result.is_err() {
-            compensate(undos, policy).await
+            compensate_guarded(&shared, policy).await
         } else {
             (Vec::new(), Vec::new())
         };
+        guard.on_cancel = None;
         Outcome {
             result,
             completed,
@@ -463,6 +472,35 @@ async fn compensate<'a, E>(
 ) -> (Vec<&'static str>, Vec<CompensationFailure<E>>) {
     let (mut compensated, mut failures) = (Vec::new(), Vec::new());
     while let Some(undo) = undos.pop() {
+        match (undo.run)().await {
+            Ok(()) => compensated.push(undo.step),
+            Err(error) => {
+                failures.push(CompensationFailure {
+                    step: undo.step,
+                    error,
+                });
+                if policy == OnCompensationFailure::Stop {
+                    break;
+                }
+            }
+        }
+    }
+    (compensated, failures)
+}
+
+/// Compensate from the journal, leaving all not-yet-started undos available to the drop guard.
+#[cfg(feature = "std")]
+async fn compensate_guarded<'a, E>(
+    shared: &std::sync::Mutex<Vec<Undo<'a, E>>>,
+    policy: OnCompensationFailure,
+) -> (Vec<&'static str>, Vec<CompensationFailure<E>>) {
+    let (mut compensated, mut failures) = (Vec::new(), Vec::new());
+    loop {
+        let undo = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        let Some(undo) = undo else { break };
         match (undo.run)().await {
             Ok(()) => compensated.push(undo.step),
             Err(error) => {
@@ -551,6 +589,48 @@ where
     let mut running: Vec<_> = sagas
         .into_iter()
         .map(|(saga, input)| Box::pin(saga.run(input)))
+        .collect();
+    let mut done: Vec<Option<Outcome<Out, E>>> = running.iter().map(|_| None).collect();
+    core::future::poll_fn(|cx| {
+        for (saga, slot) in running.iter_mut().zip(done.iter_mut()) {
+            if slot.is_none()
+                && let core::task::Poll::Ready(outcome) = saga.as_mut().poll(cx)
+            {
+                *slot = Some(outcome);
+            }
+        }
+        if done.iter().all(Option::is_some) {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
+/// Run independent sagas together, handing each unfinished saga's pending compensations to `on_cancel` if the batch is dropped.
+/// The index is the saga's original position. A running action or compensation cannot be handed over; it must be safe to cancel and reconcile.
+/// Completed outcomes are returned in input order only when the entire batch finishes. No tasks are spawned.
+#[cfg(feature = "std")]
+pub async fn run_all_guarded<'a, In, Out, E, G>(
+    sagas: impl IntoIterator<Item = (Saga<'a, In, Out, E>, In)>,
+    on_cancel: G,
+) -> Vec<Outcome<Out, E>>
+where
+    In: Send + 'a,
+    Out: Send + 'a,
+    E: Send + 'a,
+    G: Fn(usize, Rollback<'a, E>) + Send + Sync + 'a,
+{
+    let on_cancel = alloc::sync::Arc::new(on_cancel);
+    let mut running: Vec<_> = sagas
+        .into_iter()
+        .enumerate()
+        .map(|(index, (saga, input))| {
+            let callback = alloc::sync::Arc::clone(&on_cancel);
+            Box::pin(saga.run_guarded(input, move |rollback| callback(index, rollback)))
+        })
         .collect();
     let mut done: Vec<Option<Outcome<Out, E>>> = running.iter().map(|_| None).collect();
     core::future::poll_fn(|cx| {

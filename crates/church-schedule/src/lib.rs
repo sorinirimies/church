@@ -32,6 +32,7 @@ mod repeat;
 #[cfg(feature = "runners")]
 mod retry;
 mod rng;
+mod runner;
 mod schedule;
 #[cfg(feature = "stream")]
 mod stream;
@@ -39,17 +40,22 @@ mod stream;
 pub use deadlines::{Deadlines, TimerId};
 #[cfg(feature = "runners")]
 pub use repeat::{
-    ConditionNotMet, repeat, repeat_and_collect, repeat_or_else, repeat_until, repeat_while,
-    repeat_with_timeout,
+    repeat, repeat_and_collect, repeat_or_else, repeat_until, repeat_while, repeat_with_timeout,
 };
 #[cfg(feature = "runners")]
 pub use retry::{
     Attempt, Retrier, RetryOutcome, retry, retry_if, retry_or_else, retry_with_history,
+    retry_with_history_and_clock,
 };
 pub use rng::Rng;
+pub use runner::{
+    ConditionNotMet, repeat_or_else_with_sleep, repeat_until_with_sleep, repeat_while_with_sleep,
+    repeat_with_deadline, repeat_with_sleep, retry_if_with_sleep, retry_or_else_with_sleep,
+    retry_with_sleep,
+};
 pub use schedule::{Schedule, Stepper};
 #[cfg(feature = "stream")]
-pub use stream::retry_stream;
+pub use stream::{retry_stream, retry_stream_with_sleep};
 
 /// The README's examples are compiled and run with the doc tests, so they cannot go stale.
 #[cfg(doctest)]

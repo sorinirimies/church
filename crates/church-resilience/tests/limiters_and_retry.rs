@@ -48,6 +48,55 @@ async fn a_burst_passes_then_calls_are_refused_and_tokens_refill_with_time() {
     );
 }
 
+#[test]
+fn a_tiny_rate_refuses_without_calculating_an_unrepresentable_wait() {
+    let limiter = RateLimiter::refusing(
+        RateLimiterConfig {
+            per_second: f64::MIN_POSITIVE,
+            burst: 1,
+        },
+        Arc::new(ManualClock::new()),
+    );
+    assert!(limiter.try_acquire());
+    assert!(!limiter.try_acquire());
+    assert_eq!(limiter.statistics().rejected, 1);
+}
+
+#[test]
+fn a_tiny_rate_saturates_the_requested_wait() {
+    use church_resilience::{BoxFuture, Timer};
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    struct ExpectLongWait;
+    impl Timer for ExpectLongWait {
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            assert_eq!(duration, Duration::from_millis(u64::MAX));
+            Box::pin(std::future::pending())
+        }
+
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let limiter = RateLimiter::waiting(
+        RateLimiterConfig {
+            per_second: f64::MIN_POSITIVE,
+            burst: 1,
+        },
+        Arc::new(ManualClock::new()),
+    )
+    .with_timer(ExpectLongWait);
+    assert!(limiter.try_acquire());
+    let mut call = std::pin::pin!(limiter.execute(|| async { Ok::<_, Rejected<()>>(()) }));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_waiting_limiter_makes_the_call_wait_for_a_token() {
     // the clock follows tokio's paused time so the wait and the refill agree

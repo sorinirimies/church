@@ -103,7 +103,7 @@ turned off:
 | `church-seal` | `default-features = false` | everything; give it a random generator (`Channel::with`) and a starting hello number (`numbering_hellos_from`, from a counter you keep) | any, ESP32-C3 included |
 | `church-saga` | as it is | everything | any |
 | `church-stm` | `default-features = false` | `atomically` as a future for an executor such as Embassy, `atomically_now` for a transaction that never waits, the containers and helpers; not `atomically_blocking` (no threads to park) | with atomic compare-and-swap: ESP32-C6, S3, P4, Cortex-M3 and up |
-| `church-schedule` | `default-features = false` | `Schedule` and `Rng`; not the tokio runners | as church-stm |
+| `church-schedule` | `default-features = false` | `Schedule`, `Rng`, `Deadlines` and sleep-injected retry and repeat; not the tokio runners | as church-stm |
 | `church-resilience` | `default-features = false` | every policy (retry, breakers, limiters, bulkhead, time limiter, hedge, failover, cache); give it a timer with `set_timer` (Embassy's `Timer::after`), and `system_clock()` reads that timer. Not: the TOML config, `tower`, `stream`, Redis, the wall clock | as church-stm |
 
 `church-actor` needs tokio and the standard library: each actor and each message in flight is a task. Its delivery is to become a state machine
@@ -306,7 +306,7 @@ What maps to what, and where Rust does it differently: [`docs/haskell-map.md`](d
 ```sh
 just                  # list tasks
 just check-all        # the quality gate: fmt, clippy, tests, docs, versions, script tests
-just coverage-check   # line coverage, fails below 95 %
+just coverage-check   # isolated line coverage, fails below 95 % (also enforced in Linux CI)
 just loom             # the STM core under every interleaving
 just features         # every feature on its own
 just test-redis       # the Redis store against a server in Docker

@@ -130,6 +130,7 @@ impl RetryConfig {
 pub struct Retry {
     schedule: Schedule<()>,
     budget: Option<RetryBudget>,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl Retry {
@@ -145,7 +146,15 @@ impl Retry {
         Self {
             schedule,
             budget: None,
+            timer: crate::runtime::TimerHandle::default(),
         }
+    }
+
+    /// Use a timer for this retry instead of the process-wide timer. Its clock must advance consistently with any deadline clock supplied to `execute_by`.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
     }
 
     /// Pay each retry from `budget`; when it is empty the call is not retried and fails with its last error.
@@ -234,7 +243,7 @@ impl Retry {
                     if left.is_zero() {
                         return Err(Rejected::TimedOut);
                     }
-                    crate::runtime::timeout(left, op())
+                    crate::runtime::timeout_with(self.timer.get(), left, op())
                         .await
                         .unwrap_or(Err(Rejected::TimedOut))
                 }
@@ -263,7 +272,7 @@ impl Retry {
                         // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
                         return Err(e);
                     }
-                    crate::runtime::sleep(delay).await;
+                    self.timer.sleep(delay).await;
                 }
                 Err(e) => return Err(e),
             }

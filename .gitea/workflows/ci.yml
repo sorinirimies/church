@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust stable (+ rustfmt, clippy)
+      - name: Install Rust stable (+ rustfmt, clippy, LLVM tools)
         run: |
           for i in 1 2 3 4 5; do
             curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain stable && break
@@ -30,7 +30,7 @@ jobs:
           done
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           . "$HOME/.cargo/env"
-          rustup component add rustfmt clippy
+          rustup component add rustfmt clippy llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - name: Install Nushell
         run: |
@@ -42,6 +42,10 @@ jobs:
         run: nu scripts/ci/apt.nu
       - name: Quality gate
         run: nu scripts/ci/quality_gate.nu
+      - name: Install cargo-llvm-cov
+        run: nu scripts/tools.nu ensure cargo-llvm-cov
+      - name: Enforce 95% line coverage
+        run: nu scripts/ci/coverage.nu
 
   msrv:
     name: MSRV (1.93)

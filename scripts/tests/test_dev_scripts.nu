@@ -10,6 +10,7 @@ use ../gitea_run.nu [dispatch_url]
 use ../ci/fuzz_all.nu [fuzz_args toolchains secs_for FALLBACK_DAYS WEIGHTS]
 use ../test_redis.nu [run_args url_of test_args CONTAINER]
 use ../interop_kotlin.nu [plan]
+use ../ci/coverage.nu [coverage_args run_with_target]
 
 def "test remotes: all hosts, github first" [] {
     assert equal ($REMOTES | columns) ["origin" "gitea-starscream" "codeberg" "gitea-microlab"]
@@ -51,6 +52,36 @@ def "test interop: every key is unique to the run and each side both writes and 
     # what one side writes the other side reads back
     assert equal ($steps | get 1.expect) "true,false"
     assert equal ($steps | get 5.expect) "Open"
+}
+
+def "test coverage: all features and the threshold are enforced" [] {
+    assert equal (coverage_args) [llvm-cov --workspace --all-features --fail-under-lines 95]
+}
+
+def "test coverage: fresh target is cleaned and exit status is kept" [] {
+    let root = (mktemp -d)
+    let seen = ($root | path join "seen")
+    let status = (run_with_target $root {
+        $env.CARGO_TARGET_DIR | save --force $seen
+        assert ($env.CARGO_TARGET_DIR | path exists)
+        73
+    })
+    let target = (open --raw $seen)
+    assert equal $status 73
+    assert (not ($target | path exists))
+    rm -rf $root
+}
+
+def "test coverage: subprocess failures clean the target and propagate" [] {
+    let root = (mktemp -d)
+    let seen = ($root | path join "seen")
+    let status = (run_with_target $root {
+        $env.CARGO_TARGET_DIR | save --force $seen
+        (^nu -c 'exit 73' | complete).exit_code
+    })
+    assert equal $status 73
+    assert (not ((open --raw $seen) | path exists))
+    rm -rf $root
 }
 
 def "test tools: only the missing ones are installed" [] {

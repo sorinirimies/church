@@ -47,6 +47,8 @@ def main [] {
     ^cargo clippy -p church-stm --no-default-features --tests -- -D warnings
     ^cargo clippy -p church-seal --no-default-features --tests -- -D warnings
     ^cargo clippy -p church-resilience --no-default-features --tests -- -D warnings
+    ^cargo clippy -p church-schedule --no-default-features --test neutral_runner -- -D warnings
+    ^cargo test -p church-schedule --no-default-features --test neutral_runner
     ^cargo test -p church-stm --no-default-features --test without_std
     ^cargo test -p church-seal --no-default-features --test without_std
     ^cargo test -p church-resilience --no-default-features --test without_std

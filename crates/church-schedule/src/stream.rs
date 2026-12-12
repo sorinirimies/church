@@ -8,8 +8,9 @@ use std::pin::Pin;
 
 type Upstream<T, E> = Pin<Box<dyn Stream<Item = Result<T, E>> + Send>>;
 
-struct State<T, E, M> {
+struct State<T, E, M, W> {
     make: M,
+    sleep: W,
     stepper: Stepper<E>,
     current: Option<Upstream<T, E>>,
     done: bool,
@@ -27,8 +28,26 @@ where
     S: Stream<Item = Result<T, E>> + Send + 'static,
     M: FnMut() -> S + Send + 'static,
 {
+    retry_stream_with_sleep(schedule, make, tokio::time::sleep)
+}
+
+/// Retry a stream using the supplied asynchronous sleep instead of Tokio's timer.
+pub fn retry_stream_with_sleep<T, E, S, M, W, Sleep>(
+    schedule: &Schedule<E>,
+    make: M,
+    sleep: W,
+) -> impl Stream<Item = Result<T, E>> + Send + use<T, E, S, M, W, Sleep>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    S: Stream<Item = Result<T, E>> + Send + 'static,
+    M: FnMut() -> S + Send + 'static,
+    W: FnMut(core::time::Duration) -> Sleep + Send + 'static,
+    Sleep: Future<Output = ()> + Send + 'static,
+{
     let state = State {
         make,
+        sleep,
         stepper: schedule.start(),
         current: None,
         done: false,
@@ -45,7 +64,7 @@ where
                 Some(Err(e)) => match (st.stepper)(&e) {
                     Some(delay) => {
                         st.current = None;
-                        tokio::time::sleep(delay).await;
+                        (st.sleep)(delay).await;
                     }
                     None => {
                         st.done = true;

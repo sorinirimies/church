@@ -4,13 +4,63 @@
 use church_schedule::{
     Attempt, ConditionNotMet, Retrier, Schedule, repeat, repeat_and_collect, repeat_or_else,
     repeat_until, repeat_while, repeat_with_timeout, retry, retry_if, retry_or_else,
-    retry_with_history,
+    retry_with_history, retry_with_history_and_clock,
 };
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
+
+#[tokio::test]
+async fn retry_history_uses_the_caller_clock_and_sleep() {
+    let now = std::cell::Cell::new(Duration::ZERO);
+    let mut attempts = 0;
+    let result = retry_with_history_and_clock(
+        &Schedule::constant(ms(7)).take(2),
+        || {
+            attempts += 1;
+            async move {
+                if attempts < 3 {
+                    Err("fail")
+                } else {
+                    Ok(attempts)
+                }
+            }
+        },
+        || now.get(),
+        |delay| {
+            now.set(now.get() + delay);
+            async {}
+        },
+    )
+    .await;
+    assert_eq!(result.result, Ok(3));
+    assert_eq!(result.attempt_count(), 3);
+    assert_eq!(result.total, ms(14));
+}
+
+#[tokio::test]
+async fn retrier_hooks_use_the_supplied_sleep() {
+    let waits = std::cell::RefCell::new(Vec::new());
+    let mut attempts = 0;
+    let retry = Retrier::new(Schedule::constant(Duration::from_millis(5)).take(2))
+        .retry_when(|_: &u32, _| true);
+    let result = retry
+        .run_with_sleep(
+            || {
+                attempts += 1;
+                async move { Err::<(), _>(attempts) }
+            },
+            |duration| {
+                waits.borrow_mut().push(duration);
+                async {}
+            },
+        )
+        .await;
+    assert_eq!(result, Err(3));
+    assert_eq!(*waits.borrow(), [Duration::from_millis(5); 2]);
+}
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)

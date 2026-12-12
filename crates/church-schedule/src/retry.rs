@@ -9,54 +9,31 @@ use tokio::time::{Instant, sleep};
 /// Run `op`; when it fails, wait as the schedule says and run it again, until it succeeds or the schedule stops, and then return the last error.
 ///
 /// A schedule of `n` rounds means `n` retries: `n + 1` attempts in all.
-pub async fn retry<T, E, F, Fut>(schedule: &Schedule<E>, mut op: F) -> Result<T, E>
+pub async fn retry<T, E, F, Fut>(schedule: &Schedule<E>, op: F) -> Result<T, E>
 where
     E: 'static,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    let mut step = schedule.start();
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) => match step(&e) {
-                Some(delay) => sleep(delay).await,
-                None => return Err(e),
-            },
-        }
-    }
+    crate::retry_with_sleep(schedule, op, sleep).await
 }
 
 /// Like [`retry`], but only an error that `should_retry` accepts is retried; any other is returned at once (and does not use up a round).
 pub async fn retry_if<T, E, F, Fut>(
     schedule: &Schedule<E>,
     should_retry: impl Fn(&E) -> bool,
-    mut op: F,
+    op: F,
 ) -> Result<T, E>
 where
     E: 'static,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    let mut step = schedule.start();
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) if !should_retry(&e) => return Err(e),
-            Err(e) => match step(&e) {
-                Some(delay) => sleep(delay).await,
-                None => return Err(e),
-            },
-        }
-    }
+    crate::retry_if_with_sleep(schedule, should_retry, op, sleep).await
 }
 
 /// Like [`retry`], but when the schedule is used up the last error goes to `fallback` instead of being returned: a default value, a cached answer.
-pub async fn retry_or_else<T, E, F, Fut, G, GFut>(
-    schedule: &Schedule<E>,
-    mut op: F,
-    fallback: G,
-) -> T
+pub async fn retry_or_else<T, E, F, Fut, G, GFut>(schedule: &Schedule<E>, op: F, fallback: G) -> T
 where
     E: 'static,
     F: FnMut() -> Fut,
@@ -64,16 +41,7 @@ where
     G: FnOnce(E) -> GFut,
     GFut: Future<Output = T>,
 {
-    let mut step = schedule.start();
-    loop {
-        match op().await {
-            Ok(v) => return v,
-            Err(e) => match step(&e) {
-                Some(delay) => sleep(delay).await,
-                None => return fallback(e).await,
-            },
-        }
-    }
+    crate::retry_or_else_with_sleep(schedule, op, fallback, sleep).await
 }
 
 /// One attempt of a [`retry_with_history`].
@@ -115,22 +83,38 @@ impl<T, E> RetryOutcome<T, E> {
 }
 
 /// Like [`retry`], but returns every attempt with its duration and the total time, instead of only the result.
-pub async fn retry_with_history<T, E, F, Fut>(
-    schedule: &Schedule<E>,
-    mut op: F,
-) -> RetryOutcome<T, E>
+pub async fn retry_with_history<T, E, F, Fut>(schedule: &Schedule<E>, op: F) -> RetryOutcome<T, E>
 where
     E: 'static,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    let started = Instant::now();
+    let origin = Instant::now();
+    retry_with_history_and_clock(schedule, op, || origin.elapsed(), sleep).await
+}
+
+/// Record retry history using the supplied monotonic clock and sleep, which must advance consistently.
+pub async fn retry_with_history_and_clock<T, E, F, Fut, C, S, Sleep>(
+    schedule: &Schedule<E>,
+    mut op: F,
+    clock: C,
+    mut sleep: S,
+) -> RetryOutcome<T, E>
+where
+    E: 'static,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    C: Fn() -> Duration,
+    S: FnMut(Duration) -> Sleep,
+    Sleep: Future<Output = ()>,
+{
+    let started = clock();
     let mut step = schedule.start();
     let mut attempts: Vec<Attempt<E>> = Vec::new();
     loop {
-        let begun = Instant::now();
+        let begun = clock();
         let out = op().await;
-        let duration = begun.elapsed();
+        let duration = clock().saturating_sub(begun);
         let number = u32::try_from(attempts.len() + 1).unwrap_or(u32::MAX);
         match out {
             Ok(v) => {
@@ -143,7 +127,7 @@ where
                 return RetryOutcome {
                     result: Ok(v),
                     attempts,
-                    total: started.elapsed(),
+                    total: clock().saturating_sub(started),
                 };
             }
             Err(e) => match step(&e) {
@@ -166,7 +150,7 @@ where
                     return RetryOutcome {
                         result: Err(e),
                         attempts,
-                        total: started.elapsed(),
+                        total: clock().saturating_sub(started),
                     };
                 }
             },
@@ -230,10 +214,25 @@ impl<E: 'static> Retrier<E> {
     }
 
     /// Run `op` under the schedule and the hooks.
-    pub async fn run<T, F, Fut>(&self, mut op: F) -> Result<T, E>
+    pub async fn run<T, F, Fut>(&self, op: F) -> Result<T, E>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, E>>,
+    {
+        self.run_with_sleep(op, sleep).await
+    }
+
+    /// Run with the given sleep function instead of Tokio's timer.
+    ///
+    /// # Errors
+    ///
+    /// The last operation error, or one refused by the retry hook.
+    pub async fn run_with_sleep<T, F, Fut, S, Sleep>(&self, mut op: F, mut sleep: S) -> Result<T, E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        S: FnMut(Duration) -> Sleep,
+        Sleep: Future<Output = ()>,
     {
         let mut step = self.schedule.start();
         let mut retry_number = 0u32;

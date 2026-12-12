@@ -15,6 +15,7 @@ use core::future::Future;
 pub struct DeadlineLimit {
     deadline: Deadline,
     clock: SharedClock,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl core::fmt::Debug for DeadlineLimit {
@@ -29,7 +30,18 @@ impl DeadlineLimit {
     /// A limit that ends at `deadline` on `clock`.
     #[must_use]
     pub fn new(deadline: Deadline, clock: SharedClock) -> Self {
-        Self { deadline, clock }
+        Self {
+            deadline,
+            clock,
+            timer: crate::runtime::TimerHandle::default(),
+        }
+    }
+
+    /// Use a timer for this limit. It must advance consistently with the deadline's clock.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
     }
 
     /// The deadline.
@@ -61,7 +73,7 @@ impl Policy for DeadlineLimit {
             if left.is_zero() {
                 return Err(Rejected::TimedOut);
             }
-            match crate::runtime::timeout(left, op()).await {
+            match crate::runtime::timeout_with(self.timer.get(), left, op()).await {
                 Ok(result) => result,
                 Err(_elapsed) => Err(Rejected::TimedOut),
             }

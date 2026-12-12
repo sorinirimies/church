@@ -48,6 +48,7 @@ pub struct Chaos<E> {
     /// The generator, shared by the clones: each draw is one transaction, so two callers never get the same number.
     rng: TVar<Rng>,
     error: Arc<dyn Fn() -> E + Send + Sync>,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl<E> core::fmt::Debug for Chaos<E> {
@@ -88,7 +89,15 @@ impl<E> Chaos<E> {
             },
             rng: TVar::new(rng),
             error: Arc::new(error),
+            timer: crate::runtime::TimerHandle::default(),
         }
+    }
+
+    /// Use a timer for injected latency on this handle instead of the process-wide timer.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
     }
 
     fn draw(&self) -> f64 {
@@ -126,7 +135,7 @@ impl<E> Chaos<E> {
             } else {
                 c.latency_jitter.mul_f64(self.draw())
             };
-            crate::runtime::sleep(c.latency.saturating_add(jitter)).await;
+            self.timer.sleep(c.latency.saturating_add(jitter)).await;
         }
         if self.draw() < c.failure_rate {
             return Err((self.error)());

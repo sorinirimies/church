@@ -328,11 +328,34 @@ where
     where
         T: Sync,
     {
+        self.probe_with_timer(interval, crate::runtime::TimerHandle::default())
+    }
+
+    /// Probe with an instance timer instead of the process-wide timer. Its time must advance consistently with the breakers' clocks.
+    pub fn health_probing_with_timer(
+        &self,
+        interval: Duration,
+        timer: impl crate::Timer,
+    ) -> impl Future<Output = ()> + Send + 'static
+    where
+        T: Sync,
+    {
+        self.probe_with_timer(interval, crate::runtime::TimerHandle::new(timer))
+    }
+
+    fn probe_with_timer(
+        &self,
+        interval: Duration,
+        timer: crate::runtime::TimerHandle,
+    ) -> impl Future<Output = ()> + Send + 'static
+    where
+        T: Sync,
+    {
         let providers = Arc::clone(&self.providers);
         let interval = interval.max(Duration::from_millis(1));
         async move {
             loop {
-                crate::runtime::sleep(interval).await;
+                timer.sleep(interval).await;
                 for p in providers.iter() {
                     if p.breaker.state() != CircuitState::Open {
                         continue;

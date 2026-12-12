@@ -31,6 +31,20 @@ Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships
 | ~~Durable sagas: progress in a journal, compensations resumed after a crash~~ done (`DurableSaga`, `SagaLog`, `FileSagaLog`) | saga | The property a saga exists for |
 | MSRV 1.90 for church-resilience and church-actor | resilience, actor | **Measured (`cargo +1.90 check --ignore-rust-version`):** `church-actor` (and `church-sim`) compile and pass their tests on 1.90: done, their `rust-version` is 1.90 and CI checks it. `church-resilience` fails on 1.90 at five places (`policy.rs` 125, 155 and 247, `stream.rs` 37, `tower.rs` 104): an `async move` block in a `-> impl Future + 'a` method of `Policy` where 1.90 reports that `F` and `Fut` "do not live long enough". The only way round is another signature for those methods, a breaking change to a trait everything builds on, for a compiler three minors older: not done |
 
+## Composition and cancellation follow-up
+
+- `run_guarded` hands off compensations not yet started even when cancelled during rollback; the running action or compensation cannot be recovered and needs reconciliation. Completed irreversible steps are no longer reported as compensated.
+- `Schedule::contramap` adapts inputs. Sleep-injected retry and repeat runners include conditional, fallback, polling and deadline variants (`repeat_while_with_sleep` also collects). `Retrier::run_with_sleep`, `retry_with_history_and_clock` and `retry_stream_with_sleep` accept caller timing, though their existing feature flags still include Tokio. Deterministic schedule and policy composition have law tests.
+- `TimeLimiter`, `DeadlineLimit`, `Retry`, `Bulkhead`, `RateLimiter`, `SlidingWindowRateLimiter`, `Hedge`, `Chaos` and `Observed` accept per-instance timers; `health_probing_with_timer` injects one into failover probes. Clocks used by deadlines, rate limiters and probes must advance with their timers. `Hedge::with_timer` returns `TimedHedge` to preserve `Hedge: Copy`. The no_std default system clock still uses the global timer.
+- `run_all_guarded` hands each unfinished saga's pending compensations to a callback on batch cancellation. `sim_breaker` exercises a reproducible partition and circuit-breaker recovery together; the simulation still drives only the delivery core, not actual actor tasks. No resource or validation crate was added without a demonstrated consumer.
+- Verification: `just check-all`, `just loom`, `just features`, Redis and Kotlin interop tests, and both workspace MSRV checks passed. `just coverage-check` passes at 96.67% using a fresh temporary target; stale test binaries in the shared target made earlier reports read 80.49%. The coverage runner isolates and cleans its build target without lowering the 95% threshold.
+- Unreleased timer changes remove `UnwindSafe`/`RefUnwindSafe` from `Bulkhead`, `TimeLimiter` and `Observed`. The 0.9.0 saga fix already stops counting completed irreversible steps as compensated.
+
+## Quality gate follow-up
+
+- Executor-neutral repeat checks its deadline between runs even if sleep finishes immediately. Token-bucket refusal skips wait calculation; waiting saturates millisecond delays that exceed `u64::MAX`.
+- The no_std gate lints and runs the executor-neutral runner suite with defaults disabled. Linux CI runs the isolated 95% line coverage check after the main gate.
+
 ## 3. Later, each its own piece of work
 
 | Item | Note |

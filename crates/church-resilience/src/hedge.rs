@@ -42,6 +42,37 @@ impl Hedge {
             },
         }
     }
+
+    /// Use an instance timer for hedging without changing the copyable `Hedge` type.
+    #[must_use]
+    pub fn with_timer(self, timer: impl crate::Timer) -> TimedHedge {
+        TimedHedge {
+            hedge: self,
+            timer: crate::runtime::TimerHandle::new(timer),
+        }
+    }
+}
+
+/// A hedge using its own timer; clones share the timer.
+#[derive(Debug, Clone)]
+pub struct TimedHedge {
+    hedge: Hedge,
+    timer: crate::runtime::TimerHandle,
+}
+
+impl Policy for TimedHedge {
+    fn execute<'a, T, E, F, Fut>(
+        &'a self,
+        op: F,
+    ) -> impl Future<Output = Result<T, Rejected<E>>> + Send + 'a
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+        T: Send + 'a,
+        E: Send + Sync + 'a,
+    {
+        async move { run_hedge(self.hedge.config, op, &self.timer).await }
+    }
 }
 
 impl Policy for Hedge {
@@ -56,36 +87,48 @@ impl Policy for Hedge {
         E: Send + Sync + 'a,
     {
         async move {
-            // the attempts are polled together on this task (no spawning: the operation may borrow), each started at its own time
-            let cfg = self.config;
-            let mut attempts: Attempts<'a, T, E> = vec![Box::pin(op())];
-            let mut started = 1u32; // attempts started so far; at most 1 + max_hedges
-            // while more attempts may still be started, a timer says when to start the next. It is set when an attempt starts and left alone when one
-            // fails, so a failure does not push the next hedge back
-            let hedge_timer = |started: u32| {
-                (started <= cfg.max_hedges).then(|| crate::runtime::sleep(cfg.delay))
-            };
-            let mut timer = hedge_timer(started);
-            loop {
-                match poll_any(&mut attempts, timer.as_mut()).await {
-                    Step::Finished(Ok(v)) => return Ok(v),
-                    Step::Finished(Err(e)) => {
-                        // another attempt is still running: it may yet succeed
-                        if !attempts.is_empty() {
-                            continue;
-                        }
-                        // none is running: start the next now if one is allowed, otherwise this was the last attempt and its error is the answer
-                        if started > cfg.max_hedges {
-                            return Err(e);
-                        }
-                    }
-                    Step::TimeToHedge => {}
-                }
-                attempts.push(Box::pin(op()));
-                started += 1;
-                timer = hedge_timer(started);
-            }
+            let timer = crate::runtime::TimerHandle::default();
+            run_hedge(self.config, op, &timer).await
         }
+    }
+}
+
+async fn run_hedge<'a, T, E, F, Fut>(
+    cfg: HedgeConfig,
+    op: F,
+    clock: &'a crate::runtime::TimerHandle,
+) -> Result<T, Rejected<E>>
+where
+    F: Fn() -> Fut + Send + Sync + 'a,
+    Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+    T: Send + 'a,
+    E: Send + Sync + 'a,
+{
+    // the attempts are polled together on this task (no spawning: the operation may borrow), each started at its own time
+    let mut attempts: Attempts<'a, T, E> = vec![Box::pin(op())];
+    let mut started = 1u32; // attempts started so far; at most 1 + max_hedges
+    // while more attempts may still be started, a timer says when to start the next. It is set when an attempt starts and left alone when one
+    // fails, so a failure does not push the next hedge back
+    let hedge_timer = |started: u32| (started <= cfg.max_hedges).then(|| clock.sleep(cfg.delay));
+    let mut timer = hedge_timer(started);
+    loop {
+        match poll_any(&mut attempts, timer.as_mut()).await {
+            Step::Finished(Ok(v)) => return Ok(v),
+            Step::Finished(Err(e)) => {
+                // another attempt is still running: it may yet succeed
+                if !attempts.is_empty() {
+                    continue;
+                }
+                // none is running: start the next now if one is allowed, otherwise this was the last attempt and its error is the answer
+                if started > cfg.max_hedges {
+                    return Err(e);
+                }
+            }
+            Step::TimeToHedge => {}
+        }
+        attempts.push(Box::pin(op()));
+        started += 1;
+        timer = hedge_timer(started);
     }
 }
 

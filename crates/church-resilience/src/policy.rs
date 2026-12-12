@@ -96,6 +96,7 @@ pub trait PolicyExt: Policy + Sized {
         Observed {
             policy: self,
             listener,
+            timer: crate::runtime::TimerHandle::default(),
         }
     }
 
@@ -231,6 +232,16 @@ impl Outcome {
 pub struct Observed<P, L> {
     policy: P,
     listener: L,
+    timer: crate::runtime::TimerHandle,
+}
+
+impl<P, L> Observed<P, L> {
+    /// Use a timer for elapsed-time observations instead of the process-wide timer.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
+    }
 }
 
 impl<P: core::fmt::Debug, L> core::fmt::Debug for Observed<P, L> {
@@ -257,11 +268,11 @@ where
         E: Send + Sync + 'a,
     {
         async move {
-            let started = crate::runtime::now();
+            let started = self.timer.get().now();
             let result = self.policy.execute(op).await;
             let (outcome, took) = (
                 Outcome::of(&result),
-                crate::runtime::now().saturating_sub(started),
+                self.timer.get().now().saturating_sub(started),
             );
             isolate(|| {
                 (self.listener)(outcome, took);

@@ -60,6 +60,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Bulkhead {
     inner: Arc<Inner>,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl core::fmt::Debug for Bulkhead {
@@ -89,7 +90,15 @@ impl Bulkhead {
                 failed: AtomicU64::new(0),
                 rejected: AtomicU64::new(0),
             }),
+            timer: crate::runtime::TimerHandle::default(),
         }
+    }
+
+    /// Use a timer for this handle's waiting timeout instead of the process-wide timer.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
     }
 
     /// The counts so far.
@@ -167,13 +176,17 @@ impl Policy for Bulkhead {
             };
             let i = &self.inner;
             let permit = match i.config.max_wait {
-                Some(wait) => match crate::runtime::timeout(wait, i.slots.acquire()).await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        i.rejected.fetch_add(1, Ordering::Relaxed);
-                        return Err(Rejected::TimedOut);
+                Some(wait) => {
+                    match crate::runtime::timeout_with(self.timer.get(), wait, i.slots.acquire())
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            i.rejected.fetch_add(1, Ordering::Relaxed);
+                            return Err(Rejected::TimedOut);
+                        }
                     }
-                },
+                }
                 None => i.slots.acquire().await,
             };
             line.permit = Some(permit);

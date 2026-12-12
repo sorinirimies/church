@@ -82,6 +82,26 @@ impl<I: 'static> Schedule<I> {
         (self.make)()
     }
 
+    /// Adapt the input to reuse this schedule for another input type. Each run has its own stepper.
+    ///
+    /// ```
+    /// use church_schedule::Schedule;
+    /// use core::time::Duration;
+    /// let schedule = Schedule::constant(Duration::from_millis(5))
+    ///     .while_input(|code: &u16| *code == 503)
+    ///     .contramap(|error: &(u16, &str)| error.0);
+    /// assert_eq!(schedule.start()(&(503, "unavailable")), Some(Duration::from_millis(5)));
+    /// ```
+    #[must_use]
+    pub fn contramap<J: 'static>(self, f: impl Fn(&J) -> I + Send + Sync + 'static) -> Schedule<J> {
+        let f = Arc::new(f);
+        Schedule::from_fn(move || {
+            let mut step = self.start();
+            let f = Arc::clone(&f);
+            Box::new(move |input| step(&f(input)))
+        })
+    }
+
     /// Go again immediately, `n` times, then stop. As a retry schedule this means `n` retries.
     #[must_use]
     pub fn recurs(n: u32) -> Self {

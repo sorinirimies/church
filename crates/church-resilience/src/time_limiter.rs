@@ -22,10 +22,20 @@ pub struct TimeLimiterStatistics {
 }
 
 /// A time limiter. Cheap to clone: clones share the same counts.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TimeLimiter {
     timeout: Duration,
     counts: Arc<TVar<TimeLimiterStatistics>>,
+    timer: Option<Arc<dyn crate::runtime::Timer>>,
+}
+
+impl core::fmt::Debug for TimeLimiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TimeLimiter")
+            .field("timeout", &self.timeout)
+            .field("custom_timer", &self.timer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TimeLimiter {
@@ -35,7 +45,15 @@ impl TimeLimiter {
         Self {
             timeout: timeout.max(Duration::from_millis(1)),
             counts: Arc::new(TVar::new(TimeLimiterStatistics::default())),
+            timer: None,
         }
+    }
+
+    /// Use a timer for this limiter instead of the process-wide timer. Clones share it.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::runtime::Timer) -> Self {
+        self.timer = Some(Arc::new(timer));
+        self
     }
 
     /// The counts so far.
@@ -68,7 +86,12 @@ impl Policy for TimeLimiter {
         E: Send + Sync + 'a,
     {
         async move {
-            match crate::runtime::timeout(self.timeout, op()).await {
+            let result = if let Some(timer) = &self.timer {
+                crate::runtime::timeout_with(timer.as_ref(), self.timeout, op()).await
+            } else {
+                crate::runtime::timeout(self.timeout, op()).await
+            };
+            match result {
                 Ok(Ok(v)) => {
                     self.count(|c| c.succeeded += 1);
                     Ok(v)

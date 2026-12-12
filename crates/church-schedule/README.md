@@ -42,11 +42,15 @@ let reply = retry(&schedule, || async { fetch().await }).await;
 | `full_jittered(..)`, `equal_jittered(..)` (each with `_seeded`) | a delay anywhere from 0 to itself; or half fixed and half random |
 | `Schedule::decorrelated(base, cap)` (and `_seeded`) | each delay is random between `base` and three times the last, capped: the AWS "decorrelated jitter" |
 | `capped(max)`, `map_delay(f)` | no delay above `max` / change every delay |
+| `contramap(f)` | adapt a new input into the input this schedule understands |
 | `while_input(p)`, `until_input(p)`, `delay_from_input(f)` | stop or choose the delay from what the last round produced (a server's `Retry-After`) |
 
 | Runner | |
 |---|---|
 | `retry`, `retry_if`, `retry_or_else` | retry an operation that fails; return the last error, skip non-retryable errors, or fall back |
+| `retry_with_sleep`, `retry_if_with_sleep`, `retry_or_else_with_sleep` | executor-neutral retry; caller supplies sleep, also in `no_std` |
+| `repeat_with_sleep`, `repeat_while_with_sleep`, `repeat_until_with_sleep`, `repeat_or_else_with_sleep`, `repeat_with_deadline` | executor-neutral repeat; `repeat_with_deadline` checks its deadline future between repeats even with zero-delay sleeps, `repeat_while_with_sleep` collects |
+| `Retrier::run_with_sleep`, `retry_with_history_and_clock`, `retry_stream_with_sleep` | caller-supplied timing, with `runners` / `stream` features |
 | `retry_with_history` | every attempt with its duration, and the total time |
 | `Retrier` | hooks: decide per error and per retry number, override the delay, observe each retry |
 | `repeat`, `repeat_and_collect`, `repeat_while`, `repeat_until`, `repeat_or_else`, `repeat_with_timeout` | run again after a success: polling, collecting, giving up |
@@ -75,7 +79,7 @@ assert!(timers.is_empty());
 
 ## Without the standard library
 
-`default-features = false` gives `Schedule`, `Rng` and `Deadlines` alone, `no_std` (with `alloc`) and with no dependencies: for a sans-io state machine or a
+`default-features = false` gives `Schedule`, `Rng`, `Deadlines` and the sleep-injected retry and repeat runners, `no_std` (with `alloc`) and with no dependencies: for a sans-io state machine or a
 microcontroller that asks a schedule how long to wait and keeps the time itself. Without a clock, `jittered` seeds from a counter and an address:
 pass a seed from a hardware random source with `jittered_seeded` where runs must differ.
 

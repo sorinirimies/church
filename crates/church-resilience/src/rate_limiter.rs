@@ -55,6 +55,11 @@ enum Mode {
     Wait,
 }
 
+enum NoToken {
+    Refused,
+    Wait(u64),
+}
+
 /// A rate limiter. Cheap to clone: clones share the same bucket.
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -62,6 +67,7 @@ pub struct RateLimiter {
     clock: SharedClock,
     bucket: Arc<TVar<Bucket>>,
     mode: Mode,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl core::fmt::Debug for RateLimiter {
@@ -95,6 +101,7 @@ impl RateLimiter {
             config,
             clock,
             mode,
+            timer: crate::runtime::TimerHandle::default(),
         }
     }
 
@@ -110,9 +117,16 @@ impl RateLimiter {
         Self::make(config, clock, Mode::Wait)
     }
 
-    /// Take `permits` tokens if they are there; the time to wait for them (in milliseconds) when they are not. `first` is false when the same request
+    /// Use a timer for waits on this handle; it must advance consistently with the limiter's clock.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
+    }
+
+    /// Take `permits` tokens if available, otherwise refuse or return a wait in milliseconds. `first` is false when the same request
     /// asks again after waiting: it was counted when it first asked, and a wait is not a refusal.
-    fn take(&self, permits: u32, first: bool) -> Result<(), u64> {
+    fn take(&self, permits: u32, first: bool) -> Result<(), NoToken> {
         let refusing = self.mode == Mode::Refuse;
         let now = self.clock.now_ms();
         let cfg = self.config;
@@ -132,20 +146,15 @@ impl RateLimiter {
                 b.tokens -= need;
                 b.accepted += 1;
                 Ok(())
+            } else if refusing {
+                b.rejected += 1;
+                Err(NoToken::Refused)
             } else {
-                if refusing {
-                    b.rejected += 1;
-                }
-                // the time until enough tokens have been added, at least 1 ms
+                // Round up without `f64::ceil`; very small rates can exceed u64::MAX milliseconds.
                 let wait = (need - b.tokens) / cfg.per_second * 1000.0;
-                // rounded up by hand (`f64::ceil` needs the standard library); `as` rounds toward zero and the wait is never negative
                 let whole = wait as u64;
-                Err(if (whole as f64) < wait {
-                    whole + 1
-                } else {
-                    whole
-                }
-                .max(1))
+                let wait_ms = whole.saturating_add(u64::from((whole as f64) < wait));
+                Err(NoToken::Wait(wait_ms.max(1)))
             };
             tx.write(&self.bucket, b);
             Ok(result)
@@ -187,8 +196,10 @@ impl Policy for RateLimiter {
             loop {
                 match self.take(1, first) {
                     Ok(()) => break,
-                    Err(_) if self.mode == Mode::Refuse => return Err(Rejected::RateLimited),
-                    Err(wait_ms) => crate::runtime::sleep(Duration::from_millis(wait_ms)).await,
+                    Err(NoToken::Refused) => return Err(Rejected::RateLimited),
+                    Err(NoToken::Wait(wait_ms)) => {
+                        self.timer.sleep(Duration::from_millis(wait_ms)).await;
+                    }
                 }
                 first = false;
             }
@@ -225,6 +236,7 @@ pub struct SlidingWindowRateLimiter {
     clock: SharedClock,
     window: church_stm::RateWindow,
     wait: bool,
+    timer: crate::runtime::TimerHandle,
 }
 
 impl core::fmt::Debug for SlidingWindowRateLimiter {
@@ -249,6 +261,7 @@ impl SlidingWindowRateLimiter {
             config,
             clock,
             wait,
+            timer: crate::runtime::TimerHandle::default(),
         }
     }
 
@@ -262,6 +275,13 @@ impl SlidingWindowRateLimiter {
     #[must_use]
     pub fn waiting(config: SlidingWindowRateConfig, clock: SharedClock) -> Self {
         Self::make(config, clock, true)
+    }
+
+    /// Use a timer for waits on this handle; it must advance consistently with the limiter's clock.
+    #[must_use]
+    pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
+        self.timer = crate::runtime::TimerHandle::new(timer);
+        self
     }
 
     /// Take a place in the window if there is one; how long until there is (at least a millisecond) when not.
@@ -310,7 +330,7 @@ impl Policy for SlidingWindowRateLimiter {
                 if !self.wait {
                     return Err(Rejected::RateLimited);
                 }
-                crate::runtime::sleep(wait).await;
+                self.timer.sleep(wait).await;
             }
             op().await
         }

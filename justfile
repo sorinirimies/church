@@ -67,7 +67,7 @@ test-all-nu: test test-nu
 
 # Fail when line coverage of the workspace is below 95 % (needs cargo-llvm-cov)
 coverage-check:
-    cargo llvm-cov --workspace --all-features --fail-under-lines 95
+    nu scripts/ci/coverage.nu
 
 # Line coverage (needs cargo-llvm-cov); writes target/llvm-cov/html
 coverage:

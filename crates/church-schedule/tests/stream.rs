@@ -1,12 +1,31 @@
 //! `retry_stream`: resubscribe on error following a schedule; items already yielded stay.
 #![cfg(feature = "stream")]
 
-use church_schedule::{Schedule, retry_stream};
+use church_schedule::{Schedule, retry_stream, retry_stream_with_sleep};
 use futures_util::StreamExt;
 use futures_util::stream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+#[tokio::test]
+async fn stream_retry_uses_the_caller_supplied_wait() {
+    let waits = Arc::new(AtomicU32::new(0));
+    let recorder = Arc::clone(&waits);
+    let items: Vec<Result<u32, &str>> = retry_stream_with_sleep(
+        &Schedule::constant(Duration::from_millis(5)).take(2),
+        || stream::iter(vec![Err("failed")]),
+        move |duration| {
+            assert_eq!(duration, Duration::from_millis(5));
+            recorder.fetch_add(1, Ordering::SeqCst);
+            async {}
+        },
+    )
+    .collect()
+    .await;
+    assert_eq!(items, [Err("failed")]);
+    assert_eq!(waits.load(Ordering::SeqCst), 2);
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_failing_stream_is_resubscribed_after_the_delay_and_the_error_is_not_yielded() {

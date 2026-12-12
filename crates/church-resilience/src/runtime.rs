@@ -42,6 +42,35 @@ pub trait Timer: Send + Sync + 'static {
     fn now(&self) -> Duration;
 }
 
+/// Optional per-instance timer; an empty handle keeps the original global behavior.
+#[derive(Clone, Default)]
+pub(crate) struct TimerHandle(Option<alloc::sync::Arc<dyn Timer>>);
+
+impl core::fmt::Debug for TimerHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TimerHandle")
+            .field("custom", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl TimerHandle {
+    pub(crate) fn new(timer: impl Timer) -> Self {
+        Self(Some(alloc::sync::Arc::new(timer)))
+    }
+
+    pub(crate) fn get(&self) -> &dyn Timer {
+        match &self.0 {
+            Some(timer) => timer.as_ref(),
+            None => timer(),
+        }
+    }
+
+    pub(crate) fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        self.get().sleep(duration)
+    }
+}
+
 static TIMER: spin::Once<Box<dyn Timer>> = spin::Once::new();
 
 /// Make `timer` the one every policy sleeps with. The first call wins; later calls (and the `tokio` default, once one is set) change nothing. Whether
@@ -74,12 +103,8 @@ pub(crate) fn timer() -> &'static dyn Timer {
     }
 }
 
-/// Sleep for `duration` on the timer in use.
-pub(crate) fn sleep(duration: Duration) -> BoxFuture<'static, ()> {
-    timer().sleep(duration)
-}
-
-/// The time on the timer in use.
+/// The time on the timer in use for the no_std default clock.
+#[cfg(not(feature = "std"))]
 pub(crate) fn now() -> Duration {
     timer().now()
 }
@@ -93,8 +118,17 @@ pub(crate) async fn timeout<F: Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, Elapsed> {
+    timeout_with(timer(), duration, future).await
+}
+
+/// Timeout on an explicitly supplied timer.
+pub(crate) async fn timeout_with<F: Future>(
+    timer: &dyn Timer,
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, Elapsed> {
     let mut future = core::pin::pin!(future);
-    let mut deadline = sleep(duration);
+    let mut deadline = timer.sleep(duration);
     core::future::poll_fn(|cx: &mut Context<'_>| {
         if let Poll::Ready(v) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));

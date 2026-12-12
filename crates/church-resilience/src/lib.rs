@@ -71,7 +71,7 @@ pub use failover::{
     AttemptFailure, Failover, FailoverAttempt, FailoverBuilder, FailoverConfigError,
     FailoverExhausted, FailoverRegistry, ProviderStatistics,
 };
-pub use hedge::{Hedge, HedgeConfig};
+pub use hedge::{Hedge, HedgeConfig, TimedHedge};
 #[cfg(feature = "std")]
 pub use metrics::RecordingMetrics;
 pub use metrics::{

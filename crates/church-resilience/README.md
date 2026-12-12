@@ -63,6 +63,8 @@ Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` run
 
 ## Runtimes
 
+`with_timer(timer)` overrides the process-wide timer on `TimeLimiter`, `DeadlineLimit`, `Retry`, `Bulkhead`, `RateLimiter`, `SlidingWindowRateLimiter`, `Chaos` and `Observed`. `Hedge::with_timer` returns a `TimedHedge` (so `Hedge` stays `Copy`); `health_probing_with_timer` injects a probe timer. Clones retain their timer. For deadlines, rate limiters and probes, advance the supplied clock and timer consistently. The no_std default system clock still reads the global timer.
+
 Policies need two things from an async runtime: to sleep, and to know how much time has passed. Everything else is runtime-neutral (the state is
 transactional memory; the bulkhead and the cache use smol's `async-lock`, which works on any executor).
 
