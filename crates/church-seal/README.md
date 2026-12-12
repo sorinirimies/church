@@ -179,6 +179,16 @@ Per message it is one AEAD and three HMACs (the two steps of the key chain and t
 
 ## How it is checked
 
+The ML-KEM 0.3 migration keeps the existing wire vectors and the public RNG API.
+Verify that Seal and Iroh's hybrid TLS provider can build in one downstream Rust
+1.93 dependency graph with:
+
+```sh
+cargo +1.93 check --locked --manifest-path checks/seal-iroh/Cargo.toml
+```
+
+This checks composition at build time, not authentication or protocol security.
+
 - A thief test: after a conversation, both peers' full memory and identities are copied; no key in them, nor any derived from them, nor a
   handshake redone from the recording, opens an earlier message.
 - Each half of the hybrid is removed in turn (an attacker with only the X25519 secret, or only the ML-KEM secret): neither is heard.

@@ -29,7 +29,7 @@ stem-mqtt-client = "0.10"
 stem-mqtt-broker = "0.10"
 hmac = { version = "0.12", default-features = false }
 # church-seal: hybrid key agreement (X25519 and ML-KEM-768, FIPS 203) and an AEAD.
-ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
+ml-kem = { version = "0.3.8", default-features = false, features = ["hazmat", "zeroize"] }
 rand_core = { version = "0.6", default-features = false }
 zeroize = { version = "1", default-features = false }
 subtle = { version = "2", default-features = false }

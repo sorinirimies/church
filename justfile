@@ -87,6 +87,10 @@ secrets:
 check-all: fmt
     nu scripts/ci/quality_gate.nu
 
+# Check that a downstream app can use Seal and Iroh hybrid TLS together.
+check-seal-iroh:
+    cargo +1.93 check --locked --manifest-path checks/seal-iroh/Cargo.toml
+
 # Security: known vulnerabilities (cargo install cargo-audit)
 audit:
     cargo audit

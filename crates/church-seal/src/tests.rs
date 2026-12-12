@@ -306,8 +306,8 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     let b_answer = part(&second, HELLO_HEAD + OFFER + HASH + 1, CT_LEN);
     let a_answer = part(&third, HELLO_HEAD + OFFER + HASH + 1, CT_LEN);
     let open_with = |dk: &Dk, ct: &[u8]| -> [u8; 32] {
-        let ct = Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext");
-        dk.decapsulate(&ct).expect("decapsulated").into()
+        let ct = Ciphertext::try_from(ct).expect("a ciphertext");
+        dk.decapsulate(&ct).into()
     };
     let as_a = stolen(&a);
     let mut peer = as_a.peers["b"].clone();
@@ -1874,8 +1874,7 @@ fn the_key_schedule_of_the_spec_reproduces_the_keys_of_a_real_session() {
     let s_ans_mine = theirs.answer_secret;
     // s_id_theirs: b's ct_id decapsulated by a's identity key; s_ans_theirs: b's answer decapsulated by a's one-time key
     let dec = |dk: &Dk, ct: &[u8]| -> [u8; 32] {
-        dk.decapsulate(&Ciphertext::<MlKem768>::try_from(ct).expect("a ciphertext"))
-            .expect("decapsulates")
+        dk.decapsulate(&Ciphertext::try_from(ct).expect("a ciphertext"))
             .into()
     };
     let s_id_theirs = dec(&a.identity.dk, &their_offer[..CT_LEN]);

@@ -104,8 +104,9 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::kem::{Decapsulate, KeyExport, TryKeyInit};
+use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey as Dk, EncapsulationKey as Ek};
+use ml_kem::{B32, Seed, SharedKey};
 #[cfg(feature = "std")]
 use rand_core::OsRng;
 use rand_core::{CryptoRng, CryptoRngCore, RngCore};
@@ -117,9 +118,6 @@ use zeroize::{Zeroize, Zeroizing};
 /// The random-number traits a generator for [`Channel::with`] and [`Identity::generate_with`] implements (`rand_core` 0.6), so you need not match the
 /// version yourself.
 pub use rand_core;
-
-type Dk = <MlKem768 as KemCore>::DecapsulationKey;
-type Ek = <MlKem768 as KemCore>::EncapsulationKey;
 
 /// The length of an ML-KEM-768 public key and of its ciphertext.
 const EK_LEN: usize = 1184;
@@ -284,10 +282,12 @@ impl Identity {
             out
         };
         let x = StaticSecret::from(part(0));
-        let (dk, ek) = MlKem768::generate_deterministic(&part(1).into(), &part(2).into());
+        let mut kem_seed = Zeroizing::new(Seed::default());
+        kem_seed.copy_from_slice(&seed[32..]);
+        let dk = Dk::from_seed(*kem_seed);
         let public = PublicIdentity {
             x: PublicKey::from(&x).to_bytes(),
-            kem: ek.as_bytes().to_vec(),
+            kem: dk.encapsulation_key().to_bytes().to_vec(),
         };
         Self {
             seed: *seed,
@@ -337,8 +337,8 @@ impl Identity {
         if !dh.was_contributory() {
             return None;
         }
-        let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
-        let mut kem: [u8; 32] = self.dk.decapsulate(&ct).ok()?.into();
+        let ct = Ciphertext::try_from(ct).ok()?;
+        let mut kem: [u8; 32] = self.dk.decapsulate(&ct).into();
         let answer = possession(dh.as_bytes(), &kem, &self.public, challenge, context);
         kem.zeroize();
         answer
@@ -453,7 +453,7 @@ impl PublicIdentity {
         if !dh.was_contributory() {
             return None;
         }
-        let (ct, kem) = encapsulation_key(&self.kem)?.encapsulate(rng).ok()?;
+        let (ct, kem) = encapsulate(&encapsulation_key(&self.kem)?, rng);
         let challenge = [PublicKey::from(&eph).as_bytes().as_slice(), ct.as_slice()].concat();
         let mut kem: [u8; 32] = kem.into();
         let expected = possession(dh.as_bytes(), &kem, self, &challenge, context);
@@ -462,12 +462,26 @@ impl PublicIdentity {
     }
 }
 
-/// FIPS 203 encapsulation-key modulus check. The pinned decoder reduces 12-bit coefficients modulo q;
-/// reject any input that does not round-trip instead of silently accepting its normalized form.
+/// Imports an ML-KEM public key with the FIPS 203 modulus check.
 fn encapsulation_key(bytes: &[u8]) -> Option<Ek> {
-    let encoded = Encoded::<Ek>::try_from(bytes).ok()?;
-    let key = Ek::from_bytes(&encoded);
-    (key.as_bytes() == encoded).then_some(key)
+    Ek::new_from_slice(bytes).ok()
+}
+
+// Draw randomness through the existing CryptoRngCore API so caller RNGs and
+// deterministic vectors stay compatible across rand_core versions.
+fn encapsulate(key: &Ek, rng: &mut impl CryptoRngCore) -> (Ciphertext, SharedKey) {
+    let mut randomness = Zeroizing::new(B32::default());
+    rng.fill_bytes(randomness.as_mut_slice());
+    key.encapsulate_deterministic(&randomness)
+}
+
+fn generate_kem(rng: &mut impl CryptoRngCore) -> Dk {
+    let mut seed = Zeroizing::new(Seed::default());
+    // Preserve the two 32-byte draws from the previous library API.
+    let (d, z) = seed.as_mut_slice().split_at_mut(32);
+    rng.fill_bytes(d);
+    rng.fill_bytes(z);
+    Dk::from_seed(*seed)
 }
 
 /// HMAC-SHA256 over the parts, under `key`.
@@ -626,16 +640,16 @@ impl Drop for Mine {
 
 impl Mine {
     fn new(to: &PublicIdentity, rng: &mut Rng) -> Option<Self> {
-        let (ciphertext, secret) = encapsulation_key(&to.kem)?.encapsulate(rng).ok()?;
+        let (ciphertext, secret) = encapsulate(&encapsulation_key(&to.kem)?, rng);
         let mut once = [0u8; 32];
         rng.fill_bytes(&mut once);
         let once_x = StaticSecret::from(once);
         once.zeroize();
-        let (once_dk, once_ek) = MlKem768::generate(rng);
+        let once_dk = generate_kem(rng);
         let offer = [
             ciphertext.as_slice(),
             PublicKey::from(&once_x).as_bytes(),
-            once_ek.as_bytes().as_slice(),
+            once_dk.encapsulation_key().to_bytes().as_slice(),
         ]
         .concat();
         Some(Self {
@@ -834,9 +848,7 @@ fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
 
 /// An answer to `offer`: a secret encapsulated to its one-time ML-KEM key.
 fn answer(offer: &[u8], rng: &mut Rng) -> Option<Theirs> {
-    let (ciphertext, secret) = encapsulation_key(&offer[CT_LEN + 32..])?
-        .encapsulate(rng)
-        .ok()?;
+    let (ciphertext, secret) = encapsulate(&encapsulation_key(&offer[CT_LEN + 32..])?, rng);
     Some(Theirs {
         offer: offer.to_vec(),
         hash: short(&Sha256::digest(offer)),
@@ -862,8 +874,8 @@ fn make_link(
     let their_once_x: [u8; 32] = rest[..32].try_into().ok()?;
     let decapsulate = |dk: &Dk, ct: &[u8]| -> Option<[u8; 32]> {
         // never fails for a ciphertext of the right length: a wrong one gives a secret nobody else has
-        let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
-        Some(dk.decapsulate(&ct).ok()?.into())
+        let ct = Ciphertext::try_from(ct).ok()?;
+        Some(dk.decapsulate(&ct).into())
     };
     let to_my_identity = Zeroizing::new(decapsulate(&identity.dk, their_ct)?);
     let to_my_once = Zeroizing::new(decapsulate(&peer.mine.once_dk, their_answer)?);
