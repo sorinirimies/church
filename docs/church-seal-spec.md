@@ -66,7 +66,7 @@ Three kinds, told by the first byte.
 - `key id`: 8 bytes naming the key set (5.3).
 - `number`: `u64le`, the message's place in the sender's chain, from 0.
 - `header` = bytes `0..17` (kind, key id, number).
-- `htag` = `tag(header_key, header)`. It is checked **before** any message key is derived, so that a forged frame cannot make the receiver do work for a number far ahead.
+- `htag` = `tag(sender_header_key, header)`. It is checked **before** any message key is derived, so that a forged frame cannot make the receiver do work for a number far ahead.
 - `ciphertext` = ChaCha20-Poly1305 of the message under the message key for `number`, **nonce all zeros**, associated data `header`. The nonce can be a constant because every message has a key of its own and a key is used once.
 
 The fixed overhead is 1 + 8 + 8 + 16 + 16 = **49 bytes**; an empty message is exactly 49 bytes.
@@ -114,7 +114,7 @@ The **hash of an offer** is the first 16 bytes of SHA-256 of its 2 304 bytes.
    1       8        16
 ```
 
-`ctag = tag(header_key, kind || key id)`. It tells the other side "I have the keys named `key id`", so that it may start sealing under them. 25 bytes.
+`ctag = tag(sender_confirmation_key, kind || key id)`; the reverse direction uses a different key. It tells the other side "I have the keys named `key id`", so that it may start sealing under them. 25 bytes.
 
 ## 5. The handshake
 
@@ -166,7 +166,9 @@ key(label) = HKDF-Expand(prk, info = context || label, 32 bytes)
 | `first to second` | the first chain key of the direction from `first` to `second` |
 | `second to first` | the first chain key of the other direction |
 | `key id` | the first 8 bytes are the **key id** |
-| `header` | the **header key** (authenticates data and confirm frames) |
+| `header first to second`, `header second to first` | directional data-header MAC keys |
+| `confirm first to second`, `confirm second to first` | directional key-confirmation MAC keys |
+| `resumption` | the symmetric root used only by resumption |
 
 A side sends with the chain key of its own direction and receives with the other. The keys are bound to the **names, both identities, and every byte exchanged**, so a hello from another session or another pair cannot produce them.
 
@@ -195,7 +197,7 @@ The old chain key is discarded: the key before cannot be worked out from the key
 
 For a data frame with number `n` under key set `K`: check `htag` first. If `n < next`: use the **kept** key for `n` if there is one (a message that was jumped over), else refuse (it was opened already, or is too old to have been kept). If `n - next > max_jump`: refuse and **start new keys** (a long gap is a lost peer or an attack; deriving that many keys would be work for the attacker). Otherwise step the chain to `n`, **keeping the message keys of the numbers jumped over** (at most `max_skipped`, the newest). Then decrypt; **the chain moves only if it opens**, so a frame with a good header and a forged body costs the receiver nothing it keeps.
 
-Defaults: `max_skipped` 256, `max_jump` 65 536 (`Settings::exposed()` lowers the jump to 4 096). Message and hello counters cannot wrap; recovery from hello exhaustion needs a new trust context, not reuse of counter values.
+Defaults: `max_skipped` 256, `max_jump` 65 536 (`Settings::exposed()` lowers the jump to 4 096). A directional chain carries at most 2^32 message numbers (0 through 2^32−1); at the limit, send control frames to establish fresh keys instead of using that chain. Hello counters cannot wrap; recovery from hello exhaustion needs a new trust context, not reuse of counter values.
 
 ### 6.3 Limits on unauthenticated work
 
@@ -204,28 +206,28 @@ Defaults: `max_skipped` 256, `max_jump` 65 536 (`Settings::exposed()` lowers the
 
 ## 6A. Resumption (optional extension)
 
-Off unless `Settings::resume` is on; additive to version 2 (a peer that does not know the frames ignores them, and the full handshake is what happens when resuming cannot). It gives two peers that had keys **new** keys from a secret they both kept, in two frames of 33 and 49 bytes and the usual 25-byte confirm, instead of the 9 kB handshake: for devices that sleep and for restarts.
+Off unless `Settings::resume` is on. It gives two peers that had keys **new** keys from a secret they both kept, in two frames of 49 and 65 bytes and the usual 25-byte confirm, instead of the 9 kB handshake: for devices that sleep and for restarts.
 
 **The root.** Every set of keys made by the handshake also gets a 32-byte `root` = `key("resumption")` of the key schedule of 5.2. When keys are **proven** (a data frame under them opened) the peer keeps the roots of them and of any set made as recently (two peers that resume at once each prove a different one), at most 4, newest first, and discards every older root. The roots are **secret**: whoever holds one can resume as that peer, as whoever holds the identity can. They can be exported separately from hello counters (`export_sessions` and `export_state`) or committed together using `Channel::persist_checkpoint`. Keep roots in a protected store. `CSR2` binds root records to local and peer identities and their PSK; legacy `CSR1` is not imported. An invalid or incompatible root requires a fresh full handshake. Checksums diagnose corruption, not rollback. Restore only trusted current checkpoints.
 
 ```
- REQ  (A -> B)   0x04 | rid (8) | n (8, u64le) | tag (16)                         33 bytes
- ACK  (B -> A)   0x05 | rid (8) | n (8) | nonce_b (16) | tag (16)                  49 bytes
+ REQ  (A -> B)   0x04 | rid (8) | n (8, u64le) | nonce_a (16) | tag (16)                  49 bytes
+ ACK  (B -> A)   0x05 | rid (8) | n (8) | nonce_a (16) | nonce_b (16) | tag (16)           65 bytes
  then            CONFIRM under the new keys (4.3), from A                         25 bytes
 ```
 
 - `rid = HMAC-SHA256(root, "resume id")[..8]`: which root.
 - `n` is a hello number of A's (it must be above every one B has taken from A, and B records it): a recorded REQ is refused before any key is made.
-- `nonce_b` is 16 fresh random bytes from B.
+- `nonce_a` and `nonce_b` are 16 fresh CSPRNG bytes from A and B respectively. A requires its outstanding `rid`, `n` and `nonce_a` to match the authenticated ACK.
 - `tag_key = HMAC-SHA256(root, "resume tag")`. The REQ tag is `tag(tag_key, REQ-bytes || names(A, B))`; the ACK tag is `tag(tag_key, ACK-bytes || names(B, A))` (names as in section 2, the sender first).
 
-**Keys.** Both sides compute `prk = HKDF-Extract(salt "church-seal v2 resume", ikm = root || n || nonce_b)` and, with the context `names(first, second) || rid` (first and second as in 5.2), the same labelled outputs as 5.2 (`first to second`, `second to first`, `key id`, `header`) and a **new root** (`resumption`). B makes its keys when it answers; A when the ACK arrives (A then knows B has them: A may seal at once, and its CONFIRM tells B). The new keys are **not** in use until a data frame under them opens, as for any keys (5.3).
+**Keys.** Both sides compute `prk = HKDF-Extract(salt "church-seal resume both nonces", ikm = root || n || nonce_a || nonce_b)` and, with the context `names(initiator, responder) || rid`, derive the same labelled outputs as 5.2, assigning directions by the sorted peer names. Initiator/responder order in the context is not sorted. B makes its keys when it answers; A when the ACK arrives (A then knows B has them: A may seal at once, and its CONFIRM tells B). The new keys are **not** in use until a data frame under them opens, as for any keys (5.3).
 
-**A peer that cannot resume.** A sends a REQ when it has no keys and holds a root, instead of a hello. B, if it holds no root named by `rid`, answers with a hello (the full handshake) when it answers unknown keys, and says nothing otherwise (an exposed peer: a 3.4 kB answer to a 33-byte request is what it refuses to give). A that gets no ACK sends another REQ (a new `n`, and the next root if it holds several), and after `resume_attempts` (3) unanswered drops its roots and falls back to the hello.
+**A peer that cannot resume.** A sends a REQ when it has no keys and holds a root, instead of a hello. B, if it holds no root named by `rid`, answers with a hello (the full handshake) when it answers unknown keys, and says nothing otherwise (an exposed peer: a 3.4 kB answer to a 49-byte request is what it refuses to give). A that gets no ACK sends another REQ (a new `n`, and the next root if it holds several), and after `resume_attempts` (3) unanswered drops its roots and falls back to the hello.
 
 **Forward secrecy.** The root of a resumed session is new, and the old root is discarded once the new keys are proven: a root stolen at one time does not open sessions resumed before it, and a copy of a root taken before a resumption cannot start another one after it (tested). What a stolen root does give is the **next** resumption (it can be the peer), exactly as a stolen identity can; and the resumed chains start fresh, but nothing here makes a resumption as strong as a full handshake against someone who has the root: the full handshake needs both ML-KEM secrets of the identity, a resumption needs only the root. Use it where that trade is wanted.
 
-**Not claimed.** Like the rest of this document it has had no review. The REQ/ACK pair has no formal model; its replay protection (the hello numbers) and its key separation (HKDF with `n` and `nonce_b`, the names and `rid` in the context) are the author's reasoning.
+**Not claimed.** Like the rest of this document it has had no review. The REQ/ACK pair has no formal model; its replay protection (the hello numbers) and its key separation (HKDF with `n` and both nonces, the ordered roles and `rid` in the context) are the author's reasoning.
 
 ## 7. Test vectors
 
@@ -272,8 +274,8 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 
 **Independent review checklist.** Review the handshake and resumption state machines against the security claims in this section, including state after restart or failed persistence. Check implementation conformance against the wire specification and `crates/church-seal/tests/vectors.json`. Record scope, revision, assumptions, findings, and unresolved questions before describing any part as independently reviewed. The vectors are conformance checks, not evidence of cryptographic security.
 
-See the [next wire version plan](church-seal-v3.md) for directional confirmation, fresh resumption inputs, alternative AKEs, and required independent evidence.
+See the [verification plan](church-seal-v3.md) for alternative AKEs and required independent evidence.
 
-## 10. Versions
+## 10. Compatibility
 
-This is **version 2** (it is in the salts and labels: `church-seal v2`). A change to any byte on the wire or to any derivation is a **new version**, a minor release of the crate at least, and a change to this document and to the vectors.
+Peers must use the same wire and key schedule. The development format uses directional authentication keys and both resumption nonces; it is incompatible with 0.8.0. Upgrade peers together and establish fresh sessions. There is no wire negotiation or fallback. The existing `church-seal v2` strings are literal labels, not a version advertised by the handshake.

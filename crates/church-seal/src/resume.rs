@@ -1,4 +1,4 @@
-//! Session resumption: a peer pair that has had keys can make **new** keys from a secret they both kept, with two frames of 33 and 49 bytes instead of the 9 kB
+//! Session resumption: a peer pair that has had keys can make **new** keys from a secret they both kept, with two frames of 49 and 65 bytes instead of the 9 kB
 //! handshake. For phones and microcontrollers that sleep, and for a peer that restarts and kept its [`export_sessions`](Channel::export_sessions).
 //!
 //! It is **off** unless [`Settings::resume`](crate::Settings::resume) is on, and it is additive: a peer that does not know it ignores the frames (they are kinds 4 and 5), and the full handshake
@@ -13,20 +13,19 @@
 //! # The protocol
 //!
 //! ```text
-//! A -> B   REQ  = 4 | rid(8) | n(8) | tag                         33 bytes
-//! B -> A   ACK  = 5 | rid(8) | n(8) | nonce_b(16) | tag           49 bytes
+//! A -> B   REQ  = 4 | rid(8) | n(8) | nonce_a(16) | tag                     49 bytes
+//! B -> A   ACK  = 5 | rid(8) | n(8) | nonce_a(16) | nonce_b(16) | tag       65 bytes
 //! A -> B   CONFIRM (the usual one, under the new keys)            25 bytes
 //! ```
 //!
 //! `rid` is 8 bytes of `HMAC(root, "resume id")` naming which root; `n` is a hello number of A's (it must be above every one B has taken from A, so a recorded REQ
-//! is refused); `nonce_b` is fresh from B; the tags are `HMAC-SHA256(HMAC(root, "resume tag"), frame || names(sender, receiver))[..16]`. Both sides then derive,
-//! with `HKDF-SHA256(salt "church-seal v2 resume", ikm = root || n || nonce_b)`, the same labelled keys as the handshake (`first to second`, `second to first`, `key id`,
-//! `header`) and a **new root** (`resumption`), with the context `names(first, second) || rid`.
+//! is refused); each nonce is fresh from its respective peer. Tags are `HMAC-SHA256(HMAC(root, "resume tag"), frame || names(sender, receiver))[..16]`.
+//! Both sides derive the same labelled outputs as the full handshake, using `HKDF-SHA256(salt "church-seal resume both nonces", ikm = root || n || nonce_a || nonce_b)`
+//! and the context `names(initiator, responder) || rid`.
 
 use super::{
-    ACK_LEN, Chain, Channel, Hkdf, Link, Opened, Peer, REQ_LEN, RESUME_ACK, RESUME_REQ, Receiving,
-    Sha256, TAG, confirm, derive, hello_key, issue_hello, mac, names, next_hello, short, tag,
-    tag_is_right,
+    ACK_LEN, Channel, Hkdf, Link, Opened, Peer, REQ_LEN, RESUME_ACK, RESUME_REQ, Sha256, TAG,
+    confirm, derive, hello_key, issue_hello, mac, names, next_hello, short, tag, tag_is_right,
 };
 use crate::state::StateError;
 use alloc::collections::BTreeMap;
@@ -54,7 +53,7 @@ fn binding(me: &str, identity: &super::Identity, name: &str, peer: &Peer) -> [u8
     mac(
         &*key,
         &[
-            b"church-seal v2 saved roots",
+            b"church-seal saved roots with directional confirmation",
             &identity.public.fingerprint(),
             &peer.public.fingerprint(),
         ],
@@ -73,44 +72,38 @@ fn resume_key(root: &[u8; 32]) -> [u8; 32] {
     derive(root, b"resume tag")
 }
 
-/// The keys of a resumed session, and its new root. Both sides compute the same from the same root, number and nonce.
+#[derive(Clone)]
+pub(crate) struct Pending {
+    n: u64,
+    nonce_a: [u8; 16],
+    root: Zeroizing<[u8; 32]>,
+}
+
+/// Session keys bind the two nonces and ordered initiator/responder roles.
 fn resumed_link(
     me: &str,
     node: &str,
     root: &[u8; 32],
     n: u64,
-    nonce_b: &[u8; 16],
+    nonces: &[u8; 32],
+    initiated: bool,
     now_ms: u64,
 ) -> Option<Link> {
     let i_am_first = me < node;
-    let mut ikm = Zeroizing::new([0u8; 56]);
+    let mut ikm = Zeroizing::new([0u8; 72]);
     ikm[..32].copy_from_slice(root);
     ikm[32..40].copy_from_slice(&n.to_le_bytes());
-    ikm[40..].copy_from_slice(nonce_b);
-    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2 resume"), ikm.as_slice());
+    ikm[40..].copy_from_slice(nonces);
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal resume both nonces"), ikm.as_slice());
     drop(ikm);
-    let (first, second) = if i_am_first { (me, node) } else { (node, me) };
-    let context = [names(first, second), rid(root).to_vec()].concat();
+    let (initiator, responder) = if initiated { (me, node) } else { (node, me) };
+    let context = [names(initiator, responder), rid(root).to_vec()].concat();
     let key = |label: &[u8]| -> Option<[u8; 32]> {
         let mut out = [0u8; 32];
         kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
         Some(out)
     };
-    let (f2s, s2f) = (key(b"first to second")?, key(b"second to first")?);
-    let (send, recv) = if i_am_first { (f2s, s2f) } else { (s2f, f2s) };
-    Some(Link {
-        kid: short(&key(b"key id")?),
-        header: key(b"header")?,
-        send: Chain { key: send, next: 0 },
-        recv: Receiving {
-            chain: Chain { key: recv, next: 0 },
-            skipped: BTreeMap::new(),
-        },
-        made_ms: now_ms,
-        order: 0,
-        send_ok: false,
-        root: key(b"resumption")?,
-    })
+    Link::from_schedule(key, i_am_first, now_ms)
 }
 
 fn remember(peer: &mut Peer, root: [u8; 32]) {
@@ -158,10 +151,12 @@ impl Channel {
         }
         state.resume_tries += 1;
         let n = next_hello(&mut self.hello_n)?;
-        let body = [&[RESUME_REQ][..], &rid(&root), &n.to_le_bytes()].concat();
+        let mut nonce_a = [0u8; 16];
+        self.rng.fill_bytes(&mut nonce_a);
+        let body = [&[RESUME_REQ][..], &rid(&root), &n.to_le_bytes(), &nonce_a].concat();
         let key = Zeroizing::new(resume_key(&root));
         let tag = tag(key.as_slice(), &[&body, &names(&self.me, peer)]);
-        state.resume_pending = Some((n, root));
+        state.resume_pending = Some(Pending { n, nonce_a, root });
         Some([body.as_slice(), &tag].concat())
     }
 
@@ -211,14 +206,15 @@ impl Channel {
         }
         let peer = self.peers.get_mut(from)?;
         peer.hello_seen = Some(n);
-        let mut nonce_b = [0u8; 16];
-        self.rng.fill_bytes(&mut nonce_b);
-        let mut link = resumed_link(&self.me, from, &root, n, &nonce_b, now_ms)?;
+        let mut nonces = [0u8; 32];
+        nonces[..16].copy_from_slice(body.get(17..33)?);
+        self.rng.fill_bytes(&mut nonces[16..]);
+        let mut link = resumed_link(&self.me, from, &root, n, &nonces, false, now_ms)?;
         link.order = peer.next_order;
         peer.next_order += 1;
         remember(peer, link.root);
         peer.add_link(link);
-        let ack = [&[RESUME_ACK][..], &rid(&root), &n.to_le_bytes(), &nonce_b].concat();
+        let ack = [&[RESUME_ACK][..], &rid(&root), &n.to_le_bytes(), &nonces].concat();
         let tag = tag(key.as_slice(), &[&ack, &names(&self.me, from)]);
         self.index();
         Some(Opened {
@@ -241,16 +237,20 @@ impl Channel {
         let (body, their_tag) = frame.split_last_chunk::<TAG>()?;
         let id: [u8; 8] = body.get(1..9)?.try_into().ok()?;
         let n = u64::from_le_bytes(body.get(9..17)?.try_into().ok()?);
-        let nonce_b: [u8; 16] = body.get(17..33)?.try_into().ok()?;
-        let (pending_n, root) = peer.resume_pending.as_ref()?;
-        if n != *pending_n || id != rid(root) {
+        let nonces: &[u8; 32] = body.get(17..49)?.try_into().ok()?;
+        let Pending {
+            n: pending_n,
+            nonce_a,
+            root,
+        } = peer.resume_pending.as_ref()?;
+        if n != *pending_n || nonces[..16] != *nonce_a || id != rid(root) {
             return None;
         }
         let key = Zeroizing::new(resume_key(root));
         if !tag_is_right(key.as_slice(), &[body, &names(from, &self.me)], their_tag) {
             return None;
         }
-        let mut link = resumed_link(&self.me, from, root, n, &nonce_b, now_ms)?;
+        let mut link = resumed_link(&self.me, from, root, n, nonces, true, now_ms)?;
         link.order = peer.next_order;
         peer.next_order += 1;
         // the peer made these keys before it answered: it has them

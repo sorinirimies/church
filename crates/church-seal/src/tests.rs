@@ -279,7 +279,14 @@ fn someone_who_takes_over_a_running_peer_cannot_read_what_was_sent_before() {
     for (thief, peer) in [(&mut thief_a, "b"), (&mut thief_b, "a")] {
         for link in &mut thief.peers.get_mut(peer).expect("a peer").links {
             keys.extend(link.recv.skipped.values().copied());
-            keys.extend([link.send.key, link.recv.chain.key, link.header]);
+            keys.extend([
+                link.send.key,
+                link.recv.chain.key,
+                link.send_header,
+                link.recv_header,
+                link.send_confirm,
+                link.recv_confirm,
+            ]);
             for _ in 0..2_000 {
                 keys.push(link.send.step().1);
                 keys.push(link.recv.chain.step().1);
@@ -602,7 +609,7 @@ fn a_frame_with_a_genuine_header_and_a_forged_body_does_not_move_the_chain() {
     let frames: Vec<Vec<u8>> = (0..6u8).map(|n| frame(&mut a, &[n])).collect();
     let link = &a.peers["b"].links[0];
     let header = [&[DATA][..], &link.kid, &200u64.to_le_bytes()].concat();
-    let header_tag = tag(&link.header, &[&header]);
+    let header_tag = tag(&link.send_header, &[&header]);
     let forged = [header.as_slice(), &header_tag, &[0u8; 40]].concat();
     assert!(b.open("a", &forged, 0).rejected);
     let state = &b.peers["a"].links[0].recv;
@@ -985,6 +992,11 @@ fn a_confirmation_counts_only_from_someone_with_the_keys() {
     let third = a.open("b", &second, 0).reply.remove(0);
     let confirm = b.open("a", &third, 0).reply.remove(0);
     assert!(!a.peers["b"].links[0].send_ok, "not before b says so");
+    let outgoing = super::confirm(&a.peers["b"].links[0]);
+    assert!(
+        a.open("b", &outgoing, 0).rejected,
+        "wrong confirmation direction"
+    );
     let mut forged = confirm.clone();
     let last = forged.len() - 1;
     forged[last] ^= 1;
@@ -1607,7 +1619,7 @@ fn a_data_frame_is_what_the_spec_says_computed_from_the_keys_of_the_session() {
     {
         let link = &a.peers["b"].links[0];
         kid = link.kid;
-        header_key = link.header;
+        header_key = link.send_header;
         chain = (link.send.key, link.send.next);
     }
     for n in 0..3u64 {
@@ -1713,7 +1725,14 @@ fn the_hello_tag_key_and_the_session_labels_are_the_hkdf_the_spec_names() {
         b.peers["a"].links[0].send.key,
         a.peers["b"].links[0].recv.chain.key
     );
-    assert_eq!(a.peers["b"].links[0].header, b.peers["a"].links[0].header);
+    let (la, lb) = (&a.peers["b"].links[0], &b.peers["a"].links[0]);
+    assert_eq!(la.send_header, lb.recv_header);
+    assert_eq!(la.recv_header, lb.send_header);
+    assert_eq!(la.send_confirm, lb.recv_confirm);
+    assert_eq!(la.recv_confirm, lb.send_confirm);
+    assert_ne!(la.send_header, la.recv_header);
+    assert_ne!(la.send_confirm, la.recv_confirm);
+    assert_ne!(la.send_confirm, la.send_header);
     assert_ne!(
         a.peers["b"].links[0].send.key,
         a.peers["b"].links[0].recv.chain.key
@@ -1729,12 +1748,12 @@ fn the_session_keys_depend_on_every_input_the_spec_lists_and_both_sides_get_the_
     connect(&mut a, &mut b);
     let (la, lb) = (&a.peers["b"].links[0], &b.peers["a"].links[0]);
     // the same keys on both sides, in the crossed directions
-    assert_eq!((la.kid, la.header), (lb.kid, lb.header));
+    assert_eq!((la.kid, la.send_header), (lb.kid, lb.recv_header));
     // different pairs of peers never share keys
     let (mut c, mut d) = pair();
     connect(&mut c, &mut d);
     assert_ne!(c.peers["b"].links[0].kid, la.kid);
-    assert_ne!(c.peers["b"].links[0].header, la.header);
+    assert_ne!(c.peers["b"].links[0].send_header, la.send_header);
     // a pre-shared key changes everything
     let (ia, ib) = (
         Identity::from_secret_bytes(&[1; 96]),
@@ -1828,7 +1847,7 @@ fn the_offer_and_the_hello_are_laid_out_as_the_spec_says() {
         "a confirm is 25 bytes of kind 3"
     );
     assert_eq!(&confirm[0][1..1 + KEY_ID], &a.peers["b"].links[0].kid);
-    assert_eq!(a.peers["b"].links[0].header.len(), 32);
+    assert_eq!(a.peers["b"].links[0].send_header.len(), 32);
 }
 
 /// The key schedule of section 5.2 recomputed from the secrets of a real session, in the order the spec states, with an HKDF built in the test: the keys must be
@@ -1917,7 +1936,10 @@ fn the_key_schedule_of_the_spec_reproduces_the_keys_of_a_real_session() {
         key(b"key id")[..KEY_ID],
         "key id = the first 8 bytes of key(\"key id\")"
     );
-    assert_eq!(link.header, key(b"header"), "header key = key(\"header\")");
+    assert_eq!(link.send_header, key(b"header first to second"));
+    assert_eq!(link.recv_header, key(b"header second to first"));
+    assert_eq!(link.send_confirm, key(b"confirm first to second"));
+    assert_eq!(link.recv_confirm, key(b"confirm second to first"));
     // a is first ("a" < "b"): it sends first-to-second and receives second-to-first
     assert_eq!(link.send.key, key(b"first to second"));
     assert_eq!(link.recv.chain.key, key(b"second to first"));
@@ -1988,7 +2010,7 @@ fn state_is_the_hello_numbers_and_never_a_key() {
     let link = &b.peers["a"].links[0];
     for secret in [
         &link.kid[..],
-        &link.header[..],
+        &link.send_header[..],
         &link.send.key[..],
         &link.recv.chain.key[..],
     ] {
@@ -2274,7 +2296,34 @@ fn lost_confirmation_retries_control_without_sealing_under_a_pending_link() {
 }
 
 #[test]
-fn a_v2_confirmation_does_not_refresh_peer_liveness() {
+fn a_message_limit_triggers_rekey_without_sealing_under_exhausted_keys() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let old = a.peers["b"].links[0].kid;
+    a.peers.get_mut("b").expect("trusted peer").links[0]
+        .send
+        .next = MESSAGE_LIMIT;
+    assert!(!a.is_ready("b"));
+    let first = a.seal("b", b"not under the old key");
+    assert!(!first.sealed && first.frames[0][0] == HELLO);
+    let retry = a.seal("b", b"still pending");
+    assert!(!retry.sealed && retry.frames[0][0] == HELLO);
+    // Retrying does not replace the offer while its answer is on the way.
+    assert_eq!(
+        &first.frames[0][HELLO_HEAD..HELLO_HEAD + OFFER],
+        &retry.frames[0][HELLO_HEAD..HELLO_HEAD + OFFER]
+    );
+    assert!(carry(&mut a, "a", &mut b, "b", first.frames).is_empty());
+    let fresh = frame(&mut a, b"fresh");
+    assert_ne!(&fresh[1..=KEY_ID], &old);
+    assert_eq!(
+        b.open("a", &fresh, 1).message.as_deref(),
+        Some(&b"fresh"[..])
+    );
+}
+
+#[test]
+fn a_confirmation_does_not_refresh_peer_liveness() {
     let (mut a, mut b) = pair();
     connect(&mut a, &mut b);
     let _ = send(&mut a, &mut b, b"ready");
@@ -2339,6 +2388,35 @@ fn resumed_duo(settings: Settings) -> Duo {
         pa,
         pb,
     }
+}
+
+#[test]
+fn resumption_matches_the_pending_initiator_nonce_as_well_as_the_number() {
+    let d = resumed_duo(resume_settings());
+    let saved = d.a.export_sessions();
+    let initiator = |seed| {
+        let mut a = Channel::with(
+            "a",
+            Identity::from_secret_bytes(&d.sa),
+            resume_settings(),
+            Seeded(seed),
+        )
+        .numbering_hellos_from(7);
+        assert!(a.trust("b", &d.pb));
+        a.import_sessions(&saved).expect("valid roots");
+        a
+    };
+    let (mut original, mut other) = (initiator(11), initiator(12));
+    let (_, mut responder) = restarted(&d, resume_settings(), None, Some(&d.b.export_sessions()));
+    let request = original.seal("b", b"resume").frames.remove(0);
+    let different = other.seal("b", b"resume").frames.remove(0);
+    assert_eq!(&request[..17], &different[..17]);
+    assert_ne!(&request[17..33], &different[17..33]);
+    let ack = responder.open("a", &request, 0).reply.remove(0);
+    assert!(other.open("b", &ack, 0).rejected);
+    assert!(!other.is_ready("b"));
+    assert!(!original.open("b", &ack, 0).rejected);
+    assert!(original.is_ready("b"));
 }
 
 #[test]
@@ -2476,7 +2554,7 @@ fn a_restarted_pair_resumes_with_two_small_frames_and_new_keys_and_talks_both_wa
     let old_kid = d.a.peers["b"].links[0].kid;
     let (mut a, mut b) = restarted(&d, resume_settings(), Some(&sa), Some(&sb));
     assert!(a.can_resume("b") && b.can_resume("a"));
-    // a's message finds no keys: a request (33 bytes) goes, not the 9 kB handshake
+    // a's message finds no keys: a request goes, not the 9 kB handshake
     let first = a.seal("b", b"x");
     assert!(!first.sealed);
     assert_eq!(
@@ -2485,14 +2563,14 @@ fn a_restarted_pair_resumes_with_two_small_frames_and_new_keys_and_talks_both_wa
             first.frames[0].len(),
             first.frames[0][0]
         ),
-        (1, 33, 4)
+        (1, REQ_LEN, RESUME_REQ)
     );
     let (_, _, bytes) = carry_all(&mut a, &mut b, first.frames, 10);
-    // the whole resumption: request 33, answer 49, confirm 25
+    // the whole resumption: request 49, answer 65, confirm 25
     assert_eq!(
         bytes,
-        33 + 49 + 25,
-        "107 bytes where the handshake is about 9 200"
+        REQ_LEN + ACK_LEN + 25,
+        "139 bytes where the handshake is about 9 200"
     );
     assert_ne!(a.peers["b"].links[0].kid, old_kid, "new keys, not the old");
     assert_eq!(a.peers["b"].links[0].kid, b.peers["a"].links[0].kid);
@@ -2534,7 +2612,7 @@ fn resumption_is_off_by_default_and_then_a_restart_pays_the_full_handshake_and_n
     let mut off = Channel::with_settings("b", Identity::generate(), Settings::default());
     assert!(off.trust("a", &c.public()) && c.trust("b", &off.public()));
     let _ = &mut e;
-    let fake_request = vec![4u8; 33];
+    let fake_request = vec![RESUME_REQ; REQ_LEN];
     assert!(off.open("a", &fake_request, 0).rejected);
 }
 
@@ -2553,7 +2631,7 @@ fn a_peer_that_lost_its_root_is_given_up_on_after_the_attempts_and_the_full_hand
         let f = a.seal("b", b"x");
         assert_eq!(f.frames[0][0], 4, "request {attempt}");
         let (.., bytes) = carry_all(&mut a, &mut b, f.frames, 10 * attempt);
-        assert_eq!(bytes, 33, "unanswered: b knows no such root");
+        assert_eq!(bytes, REQ_LEN, "unanswered: b knows no such root");
     }
     assert!(a.can_resume("b"), "still held until the attempts are used");
     let f = a.seal("b", b"x");
@@ -2655,7 +2733,7 @@ fn a_root_stolen_before_a_resumption_cannot_resume_after_it() {
     let mut d = resumed_duo(resume_settings());
     let before = d.a.export_sessions();
     let sb = d.b.export_sessions();
-    // b is an exposed peer: it does not answer a root it does not hold (answering would be a 3 kB reply to a 33-byte request)
+    // b is an exposed peer: it does not answer a root it does not hold (answering would be a 3 kB reply to a 49-byte request)
     let strict = Settings {
         resume: true,
         answer_unknown_keys: false,

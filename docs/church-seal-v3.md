@@ -1,6 +1,6 @@
-# Church Seal: next wire version
+# Church Seal: remaining protocol work and verification
 
-Design and verification plan, not a wire specification. The v2 hardening keeps the wire bytes unchanged. Do not regenerate v2 wire vectors for a v3 change.
+The current development wire already uses directional header and confirmation keys, both resumption nonces and ordered resumption roles, and a per-direction message cap. Older peers must upgrade together. This document lists remaining design and verification work; the wire spec and vectors describe the implemented format.
 
 ## Decide whether to keep a custom handshake
 

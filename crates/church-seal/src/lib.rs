@@ -134,8 +134,8 @@ const CONFIRM: u8 = 3;
 const RESUME_REQ: u8 = 4;
 const RESUME_ACK: u8 = 5;
 /// The sizes of those frames.
-const REQ_LEN: usize = 1 + 8 + 8 + TAG;
-const ACK_LEN: usize = 1 + 8 + 8 + 16 + TAG;
+const REQ_LEN: usize = 1 + 8 + 8 + 16 + TAG;
+const ACK_LEN: usize = 1 + 8 + 8 + 16 + 16 + TAG;
 /// The bytes of a hash that names an offer.
 const HASH: usize = 16;
 /// The bytes that name a pair's keys on the wire.
@@ -143,6 +143,8 @@ const KEY_ID: usize = 8;
 const TAG: usize = 16;
 /// A data frame's header: its kind, the keys it is under, its number.
 const HEADER: usize = 1 + KEY_ID + 8;
+/// Rekey before any chain reaches this many messages, independently of counter wraparound.
+const MESSAGE_LIMIT: u64 = 1 << 32;
 /// Offers of a peer kept at a time (the one in use, and newer ones not yet proven by a message).
 const OFFERS: usize = 4;
 
@@ -577,7 +579,10 @@ struct Link {
     /// Names the keys on the wire.
     kid: [u8; KEY_ID],
     /// Authenticates a frame's header (which keys, which number) before any message key is derived for it.
-    header: [u8; 32],
+    send_header: [u8; 32],
+    recv_header: [u8; 32],
+    send_confirm: [u8; 32],
+    recv_confirm: [u8; 32],
     send: Chain,
     recv: Receiving,
     /// When the keys were made (the caller's clock).
@@ -594,7 +599,10 @@ struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.root.zeroize();
-        self.header.zeroize();
+        self.send_header.zeroize();
+        self.recv_header.zeroize();
+        self.send_confirm.zeroize();
+        self.recv_confirm.zeroize();
     }
 }
 
@@ -693,7 +701,7 @@ struct Peer {
     /// The roots a resumption may start from, newest first ([`Settings::resume`]).
     roots: Vec<[u8; 32]>,
     /// The request for a resumption that is waiting for its answer: its number and the root it was made with, and how many have gone unanswered.
-    resume_pending: Option<(u64, Zeroizing<[u8; 32]>)>,
+    resume_pending: Option<resume::Pending>,
     resume_tries: u32,
 }
 
@@ -916,31 +924,52 @@ fn make_link(
         kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
         Some(out)
     };
-    let (first_to_second, second_to_first) = (key(b"first to second")?, key(b"second to first")?);
-    let (send, recv) = if i_am_first {
-        (first_to_second, second_to_first)
-    } else {
-        (second_to_first, first_to_second)
-    };
-    Some(Link {
-        kid: short(&key(b"key id")?),
-        header: key(b"header")?,
-        send: Chain { key: send, next: 0 },
-        recv: Receiving {
-            chain: Chain { key: recv, next: 0 },
-            skipped: BTreeMap::new(),
-        },
-        made_ms: now_ms,
-        order: 0,
-        send_ok: false,
-        root: key(b"resumption")?,
-    })
+    Link::from_schedule(key, i_am_first, now_ms)
 }
 
-/// "I have these keys": the kind, the keys' name, and a tag only someone with the keys can make.
+impl Link {
+    fn from_schedule(
+        key: impl Fn(&[u8]) -> Option<[u8; 32]>,
+        i_am_first: bool,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let pair = |forward, backward| {
+            let first = key(forward)?;
+            let second = key(backward)?;
+            Some(if i_am_first {
+                (first, second)
+            } else {
+                (second, first)
+            })
+        };
+        let (send, recv) = pair(&b"first to second"[..], &b"second to first"[..])?;
+        let (send_header, recv_header) =
+            pair(b"header first to second", b"header second to first")?;
+        let (send_confirm, recv_confirm) =
+            pair(b"confirm first to second", b"confirm second to first")?;
+        Some(Self {
+            kid: short(&key(b"key id")?),
+            send_header,
+            recv_header,
+            send_confirm,
+            recv_confirm,
+            send: Chain { key: send, next: 0 },
+            recv: Receiving {
+                chain: Chain { key: recv, next: 0 },
+                skipped: BTreeMap::new(),
+            },
+            made_ms: now_ms,
+            order: 0,
+            send_ok: false,
+            root: key(b"resumption")?,
+        })
+    }
+}
+
+/// "I have these keys": the kind, the keys' name, and a tag under the sender's confirmation key.
 fn confirm(link: &Link) -> Vec<u8> {
     let body = [&[CONFIRM][..], &link.kid].concat();
-    let tag = tag(&link.header, &[&body]);
+    let tag = tag(&link.send_confirm, &[&body]);
     [body.as_slice(), &tag].concat()
 }
 
@@ -1240,7 +1269,7 @@ impl Channel {
         self.peers.get(peer).is_some_and(|p| {
             p.links
                 .iter()
-                .any(|link| link.send_ok && link.send.next < u64::MAX)
+                .any(|link| link.send_ok && link.send.next < MESSAGE_LIMIT)
         })
     }
 
@@ -1387,7 +1416,7 @@ impl Channel {
         };
         if state.links.is_empty() {
             self.not_sent += 1;
-            // no key yet, but a secret kept from before: ask to resume (33 bytes) instead of the full handshake (9 kB)
+            // no key yet, but a secret kept from before: ask to resume (49 bytes) instead of the full handshake (9 kB)
             if self.settings.resume
                 && let Some(request) = self.resume_request(peer)
             {
@@ -1417,16 +1446,25 @@ impl Channel {
                 sealed: false,
             };
         };
-        if link.send.next == u64::MAX {
+        if link.send.next >= MESSAGE_LIMIT {
             self.not_sent += 1;
+            let first = link.send.next == MESSAGE_LIMIT;
+            link.send.next = MESSAGE_LIMIT + 1;
+            let frames = if first {
+                self.rekey(peer)
+            } else {
+                issue_hello(&mut self.hello_n, &self.me, peer, state)
+                    .into_iter()
+                    .collect()
+            };
             return Sealing {
-                frames: self.rekey(peer),
+                frames,
                 sealed: false,
             };
         }
         let (n, mut key) = link.send.step();
         let header = [&[DATA][..], &link.kid, &n.to_le_bytes()].concat();
-        let header_tag = tag(&link.header, &[&header]);
+        let header_tag = tag(&link.send_header, &[&header]);
         let sealed = ChaCha20Poly1305::new(&key.into()).encrypt(
             &Nonce::default(),
             Payload {
@@ -1479,7 +1517,7 @@ impl Channel {
         } else if frame.first() != Some(&CONFIRM)
             && let Some(p) = self.peers.get_mut(peer)
         {
-            // A confirmation in v2 has no freshness and is not directional.
+            // A confirmation authenticates a role, but does not establish freshness.
             p.heard_at = Some(now_ms);
             p.silent_since = None;
         }
@@ -1636,7 +1674,7 @@ impl Channel {
             return false;
         };
         // Confirmation never proves freshness or updates the silence timer.
-        if !tag_is_right(&link.header, &[body], tag) {
+        if !tag_is_right(&link.recv_confirm, &[body], tag) {
             return false;
         }
         link.send_ok = true;
@@ -1678,10 +1716,10 @@ impl Channel {
             return out;
         };
         // which keys and which number, said by the peer and nobody else: only then is anything derived
-        if !tag_is_right(&link.header, &[header], header_tag) {
+        if !tag_is_right(&link.recv_header, &[header], header_tag) {
             return refused;
         }
-        if n == u64::MAX || (n < link.recv.chain.next && !link.recv.skipped.contains_key(&n)) {
+        if n >= MESSAGE_LIMIT || (n < link.recv.chain.next && !link.recv.skipped.contains_key(&n)) {
             return refused;
         }
         // On a copy: the chain moves only for a message that opens.

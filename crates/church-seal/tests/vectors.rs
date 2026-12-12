@@ -123,7 +123,7 @@ fn session() -> Vec<Line> {
     lines.push(("7 bob -> alice data \"\"".into(), data4.clone()));
     assert_eq!(a.open("bob", &data4, 0).message.as_deref(), Some(&b""[..]));
 
-    // a restart that kept the identities and the sessions (one root per peer), and a resumption: 33, 49 and 25 bytes
+    // a restart that kept the identities and the sessions (one root per peer), and a resumption: 49, 65 and 25 bytes
     let (sessions_a, sessions_b) = (a.export_sessions(), b.export_sessions());
     lines.push(("8 alice sessions (secret)".into(), sessions_a.clone()));
     lines.push(("9 bob sessions (secret)".into(), sessions_b.clone()));
@@ -226,10 +226,10 @@ fn the_session_is_the_same_every_time_and_its_sizes_are_the_ones_the_spec_states
     assert_eq!(size("1 alice"), 1 + 8 + 2_304 + 16 + 1 + 16);
     // with an answer to the peer's offer: + the 1 088-byte ciphertext
     assert_eq!(size("2 bob"), 1 + 8 + 2_304 + 16 + 1 + 1_088 + 16);
-    // a resumption: 33 + 49 + 25 bytes, against the handshake's 2 346 + 3 434 + 3 434 + 25
+    // a resumption: 49 + 65 + 25 bytes, against the handshake's 2 346 + 3 434 + 3 434 + 25
     assert_eq!(
         (size("10 alice"), size("11 bob"), size("12 alice")),
-        (33, 49, 25)
+        (49, 65, 25)
     );
     // CSR2 adds a 32-byte trust binding per peer. This is a disk-format change, not a wire change.
     assert_eq!(size("8 alice sessions"), 4 + 4 + (2 + 3 + 32 + 1 + 32) + 8);
