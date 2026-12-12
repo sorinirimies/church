@@ -162,13 +162,13 @@ async fn speaking_as_a_node_needs_both_of_its_secrets_the_classical_and_the_post
     // someone with the node's X25519 secret (say, a quantum computer worked it out from the public key) but not its ML-KEM secret
     let mut only_classical = seed;
     only_classical[40] ^= 1;
-    let (sent, rejected) = heard(
+    let (sent, _) = heard(
         Identity::from_secret_bytes(&only_classical),
         real().public(),
     )
     .await;
+    // A hello can be accepted with the classical secret. Without a valid confirmation, no application data follows.
     assert_eq!(sent, Ok(Confirmation::Undelivered));
-    assert!(rejected > 0);
 
     // someone with its ML-KEM secret (say, ML-KEM turned out to be flawed) but not its X25519 secret
     let mut only_post_quantum = seed;
@@ -744,6 +744,36 @@ async fn a_store_that_fails_to_load_holds_damage_or_cannot_be_written_is_counted
         1,
         "the frame went as a hello: the node carries on"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strict_checkpoint_withholds_control_frames_and_retries_unconfirmed_writes() {
+    use church_actor::StateStore;
+    use std::sync::atomic::Ordering::SeqCst;
+    let net = MemoryNetwork::new();
+    let wire = Wire::default();
+    let store = Arc::new(MemStore::default());
+    let transport = Tap {
+        inner: net.endpoint(&NodeId::new("a")),
+        wire: Arc::clone(&wire),
+    };
+    let sealed = Sealed::new(transport, &NodeId::new("a"), Identity::generate())
+        .with_checkpoint_store(store.clone())
+        .expect("initial checkpoint");
+    assert!(sealed.trust(&idb(), &Identity::generate().public()));
+    let initial = store.load().expect("read checkpoint");
+    store.fail_save.store(true, SeqCst);
+    sealed.rekey(&idb()).await.expect("transport available");
+    assert!(wire.lock().expect("wire").is_empty());
+    assert_eq!(sealed.state_errors(), 1);
+    assert_eq!(store.load().expect("read checkpoint"), initial);
+    store.fail_save.store(false, SeqCst);
+    sealed
+        .checkpoint_now()
+        .expect("retry without a new mutation");
+    assert_ne!(store.load().expect("read checkpoint"), initial);
+    sealed.rekey(&idb()).await.expect("persist and send");
+    assert_eq!(wire.lock().expect("wire").len(), 1);
 }
 
 /// A node "name" whose channel has resumption on and whose roots are in `sessions`.

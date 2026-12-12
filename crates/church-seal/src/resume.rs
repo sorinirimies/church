@@ -25,20 +25,44 @@
 
 use super::{
     ACK_LEN, Chain, Channel, Hkdf, Link, Opened, Peer, REQ_LEN, RESUME_ACK, RESUME_REQ, Receiving,
-    Sha256, TAG, confirm, derive, hello, names, next_hello, short, tag, tag_is_right,
+    Sha256, TAG, confirm, derive, hello_key, issue_hello, mac, names, next_hello, short, tag,
+    tag_is_right,
 };
 use crate::state::StateError;
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use rand_core::RngCore;
 use sha2::Digest;
-use zeroize::Zeroize;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 /// How many roots a peer keeps: the newest, and those a resumption in doubt may still need (a lost ACK, or two peers resuming at once).
 const MAX_ROOTS: usize = 4;
-const MAGIC: &[u8; 4] = b"CSR1";
+const MAGIC: &[u8; 4] = b"CSR2";
+
+#[derive(Clone)]
+pub(crate) struct SavedRoots {
+    binding: [u8; 32],
+    roots: Zeroizing<Vec<[u8; 32]>>,
+}
+
+fn binding(me: &str, identity: &super::Identity, name: &str, peer: &Peer) -> [u8; 32] {
+    use hmac::Mac;
+    let key = Zeroizing::new(hello_key(peer, me, name));
+    mac(
+        &*key,
+        &[
+            b"church-seal v2 saved roots",
+            &identity.public.fingerprint(),
+            &peer.public.fingerprint(),
+        ],
+    )
+    .finalize()
+    .into_bytes()
+    .into()
+}
 const SUM: usize = 8;
 
 fn rid(root: &[u8; 32]) -> [u8; 8] {
@@ -59,9 +83,12 @@ fn resumed_link(
     now_ms: u64,
 ) -> Option<Link> {
     let i_am_first = me < node;
-    let mut ikm = [root.as_slice(), &n.to_le_bytes(), nonce_b].concat();
-    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2 resume"), &ikm);
-    ikm.zeroize();
+    let mut ikm = Zeroizing::new([0u8; 56]);
+    ikm[..32].copy_from_slice(root);
+    ikm[32..40].copy_from_slice(&n.to_le_bytes());
+    ikm[40..].copy_from_slice(nonce_b);
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2 resume"), ikm.as_slice());
+    drop(ikm);
     let (first, second) = if i_am_first { (me, node) } else { (node, me) };
     let context = [names(first, second), rid(root).to_vec()].concat();
     let key = |label: &[u8]| -> Option<[u8; 32]> {
@@ -87,9 +114,16 @@ fn resumed_link(
 }
 
 fn remember(peer: &mut Peer, root: [u8; 32]) {
-    peer.roots.retain(|r| *r != root);
+    if let Some(i) = peer.roots.iter().position(|r| *r == root) {
+        peer.roots.remove(i).zeroize();
+    }
+    if peer.roots.len() == MAX_ROOTS {
+        if let Some(last) = peer.roots.last_mut() {
+            last.zeroize();
+        }
+        peer.roots.pop();
+    }
     peer.roots.insert(0, root);
-    peer.roots.truncate(MAX_ROOTS);
 }
 
 impl Channel {
@@ -107,9 +141,11 @@ impl Channel {
         }
         let state = self.peers.get_mut(peer)?;
         // the newest root first, and on each retry the next: a peer that made two sets of keys at once may know only one of them
-        let root = *state
-            .roots
-            .get(state.resume_tries as usize % state.roots.len().max(1))?;
+        let root = Zeroizing::new(
+            *state
+                .roots
+                .get(state.resume_tries as usize % state.roots.len().max(1))?,
+        );
         if state.resume_tries >= self.settings.resume_attempts {
             // the peer does not answer: it has lost the root. The full handshake is the way back.
             for r in &mut state.roots {
@@ -121,10 +157,11 @@ impl Channel {
             return None;
         }
         state.resume_tries += 1;
-        let n = next_hello(&mut self.hello_n);
-        state.resume_pending = Some((n, root));
+        let n = next_hello(&mut self.hello_n)?;
         let body = [&[RESUME_REQ][..], &rid(&root), &n.to_le_bytes()].concat();
-        let tag = tag(&resume_key(&root), &[&body, &names(&self.me, peer)]);
+        let key = Zeroizing::new(resume_key(&root));
+        let tag = tag(key.as_slice(), &[&body, &names(&self.me, peer)]);
+        state.resume_pending = Some((n, root));
         Some([body.as_slice(), &tag].concat())
     }
 
@@ -144,8 +181,13 @@ impl Channel {
         let n = u64::from_le_bytes(body.get(9..17)?.try_into().ok()?);
         let Some(root) = peer.roots.iter().find(|r| rid(r) == id).copied() else {
             // a root this peer does not hold (it lost it, or never had it): the full handshake, when answering unknown keys is allowed
-            if self.settings.answer_unknown_keys {
-                let reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
+            if self.settings.answer_unknown_keys
+                && peer
+                    .hello_again_at
+                    .is_none_or(|at| now_ms.saturating_sub(at) >= self.settings.hello_again_ms)
+            {
+                peer.hello_again_at = Some(now_ms);
+                let reply = vec![issue_hello(&mut self.hello_n, &self.me, from, peer)?];
                 return Some(Opened {
                     reply,
                     rejected: true,
@@ -154,17 +196,20 @@ impl Channel {
             }
             return None;
         };
-        if !tag_is_right(
-            &resume_key(&root),
-            &[body, &names(from, &self.me)],
-            their_tag,
-        ) {
+        let root = Zeroizing::new(root);
+        let key = Zeroizing::new(resume_key(&root));
+        if !tag_is_right(key.as_slice(), &[body, &names(from, &self.me)], their_tag) {
             return None;
         }
         // a recorded request is a request numbered no higher than one taken: refused before any key is made
         if peer.hello_seen.is_some_and(|seen| n <= seen) {
             return None;
         }
+        if !self.hello_budget_allows(now_ms) {
+            self.shed += 1;
+            return None;
+        }
+        let peer = self.peers.get_mut(from)?;
         peer.hello_seen = Some(n);
         let mut nonce_b = [0u8; 16];
         self.rng.fill_bytes(&mut nonce_b);
@@ -172,9 +217,9 @@ impl Channel {
         link.order = peer.next_order;
         peer.next_order += 1;
         remember(peer, link.root);
-        peer.links.push(link);
+        peer.add_link(link);
         let ack = [&[RESUME_ACK][..], &rid(&root), &n.to_le_bytes(), &nonce_b].concat();
-        let tag = tag(&resume_key(&root), &[&ack, &names(&self.me, from)]);
+        let tag = tag(key.as_slice(), &[&ack, &names(&self.me, from)]);
         self.index();
         Some(Opened {
             reply: vec![[ack.as_slice(), &tag].concat()],
@@ -197,18 +242,15 @@ impl Channel {
         let id: [u8; 8] = body.get(1..9)?.try_into().ok()?;
         let n = u64::from_le_bytes(body.get(9..17)?.try_into().ok()?);
         let nonce_b: [u8; 16] = body.get(17..33)?.try_into().ok()?;
-        let (pending_n, root) = peer.resume_pending?;
-        if n != pending_n || id != rid(&root) {
+        let (pending_n, root) = peer.resume_pending.as_ref()?;
+        if n != *pending_n || id != rid(root) {
             return None;
         }
-        if !tag_is_right(
-            &resume_key(&root),
-            &[body, &names(from, &self.me)],
-            their_tag,
-        ) {
+        let key = Zeroizing::new(resume_key(root));
+        if !tag_is_right(key.as_slice(), &[body, &names(from, &self.me)], their_tag) {
             return None;
         }
-        let mut link = resumed_link(&self.me, from, &root, n, &nonce_b, now_ms)?;
+        let mut link = resumed_link(&self.me, from, root, n, &nonce_b, now_ms)?;
         link.order = peer.next_order;
         peer.next_order += 1;
         // the peer made these keys before it answered: it has them
@@ -217,7 +259,7 @@ impl Channel {
         peer.resume_pending = None;
         peer.resume_tries = 0;
         let confirmation = confirm(&link);
-        peer.links.push(link);
+        peer.add_link(link);
         self.index();
         Some(Opened {
             reply: vec![confirmation],
@@ -233,18 +275,25 @@ impl Channel {
             .peers
             .iter()
             .filter(|(_, p)| !p.roots.is_empty())
-            .map(|(name, p)| (name.as_str(), &p.roots))
+            .map(|(name, p)| {
+                (
+                    name.as_str(),
+                    binding(&self.me, &self.identity, name, p),
+                    p.roots.as_slice(),
+                )
+            })
             .chain(
                 self.pending_roots
                     .iter()
-                    .map(|(name, roots)| (name.as_str(), roots)),
+                    .map(|(name, saved)| (name.as_str(), saved.binding, saved.roots.as_slice())),
             )
             .collect();
         out.extend_from_slice(&u32::try_from(kept.len()).unwrap_or(u32::MAX).to_le_bytes());
-        for (name, roots) in kept {
+        for (name, binding, roots) in kept {
             let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
             out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
             out.extend_from_slice(name);
+            out.extend_from_slice(&binding);
             out.push(u8::try_from(roots.len()).unwrap_or(u8::MAX));
             for root in roots {
                 out.extend_from_slice(root);
@@ -258,11 +307,13 @@ impl Channel {
     /// [`export_sessions`](Self::export_sessions), only when it differs from the last time this was called. Save what it gives **before** sending the frame that the
     /// change came with (the reply to a resumption, or a confirmation): a root that is used and not kept cannot be resumed from.
     pub fn take_sessions_if_changed(&mut self) -> Option<Vec<u8>> {
-        let now = self.export_sessions();
-        if now == self.last_sessions {
+        let mut now = self.export_sessions();
+        let digest = Sha256::digest(&now).into();
+        if self.last_sessions == Some(digest) {
+            now.zeroize();
             return None;
         }
-        self.last_sessions.clone_from(&now);
+        self.last_sessions = Some(digest);
         Some(now)
     }
 
@@ -279,25 +330,38 @@ impl Channel {
             return Err(StateError::Damaged);
         }
         let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(StateError::Damaged)?;
-        let mut parsed: Vec<(String, Vec<[u8; 32]>)> = Vec::new();
+        let mut parsed = BTreeMap::new();
         for _ in 0..u32::from_le_bytes(*count) {
             let (len, r) = rest.split_first_chunk::<2>().ok_or(StateError::Damaged)?;
             let (name, r) = r
                 .split_at_checked(usize::from(u16::from_le_bytes(*len)))
                 .ok_or(StateError::Damaged)?;
+            let (binding, r) = r.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
             let (n, mut r) = r.split_first().ok_or(StateError::Damaged)?;
-            let mut roots = Vec::new();
+            if usize::from(*n) > MAX_ROOTS || *n == 0 {
+                return Err(StateError::Damaged);
+            }
+            let mut roots = Zeroizing::new(Vec::with_capacity(usize::from(*n)));
             for _ in 0..*n {
                 let (root, r2) = r.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
                 roots.push(*root);
                 r = r2;
             }
-            parsed.push((
-                core::str::from_utf8(name)
-                    .map_err(|_| StateError::Damaged)?
-                    .to_string(),
-                roots,
-            ));
+            let name = core::str::from_utf8(name)
+                .map_err(|_| StateError::Damaged)?
+                .to_string();
+            if parsed
+                .insert(
+                    name,
+                    SavedRoots {
+                        binding: *binding,
+                        roots,
+                    },
+                )
+                .is_some()
+            {
+                return Err(StateError::Damaged);
+            }
             rest = r;
         }
         if !rest.is_empty() {
@@ -306,31 +370,35 @@ impl Channel {
         if !self.settings.resume {
             return Ok(());
         }
-        for (name, roots) in parsed {
-            match self.peers.get_mut(&name) {
-                Some(p) => {
-                    for root in roots.into_iter().rev() {
-                        remember(p, root);
-                    }
-                }
-                None => {
-                    self.pending_roots.insert(name, roots);
-                }
+        for (name, saved) in parsed {
+            if let Some(peer) = self.peers.get_mut(&name) {
+                apply_binding(&self.me, &self.identity, &name, peer, &saved);
+            } else {
+                self.pending_roots.insert(name, saved);
             }
         }
         Ok(())
     }
+
+    pub(crate) fn adopt_pending_roots(&mut self, name: &str) {
+        if let (Some(saved), Some(peer)) =
+            (self.pending_roots.remove(name), self.peers.get_mut(name))
+        {
+            apply_binding(&self.me, &self.identity, name, peer, &saved);
+        }
+    }
 }
 
-/// Where the roots go when a peer is trusted: see [`Channel::import_sessions`].
-pub(crate) fn adopt_pending(
-    peers: &mut BTreeMap<String, Peer>,
-    pending: &mut BTreeMap<String, Vec<[u8; 32]>>,
+fn apply_binding(
+    me: &str,
+    identity: &super::Identity,
     name: &str,
+    peer: &mut Peer,
+    saved: &SavedRoots,
 ) {
-    if let (Some(roots), Some(p)) = (pending.remove(name), peers.get_mut(name)) {
-        for root in roots.into_iter().rev() {
-            remember(p, root);
+    if bool::from(binding(me, identity, name, peer).ct_eq(&saved.binding)) {
+        for root in saved.roots.iter().rev() {
+            remember(peer, *root);
         }
     }
 }

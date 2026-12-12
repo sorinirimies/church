@@ -124,7 +124,7 @@ Two peers, **A** and **B**, each have a current offer (made when the channel is 
 
 1. **A** has a message and no keys: it sends **hello 1** (its offer; nothing to answer yet) instead, and keeps the message to send again. The first frame of a session is therefore always lost to the handshake: the caller sends it again.
 2. **B** checks the tag and the number, and **answers**: it encapsulates to A's `once_ek` (making `s_ans_B`) and sends **hello 2** with its own offer, `answers` = hash of A's offer, and the answer. B does not yet have keys: it needs A's answer to its offer.
-3. **A** takes hello 2. It now has everything for keys (5.2) and its own answer to B's offer: it sends **hello 3** with `flag = 1` and its answer to B's offer. A may now seal messages, but not yet **send** them under the new keys (5.3).
+3. **A** takes hello 2. It now has everything for keys (5.2) and its own answer to B's offer: it sends **hello 3** with `flag = 1` and its answer to B's offer. A keeps these keys pending for sending until it receives confirmation or opens data under them (5.3).
 4. **B** takes hello 3, derives the same keys, and sends a **confirm** (4.3). Receiving a confirm, or any data frame under the keys that opens, tells a side the other has them.
 5. The channel has **keys in use** when a data frame under them has **opened**. Only then is the offer's secret material discarded and a new offer made for the next handshake.
 
@@ -172,7 +172,7 @@ A side sends with the chain key of its own direction and receives with the other
 
 ### 5.3 Using keys
 
-A side seals under a key set only when **the other is known to have it**: it said so (a hello's `flag`), or a frame under it came from it, or a confirm arrived. A side therefore never sends one message under two key sets. A frame under **older** keys than those in use still opens, but never makes them the keys in use again. When new keys are proven, the keys they replace are kept **for receiving** until yet newer ones are proven (frames under them may still be on their way); nothing older is.
+A side seals under a key set only when **the other is known to have it**: it said so (a hello's `flag`), or a frame under it came from it, or a confirm arrived. If a confirmation is lost during initial setup, retry the hello and return a rate-limited repeat confirmation. A v2 confirmation has no freshness and does not reset the silence timer. A side never sends one message under two key sets. A frame under **older** keys than those in use still opens, but never makes them the keys in use again. When new keys are proven, the keys they replace are kept **for receiving** until yet newer ones are proven (frames under them may still be on their way); nothing older is.
 
 ### 5.4 Time
 
@@ -195,7 +195,7 @@ The old chain key is discarded: the key before cannot be worked out from the key
 
 For a data frame with number `n` under key set `K`: check `htag` first. If `n < next`: use the **kept** key for `n` if there is one (a message that was jumped over), else refuse (it was opened already, or is too old to have been kept). If `n - next > max_jump`: refuse and **start new keys** (a long gap is a lost peer or an attack; deriving that many keys would be work for the attacker). Otherwise step the chain to `n`, **keeping the message keys of the numbers jumped over** (at most `max_skipped`, the newest). Then decrypt; **the chain moves only if it opens**, so a frame with a good header and a forged body costs the receiver nothing it keeps.
 
-Defaults: `max_skipped` 256, `max_jump` 65 536.
+Defaults: `max_skipped` 256, `max_jump` 65 536 (`Settings::exposed()` lowers the jump to 4 096). Message and hello counters cannot wrap; recovery from hello exhaustion needs a new trust context, not reuse of counter values.
 
 ### 6.3 Limits on unauthenticated work
 
@@ -206,7 +206,7 @@ Defaults: `max_skipped` 256, `max_jump` 65 536.
 
 Off unless `Settings::resume` is on; additive to version 2 (a peer that does not know the frames ignores them, and the full handshake is what happens when resuming cannot). It gives two peers that had keys **new** keys from a secret they both kept, in two frames of 33 and 49 bytes and the usual 25-byte confirm, instead of the 9 kB handshake: for devices that sleep and for restarts.
 
-**The root.** Every set of keys made by the handshake also gets a 32-byte `root` = `key("resumption")` of the key schedule of 5.2. When keys are **proven** (a data frame under them opened) the peer keeps the roots of them and of any set made as recently (two peers that resume at once each prove a different one), at most 4, newest first, and discards every older root. The roots are **secret**: whoever holds one can resume as that peer, as whoever holds the identity can. They are exported (`export_sessions`) separately from the hello numbers (`export_state`, not secret) and a store must keep them as it keeps secrets.
+**The root.** Every set of keys made by the handshake also gets a 32-byte `root` = `key("resumption")` of the key schedule of 5.2. When keys are **proven** (a data frame under them opened) the peer keeps the roots of them and of any set made as recently (two peers that resume at once each prove a different one), at most 4, newest first, and discards every older root. The roots are **secret**: whoever holds one can resume as that peer, as whoever holds the identity can. They can be exported separately from hello counters (`export_sessions` and `export_state`) or committed together using `Channel::persist_checkpoint`. Keep roots in a protected store. `CSR2` binds root records to local and peer identities and their PSK; legacy `CSR1` is not imported. An invalid or incompatible root requires a fresh full handshake. Checksums diagnose corruption, not rollback. Restore only trusted current checkpoints.
 
 ```
  REQ  (A -> B)   0x04 | rid (8) | n (8, u64le) | tag (16)                         33 bytes
@@ -271,6 +271,8 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 - **Replay of data** is refused by the chain (a number is used once) and by the hello numbers; a **replay across restarts** of a peer that did not keep its highest taken hello number is possible for one hello (the reference stores `hellos_seen_from` and gives it back with `remember_hellos_from`).
 
 **Independent review checklist.** Review the handshake and resumption state machines against the security claims in this section, including state after restart or failed persistence. Check implementation conformance against the wire specification and `crates/church-seal/tests/vectors.json`. Record scope, revision, assumptions, findings, and unresolved questions before describing any part as independently reviewed. The vectors are conformance checks, not evidence of cryptographic security.
+
+See the [next wire version plan](church-seal-v3.md) for directional confirmation, fresh resumption inputs, alternative AKEs, and required independent evidence.
 
 ## 10. Versions
 

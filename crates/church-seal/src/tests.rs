@@ -75,7 +75,8 @@ fn stolen(c: &Channel) -> Channel {
         budget_from_ms: 0,
         budget_used: 0,
         pending_roots: BTreeMap::new(),
-        last_sessions: Vec::new(),
+        last_sessions: None,
+        last_checkpoint: None,
         pending_seen: BTreeMap::new(),
         last_state: Vec::new(),
         not_sent: 0,
@@ -401,7 +402,8 @@ fn a_restarted_peer_is_reached_again_and_recordings_from_before_are_worthless_to
     let reply = b.open("a", &hello[0], 0).reply;
     let third = a.open("b", &reply[0], 0).reply;
     recorded.extend(third.clone());
-    b.open("a", &third[0], 0);
+    let confirm = b.open("a", &third[0], 0).reply;
+    carry(&mut b, "b", &mut a, "a", confirm);
     for n in 0..3u8 {
         let f = frame(&mut a, &[n]);
         recorded.push(f.clone());
@@ -464,7 +466,8 @@ fn trusting_a_peer_again_changes_the_keys_and_a_late_hello_changes_nothing() {
     let first = a.seal("b", b"").frames.remove(0);
     let second = b.open("a", &first, 0).reply.remove(0);
     let third = a.open("b", &second, 0).reply.remove(0);
-    b.open("a", &third, 0);
+    let confirm = b.open("a", &third, 0).reply;
+    carry(&mut b, "b", &mut a, "a", confirm);
     assert_eq!(send(&mut a, &mut b, b"1").len(), 1);
     assert_eq!(answer_back(&mut b, &mut a, b"2").len(), 1);
     let before = a.peers["b"].links[0].kid;
@@ -523,10 +526,10 @@ fn identities_are_bytes_that_can_be_stored_and_only_usable_ones_are_trusted() {
     assert!(!c.trust("zero", &low_order), "an X25519 key of low order");
     let bad_kem =
         PublicIdentity::from_bytes(&[public.to_bytes()[..32].to_vec(), vec![0xFF; 1184]].concat());
-    if let Some(bad) = bad_kem {
-        // whatever the bytes, trusting it must not panic
-        let _ = c.trust("odd", &bad);
-    }
+    assert!(
+        bad_kem.is_none(),
+        "noncanonical lattice coefficients are rejected at identity import"
+    );
     let other = channel("other");
     assert!(c.trust("other", &other.public()) && c.trusts("other"));
     assert!(c.distrust("other") && !c.distrust("other") && !c.trusts("other"));
@@ -744,7 +747,8 @@ fn a_rekey_makes_new_keys_while_the_old_ones_keep_working_and_nothing_is_lost() 
     let first = a.seal("b", b"").frames;
     let reply = b.open("a", &first[0], 1_000).reply;
     let third = a.open("b", &reply[0], 1_000).reply;
-    b.open("a", &third[0], 1_000);
+    let confirm = b.open("a", &third[0], 1_000).reply;
+    assert!(!a.open("b", &confirm[0], 1_000).rejected);
     assert_eq!(send(&mut a, &mut b, b"before").len(), 1);
     assert_eq!(answer_back(&mut b, &mut a, b"ack").len(), 1);
     assert_eq!(a.key_age_ms("b", 61_000), Some(60_000));
@@ -1283,11 +1287,12 @@ fn a_hello_that_answers_an_offer_whose_keys_are_in_use_changes_nothing_and_draws
     let then = a.peers["b"].clone();
     let second = b.open("a", &first, 0).reply.remove(0);
     let third = a.open("b", &second, 0).reply.remove(0);
-    b.open("a", &third, 0);
+    let confirm = b.open("a", &third, 0).reply;
+    carry(&mut b, "b", &mut a, "a", confirm);
     assert_eq!(send(&mut a, &mut b, b"1").len(), 1);
     assert_eq!(answer_back(&mut b, &mut a, b"2").len(), 1);
     // a copy of that hello comes late, numbered above any taken (so it is not refused as a replay)
-    let n = next_hello(&mut a.hello_n) + 1_000_000;
+    let n = next_hello(&mut a.hello_n).expect("fresh number") + 1_000_000;
     let late = hello(&a.me, "b", &then, n);
     let (links, offers) = (b.peers["a"].links.len(), b.peers["a"].theirs.len());
     let opened = b.open("a", &late, 5_000);
@@ -2247,6 +2252,50 @@ fn someone_with_the_classical_secret_of_a_peer_forges_hellos_but_never_gets_work
     assert_eq!(send(&mut a2, &mut b2, b"hi"), [b"hi".to_vec()]);
 }
 
+#[test]
+fn lost_confirmation_retries_control_without_sealing_under_a_pending_link() {
+    let (ia, ib) = (Identity::generate(), Identity::generate());
+    let (pa, pb) = (ia.public(), ib.public());
+    let (mut a, mut b) = (Channel::new("a", ia), Channel::new("b", ib));
+    assert!(a.trust("b", &pb) && b.trust("a", &pa));
+    let hello1 = a.seal("b", b"pending").frames.remove(0);
+    let hello2 = b.open("a", &hello1, 0).reply.remove(0);
+    let hello3 = a.open("b", &hello2, 0).reply.remove(0);
+    let first_confirm = b.open("a", &hello3, 0).reply.remove(0);
+    assert_eq!(first_confirm[0], CONFIRM);
+    assert!(!a.is_ready("b"));
+    let retry = a.seal("b", b"pending");
+    assert!(!retry.sealed && retry.frames.iter().all(|f| f[0] == HELLO));
+    let repeated_confirm = b.open("a", &retry.frames[0], 1_000).reply.remove(0);
+    assert_eq!(repeated_confirm, first_confirm);
+    assert!(!a.open("b", &repeated_confirm, 1_000).rejected);
+    assert!(a.is_ready("b"));
+    assert_eq!(send(&mut a, &mut b, b"pending"), [b"pending".to_vec()]);
+}
+
+#[test]
+fn a_v2_confirmation_does_not_refresh_peer_liveness() {
+    let (mut a, mut b) = pair();
+    connect(&mut a, &mut b);
+    let _ = send(&mut a, &mut b, b"ready");
+    let link = b.peers["a"].links.last().expect("confirmed keys");
+    let confirmation = confirm(link);
+    a.settings.silent_rekey_ms = 100;
+    assert!(a.seal_at("b", b"waiting", 1_000).sealed);
+    assert!(!a.open("b", &confirmation, 1_050).rejected);
+    assert!(!a.open("b", &confirmation, 1_099).rejected);
+    assert!(a.wants_rekey("b", 1_100));
+}
+
+#[test]
+fn hello_numbers_stop_at_exhaustion_without_reusing_the_last_number() {
+    let mut a = Channel::new("a", Identity::generate()).numbering_hellos_from(u64::MAX - 1);
+    assert!(a.trust("b", &Identity::generate().public()));
+    assert_eq!(a.seal("b", b"hi").frames.len(), 1);
+    assert!(a.seal("b", b"hi").frames.is_empty());
+    assert!(a.rekey("b").is_empty());
+}
+
 // ---- session resumption ----
 
 fn resume_settings() -> Settings {
@@ -2290,6 +2339,86 @@ fn resumed_duo(settings: Settings) -> Duo {
         pa,
         pb,
     }
+}
+
+#[test]
+fn saved_roots_are_not_adopted_after_identity_or_psk_rotation() {
+    let d = resumed_duo(resume_settings());
+    let saved = d.a.export_sessions();
+    for load_first in [false, true] {
+        for (identity, peer, psk) in [
+            (
+                Identity::from_secret_bytes(&d.sa),
+                Identity::generate().public(),
+                [0; 32],
+            ),
+            (Identity::generate(), d.pb.clone(), [0; 32]),
+            (Identity::from_secret_bytes(&d.sa), d.pb.clone(), [1; 32]),
+        ] {
+            let mut c = Channel::with_settings("a", identity, resume_settings());
+            if load_first {
+                c.import_sessions(&saved).expect("parse saved roots");
+            }
+            assert!(c.trust_with_psk("b", &peer, psk));
+            if !load_first {
+                c.import_sessions(&saved).expect("parse saved roots");
+            }
+            assert!(!c.can_resume("b"));
+        }
+    }
+}
+
+#[test]
+fn a_checkpoint_restores_roots_and_replay_high_water_together() {
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<Vec<u8>>);
+    impl StateStore for Memory {
+        fn load(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(self.0.lock().expect("checkpoint").clone()))
+        }
+        fn save(&self, bytes: &[u8]) -> Result<(), String> {
+            *self.0.lock().expect("checkpoint") = bytes.to_vec();
+            Ok(())
+        }
+    }
+    let mut d = resumed_duo(resume_settings());
+    assert!(d.a.remember_hellos_from("b", d.b.hello_n + 1));
+    let memory = Memory::default();
+    d.a.persist_checkpoint(&memory).expect("checkpoint");
+    let saved = memory.load().expect("load").expect("saved");
+    let mut restored =
+        Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), resume_settings());
+    assert!(
+        restored
+            .restore_checkpoint(&saved[..saved.len() - 1])
+            .is_err()
+    );
+    assert!(restored.trust("b", &d.pb));
+    assert!(restored.hellos_seen_from("b").is_none() && !restored.can_resume("b"));
+    restored
+        .restore_checkpoint(&saved)
+        .expect("intact checkpoint");
+    assert_eq!(restored.hellos_seen_from("b"), d.a.hellos_seen_from("b"));
+    assert!(restored.can_resume("b"));
+}
+
+#[test]
+fn pending_links_are_bounded_without_evicting_confirmed_receive_or_active_send() {
+    let mut d = resumed_duo(resume_settings());
+    let peer = d.a.peers.get_mut("b").expect("trusted peer");
+    let confirmed = peer.confirmed.expect("confirmed link");
+    let mut send = peer.links[0].clone();
+    send.kid = [91; KEY_ID];
+    peer.add_link(send);
+    for i in 0..(OFFERS + 3) {
+        let mut pending = peer.links[0].clone();
+        pending.kid = (i as u64 + 100).to_le_bytes();
+        pending.send_ok = false;
+        peer.add_link(pending);
+    }
+    assert!(peer.links.len() <= OFFERS + 2);
+    assert!(peer.links.iter().any(|link| link.kid == confirmed));
+    assert!(peer.links.iter().any(|link| link.kid == [91; KEY_ID]));
 }
 
 /// "a" and "b" after a restart that kept nothing but identities and the sessions given.
@@ -2623,7 +2752,7 @@ fn the_sessions_are_exported_only_when_changed_taken_back_with_checks_and_applie
     let sessions = d.a.export_sessions();
     assert_eq!(
         sessions.len(),
-        4 + 4 + 2 + 1 + 1 + 32 + 8,
+        4 + 4 + 2 + 1 + 32 + 1 + 32 + 8,
         "one peer called b, one root"
     );
     // the non-secret state has no root in it, and the sessions have no hello number

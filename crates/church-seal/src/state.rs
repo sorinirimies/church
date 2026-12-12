@@ -12,6 +12,7 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"CSS1";
+const CHECKPOINT: &[u8; 4] = b"CSC1";
 const SUM: usize = 8;
 
 /// How far past the stored own hello number a restarted channel starts: it may have made hellos after the last time its state was taken.
@@ -111,7 +112,73 @@ pub trait StateStore: Send + Sync {
     fn save(&self, state: &[u8]) -> Result<(), String>;
 }
 
-/// A [`StateStore`] in a file. A save writes a new file beside it and renames it over the old, so a crash leaves the old state or the new, never half.
+impl crate::Channel {
+    /// Restore a checkpoint written by [`Self::persist_checkpoint`]. Restore only at startup, from a trusted store. A checksum is not rollback protection.
+    ///
+    /// # Errors
+    /// An invalid checkpoint is rejected without changing the channel.
+    pub fn restore_checkpoint(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let data = bytes.strip_prefix(CHECKPOINT).ok_or(StateError::Format)?;
+        let (len, body) = data.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| StateError::Damaged)?;
+        let (state, sessions) = body.split_at_checked(len).ok_or(StateError::Damaged)?;
+        decode(state)?;
+        self.import_sessions(sessions)?;
+        self.import_state(state)
+    }
+
+    /// Commit replay counters and secret roots in a single replacement. No output that depends on this checkpoint should be released before it succeeds.
+    /// Use one store per channel and serialize commits. The store must protect confidentiality, integrity and freshness as required by the deployment.
+    ///
+    /// # Errors
+    /// The store could not confirm a save. The checkpoint remains dirty for the next call.
+    pub fn persist_checkpoint(&mut self, store: &dyn StateStore) -> Result<(), String> {
+        use zeroize::Zeroizing;
+        let state = self.export_state();
+        let sessions = Zeroizing::new(self.export_sessions());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(12 + state.len() + sessions.len()));
+        bytes.extend_from_slice(CHECKPOINT);
+        bytes.extend_from_slice(&(state.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&state);
+        bytes.extend_from_slice(&sessions);
+        let digest = Sha256::digest(bytes.as_slice()).into();
+        if Some(digest) != self.last_checkpoint {
+            store.save(&bytes)?;
+            self.last_checkpoint = Some(digest);
+        }
+        Ok(())
+    }
+
+    /// Save replay counters. Unlike `take_state_if_changed`, a failed save remains dirty. Use one method and one store for this state.
+    ///
+    /// # Errors
+    /// The store could not confirm a save.
+    pub fn persist_state(&mut self, store: &dyn StateStore) -> Result<(), String> {
+        let bytes = self.export_state();
+        if bytes != self.last_state {
+            store.save(&bytes)?;
+            self.last_state = bytes;
+        }
+        Ok(())
+    }
+
+    /// Save secret roots. Unlike `take_sessions_if_changed`, a failed save remains dirty. Use one method and one store for this state.
+    ///
+    /// # Errors
+    /// The store could not confirm a save.
+    pub fn persist_sessions(&mut self, store: &dyn StateStore) -> Result<(), String> {
+        let bytes = zeroize::Zeroizing::new(self.export_sessions());
+        let digest = Sha256::digest(bytes.as_slice()).into();
+        if Some(digest) != self.last_sessions {
+            store.save(&bytes)?;
+            self.last_sessions = Some(digest);
+        }
+        Ok(())
+    }
+}
+
+/// A [`StateStore`] in a file, with atomic replacement and parent-directory sync on Unix.
+/// Stores plaintext, without tamper or rollback protection. For secret roots use a protected store.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub struct FileStateStore {
@@ -138,11 +205,38 @@ impl StateStore for FileStateStore {
 
     fn save(&self, state: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        let tmp = self.path.with_extension("saving");
-        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(state).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.path.with_extension(alloc::format!(
+            "saving-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        let saved = file.write_all(state).and_then(|()| file.sync_all());
         drop(file);
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        if let Err(error) = saved.and_then(|()| std::fs::rename(&tmp, &self.path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.to_string());
+        }
+        #[cfg(unix)]
+        {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }

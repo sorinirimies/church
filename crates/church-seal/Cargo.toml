@@ -26,7 +26,7 @@ hkdf = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 rand_core = { workspace = true }
-zeroize = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
 subtle = { workspace = true }
 
 [package.metadata.docs.rs]

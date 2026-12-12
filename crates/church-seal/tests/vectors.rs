@@ -231,6 +231,6 @@ fn the_session_is_the_same_every_time_and_its_sizes_are_the_ones_the_spec_states
         (size("10 alice"), size("11 bob"), size("12 alice")),
         (33, 49, 25)
     );
-    // the sessions: framing 4 + 4 + 8, one peer (2 + 3 + 1) and one root of 32
-    assert_eq!(size("8 alice sessions"), 4 + 4 + (2 + 3 + 1 + 32) + 8);
+    // CSR2 adds a 32-byte trust binding per peer. This is a disk-format change, not a wire change.
+    assert_eq!(size("8 alice sessions"), 4 + 4 + (2 + 3 + 32 + 1 + 32) + 8);
 }

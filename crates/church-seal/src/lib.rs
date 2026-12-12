@@ -112,7 +112,7 @@ use rand_core::{CryptoRng, CryptoRngCore, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The random-number traits a generator for [`Channel::with`] and [`Identity::generate_with`] implements (`rand_core` 0.6), so you need not match the
 /// version yourself.
@@ -212,7 +212,8 @@ impl Settings {
     /// - [`answer_unknown_keys`](Self::answer_unknown_keys) is off: a forged source address cannot make this peer send a 3 kB reply to someone else.
     ///   Reach a peer that restarted with [`Channel::rekey`] instead.
     /// - [`hello_again_ms`](Self::hello_again_ms) is 1 000: a recorded hello played back draws at most one reply a second.
-    /// - [`max_hellos_per_window`](Self::max_hellos_per_window) is 64 a second: a flood costs a bounded amount of CPU.
+    /// - [`max_hellos_per_window`](Self::max_hellos_per_window) is 64 authenticated handshakes and resumptions per second.
+    /// - [`max_jump`](Self::max_jump) is 4 096 ratchet steps per frame; larger gaps require rekeying.
     ///
     /// What a preset cannot do for you: keep [`Channel::hellos_seen_from`] across a restart (store it, give it back with
     /// [`Channel::remember_hellos_from`]) so that a hello recorded in the last life is not answered in the next. And measure: 64 is a starting point
@@ -223,6 +224,7 @@ impl Settings {
             answer_unknown_keys: false,
             hello_again_ms: 1_000,
             max_hellos_per_window: 64,
+            max_jump: 4_096,
             silent_rekey_ms: 10_000,
             ..Self::default()
         }
@@ -409,11 +411,12 @@ impl PublicIdentity {
         [self.x.as_slice(), &self.kem].concat()
     }
 
-    /// The identity in `bytes` (from [`to_bytes`](Self::to_bytes)); `None` when they are not the right length.
+    /// The identity in `bytes` (from [`to_bytes`](Self::to_bytes)); rejects invalid lengths and noncanonical ML-KEM keys.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let (x, kem) = bytes.split_first_chunk::<32>()?;
-        (kem.len() == EK_LEN).then(|| Self {
+        encapsulation_key(kem)?;
+        Some(Self {
             x: *x,
             kem: kem.to_vec(),
         })
@@ -448,14 +451,21 @@ impl PublicIdentity {
         if !dh.was_contributory() {
             return None;
         }
-        let ek = Encoded::<Ek>::try_from(self.kem.as_slice()).ok()?;
-        let (ct, kem) = Ek::from_bytes(&ek).encapsulate(rng).ok()?;
+        let (ct, kem) = encapsulation_key(&self.kem)?.encapsulate(rng).ok()?;
         let challenge = [PublicKey::from(&eph).as_bytes().as_slice(), ct.as_slice()].concat();
         let mut kem: [u8; 32] = kem.into();
         let expected = possession(dh.as_bytes(), &kem, self, &challenge, context);
         kem.zeroize();
         Some((challenge, Expected(expected?)))
     }
+}
+
+/// FIPS 203 encapsulation-key modulus check. The pinned decoder reduces 12-bit coefficients modulo q;
+/// reject any input that does not round-trip instead of silently accepting its normalized form.
+fn encapsulation_key(bytes: &[u8]) -> Option<Ek> {
+    let encoded = Encoded::<Ek>::try_from(bytes).ok()?;
+    let key = Ek::from_bytes(&encoded);
+    (key.as_bytes() == encoded).then_some(key)
 }
 
 /// HMAC-SHA256 over the parts, under `key`.
@@ -553,6 +563,9 @@ impl Receiving {
             }
             if n - i <= settings.max_skipped as u64 {
                 self.skipped.insert(i, key);
+            } else {
+                let mut unused = key;
+                unused.zeroize();
             }
         }
     }
@@ -605,8 +618,7 @@ impl Drop for Mine {
 
 impl Mine {
     fn new(to: &PublicIdentity, rng: &mut Rng) -> Option<Self> {
-        let encoded = Encoded::<Ek>::try_from(to.kem.as_slice()).ok()?;
-        let (ciphertext, secret) = Ek::from_bytes(&encoded).encapsulate(rng).ok()?;
+        let (ciphertext, secret) = encapsulation_key(&to.kem)?.encapsulate(rng).ok()?;
         let mut once = [0u8; 32];
         rng.fill_bytes(&mut once);
         let once_x = StaticSecret::from(once);
@@ -681,8 +693,33 @@ struct Peer {
     /// The roots a resumption may start from, newest first ([`Settings::resume`]).
     roots: Vec<[u8; 32]>,
     /// The request for a resumption that is waiting for its answer: its number and the root it was made with, and how many have gone unanswered.
-    resume_pending: Option<(u64, [u8; 32])>,
+    resume_pending: Option<(u64, Zeroizing<[u8; 32]>)>,
     resume_tries: u32,
+}
+
+impl Peer {
+    fn add_link(&mut self, link: Link) {
+        // Keep established send and receive links while bounding tentative handshakes, including resumptions.
+        const MAX_LINKS: usize = OFFERS + 2;
+        if self.links.len() >= MAX_LINKS {
+            let active_send = self.links.iter().rposition(|link| link.send_ok);
+            if let Some(i) = self
+                .links
+                .iter()
+                .enumerate()
+                .position(|(i, old)| Some(i) != active_send && Some(old.kid) != self.confirmed)
+            {
+                let dropped = self.links.remove(i).kid;
+                for offer in &mut self.theirs {
+                    if offer.link == Some(dropped) {
+                        offer.link = None;
+                        offer.link_mine = None;
+                    }
+                }
+            }
+        }
+        self.links.push(link);
+    }
 }
 
 impl Drop for Peer {
@@ -738,9 +775,13 @@ fn wall_clock_micros() -> u64 {
 }
 
 /// The next number for a hello: every hello a channel makes has a higher one than the last.
-fn next_hello(counter: &mut u64) -> u64 {
-    *counter = counter.saturating_add(1);
-    *counter
+fn next_hello(counter: &mut u64) -> Option<u64> {
+    *counter = counter.checked_add(1)?;
+    Some(*counter)
+}
+
+fn issue_hello(counter: &mut u64, me: &str, peer: &str, state: &Peer) -> Option<Vec<u8>> {
+    Some(hello(me, peer, state, next_hello(counter)?))
 }
 
 /// The bytes before a hello's offer: its kind and its number.
@@ -770,6 +811,10 @@ fn hello(me: &str, node: &str, peer: &Peer, n: u64) -> Vec<u8> {
 
 /// Whether `frame` is a hello `from` could have made for `me`.
 fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
+    let base = HELLO_HEAD + OFFER + HASH + 1 + TAG;
+    if frame.len() != base && frame.len() != base + CT_LEN {
+        return false;
+    }
     let Some((body, tag)) = frame.split_last_chunk::<TAG>() else {
         return false;
     };
@@ -781,8 +826,9 @@ fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
 
 /// An answer to `offer`: a secret encapsulated to its one-time ML-KEM key.
 fn answer(offer: &[u8], rng: &mut Rng) -> Option<Theirs> {
-    let ek = Encoded::<Ek>::try_from(&offer[CT_LEN + 32..]).ok()?;
-    let (ciphertext, secret) = Ek::from_bytes(&ek).encapsulate(rng).ok()?;
+    let (ciphertext, secret) = encapsulation_key(&offer[CT_LEN + 32..])?
+        .encapsulate(rng)
+        .ok()?;
     Some(Theirs {
         offer: offer.to_vec(),
         hash: short(&Sha256::digest(offer)),
@@ -811,8 +857,8 @@ fn make_link(
         let ct = Ciphertext::<MlKem768>::try_from(ct).ok()?;
         Some(dk.decapsulate(&ct).ok()?.into())
     };
-    let mut to_my_identity = decapsulate(&identity.dk, their_ct)?;
-    let mut to_my_once = decapsulate(&peer.mine.once_dk, their_answer)?;
+    let to_my_identity = Zeroizing::new(decapsulate(&identity.dk, their_ct)?);
+    let to_my_once = Zeroizing::new(decapsulate(&peer.mine.once_dk, their_answer)?);
     let once = peer
         .mine
         .once_x
@@ -829,16 +875,27 @@ fn make_link(
             [theirs, mine].concat()
         }
     };
-    let mut secrets = [
-        peer.agreed.as_slice(),
+    let mut secrets = Zeroizing::new([0u8; 7 * 32]);
+    let ordered = |mine, theirs| {
+        if i_am_first {
+            [mine, theirs]
+        } else {
+            [theirs, mine]
+        }
+    };
+    let [id_first, id_second] = ordered(&peer.mine.secret, &*to_my_identity);
+    let [ans_first, ans_second] = ordered(&theirs.answer_secret, &*to_my_once);
+    for (dst, src) in secrets.as_chunks_mut::<32>().0.iter_mut().zip([
+        &peer.agreed,
         &peer.psk,
-        &pick(&peer.mine.secret, &to_my_identity),
+        id_first,
+        id_second,
         once.as_bytes(),
-        &pick(&theirs.answer_secret, &to_my_once),
-    ]
-    .concat();
-    to_my_identity.zeroize();
-    to_my_once.zeroize();
+        ans_first,
+        ans_second,
+    ]) {
+        dst.copy_from_slice(src);
+    }
     // the keys are bound to who the two are (names and identities) and to everything they exchanged
     let (first, second) = if i_am_first { (me, node) } else { (node, me) };
     let exchanged = [
@@ -852,8 +909,8 @@ fn make_link(
         Sha256::digest(&exchanged).to_vec(),
     ]
     .concat();
-    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2"), &secrets);
-    secrets.zeroize();
+    let kdf = Hkdf::<Sha256>::new(Some(b"church-seal v2"), secrets.as_slice());
+    drop(secrets);
     let key = |label: &[u8]| -> Option<[u8; 32]> {
         let mut out = [0u8; 32];
         kdf.expand_multi_info(&[&context, label], &mut out).ok()?;
@@ -952,9 +1009,11 @@ pub struct Channel {
     /// Hello numbers read from saved state for peers not trusted yet: applied when they are.
     pending_seen: BTreeMap<String, u64>,
     /// Roots read from saved sessions for peers not trusted yet.
-    pending_roots: BTreeMap<String, Vec<[u8; 32]>>,
-    /// The sessions last handed out by [`take_sessions_if_changed`](Self::take_sessions_if_changed).
-    last_sessions: Vec<u8>,
+    pending_roots: BTreeMap<String, resume::SavedRoots>,
+    /// Digest, not a second copy of the roots.
+    last_sessions: Option<[u8; 32]>,
+    /// Digest of the last checkpoint confirmed by its store.
+    last_checkpoint: Option<[u8; 32]>,
     /// The state last handed out by [`take_state_if_changed`](Self::take_state_if_changed).
     last_state: Vec<u8>,
 }
@@ -1012,7 +1071,8 @@ impl Channel {
             not_sent: 0,
             pending_seen: BTreeMap::new(),
             pending_roots: BTreeMap::new(),
-            last_sessions: Vec::new(),
+            last_sessions: None,
+            last_checkpoint: None,
             last_state: Vec::new(),
         }
     }
@@ -1149,7 +1209,7 @@ impl Channel {
                 next_order: 0,
             },
         );
-        resume::adopt_pending(&mut self.peers, &mut self.pending_roots, peer);
+        self.adopt_pending_roots(peer);
         // a hello number saved for this peer before it was trusted
         if let Some(n) = self.pending_seen.remove(peer)
             && let Some(p) = self.peers.get_mut(peer)
@@ -1162,6 +1222,7 @@ impl Channel {
 
     /// Stop talking to `peer`: its frames are refused from now on, and every key shared with it is dropped. Whether it was trusted.
     pub fn distrust(&mut self, peer: &str) -> bool {
+        self.pending_roots.remove(peer);
         let was = self.peers.remove(peer).is_some();
         self.index();
         was
@@ -1176,7 +1237,11 @@ impl Channel {
     /// Whether there are keys to seal a message for `peer` with now.
     #[must_use]
     pub fn is_ready(&self, peer: &str) -> bool {
-        self.peers.get(peer).is_some_and(|p| !p.links.is_empty())
+        self.peers.get(peer).is_some_and(|p| {
+            p.links
+                .iter()
+                .any(|link| link.send_ok && link.send.next < u64::MAX)
+        })
     }
 
     /// How long ago (by the clock given to [`open`](Self::open)) the keys in use with `peer` were made; `None` when there are none. For a timer that calls
@@ -1201,7 +1266,9 @@ impl Channel {
             return Vec::new();
         };
         p.mine = mine;
-        vec![hello(&self.me, peer, p, next_hello(&mut self.hello_n))]
+        issue_hello(&mut self.hello_n, &self.me, peer, p)
+            .into_iter()
+            .collect()
     }
 
     /// Drop every key shared with `peer` now: nothing more is sealed or opened with them, and the next message starts a new handshake. For keys that
@@ -1225,9 +1292,9 @@ impl Channel {
         true
     }
 
-    /// Which trusted peer `frame` comes from, read from the frame itself: for a transport that does not know the sender (an address that changed, a
-    /// relay). A data frame names its keys, which is one lookup. A hello is checked against each trusted peer in turn, which is a hash per peer. `None`:
-    /// none of them (pass it to [`open`](Self::open) under any name and it is refused).
+    /// Candidate peer for routing `frame` to [`open`](Self::open), not proof of identity or freshness.
+    /// Data and confirmations use an unauthenticated key-ID lookup; a hello checks tags one peer at a time, but may still be stale.
+    /// Do not update a peer's address or liveness from this lookup. Resumption frames need an independently supplied peer name.
     #[must_use]
     pub fn identify(&self, frame: &[u8]) -> Option<&str> {
         match frame.first() {
@@ -1334,36 +1401,44 @@ impl Channel {
             };
             // no key yet: say hello
             return Sealing {
-                frames: vec![hello(&self.me, peer, state, next_hello(&mut self.hello_n))],
+                frames: issue_hello(&mut self.hello_n, &self.me, peer, state)
+                    .into_iter()
+                    .collect(),
                 sealed: false,
             };
         }
-        // under the newest keys the peer is known to have. When it is known to have none yet (the first handshake, still going on), under each: the
-        // peer has at most one of them
-        let known = state.links.iter().rposition(|l| l.send_ok);
-        let frames: Vec<Vec<u8>> = state
-            .links
-            .iter_mut()
-            .enumerate()
-            .filter(|(i, _)| known.is_none_or(|k| k == *i))
-            .filter_map(|(_, link)| {
-                let (n, mut key) = link.send.step();
-                let header = [&[DATA][..], &link.kid, &n.to_le_bytes()].concat();
-                let header_tag = tag(&link.header, &[&header]);
-                // every message has a key of its own, so one nonce serves them all
-                let sealed = ChaCha20Poly1305::new(&key.into())
-                    .encrypt(
-                        &Nonce::default(),
-                        Payload {
-                            msg: message,
-                            aad: &header,
-                        },
-                    )
-                    .ok();
-                key.zeroize();
-                Some([header.as_slice(), &header_tag, &sealed?].concat())
-            })
-            .collect();
+        // A pending link is not a send key. Retry the control exchange, never the plaintext under multiple candidates.
+        let Some(link) = state.links.iter_mut().rfind(|link| link.send_ok) else {
+            self.not_sent += 1;
+            return Sealing {
+                frames: issue_hello(&mut self.hello_n, &self.me, peer, state)
+                    .into_iter()
+                    .collect(),
+                sealed: false,
+            };
+        };
+        if link.send.next == u64::MAX {
+            self.not_sent += 1;
+            return Sealing {
+                frames: self.rekey(peer),
+                sealed: false,
+            };
+        }
+        let (n, mut key) = link.send.step();
+        let header = [&[DATA][..], &link.kid, &n.to_le_bytes()].concat();
+        let header_tag = tag(&link.header, &[&header]);
+        let sealed = ChaCha20Poly1305::new(&key.into()).encrypt(
+            &Nonce::default(),
+            Payload {
+                msg: message,
+                aad: &header,
+            },
+        );
+        key.zeroize();
+        let frames = sealed
+            .into_iter()
+            .map(|body| [header.as_slice(), &header_tag, &body].concat())
+            .collect::<Vec<_>>();
         Sealing {
             sealed: !frames.is_empty(),
             frames,
@@ -1401,8 +1476,10 @@ impl Channel {
         });
         if opened.rejected {
             self.rejected += 1;
-        } else if let Some(p) = self.peers.get_mut(peer) {
-            // something genuine came from the peer: it is there, and holds keys it can use
+        } else if frame.first() != Some(&CONFIRM)
+            && let Some(p) = self.peers.get_mut(peer)
+        {
+            // A confirmation in v2 has no freshness and is not directional.
             p.heard_at = Some(now_ms);
             p.silent_since = None;
         }
@@ -1474,7 +1551,7 @@ impl Channel {
             theirs.link = Some(link.kid);
             theirs.link_mine = Some(peer.mine.hash);
             made = Some(confirm(&link));
-            peer.links.push(link);
+            peer.add_link(link);
         }
         if peer.theirs.len() >= OFFERS {
             let dropped = peer.theirs.remove(0);
@@ -1488,7 +1565,26 @@ impl Channel {
         // most once per `hello_again_ms`, so replaying it does not draw a 3 kB reply every time
         let nothing_new = known.is_some() && made.is_none();
         let reply = if peer_has_it {
-            made
+            if made.is_some() {
+                made
+            } else if peer
+                .repeat_answered_at
+                .is_none_or(|at| now_ms.saturating_sub(at) >= settings.hello_again_ms)
+            {
+                // A lost confirmation must not authorize sending on an unconfirmed link. Repeat it when the peer retries its hello.
+                let kid = peer.theirs.last().and_then(|offer| offer.link);
+                let reply = peer
+                    .links
+                    .iter()
+                    .find(|link| Some(link.kid) == kid)
+                    .map(confirm);
+                if reply.is_some() {
+                    peer.repeat_answered_at = Some(now_ms);
+                }
+                reply
+            } else {
+                None
+            }
         } else if nothing_new
             && peer
                 .repeat_answered_at
@@ -1497,7 +1593,7 @@ impl Channel {
             None
         } else {
             peer.repeat_answered_at = Some(now_ms);
-            Some(hello(&self.me, from, peer, next_hello(&mut self.hello_n)))
+            issue_hello(&mut self.hello_n, &self.me, from, peer)
         };
         self.index();
         Some(reply)
@@ -1539,6 +1635,7 @@ impl Channel {
         let Some(link) = peer.links.iter_mut().find(|l| l.kid == kid) else {
             return false;
         };
+        // Confirmation never proves freshness or updates the silence timer.
         if !tag_is_right(&link.header, &[body], tag) {
             return false;
         }
@@ -1574,7 +1671,9 @@ impl Channel {
             let mut out = refused;
             if due {
                 peer.hello_again_at = Some(now_ms);
-                out.reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
+                out.reply = issue_hello(&mut self.hello_n, &self.me, from, peer)
+                    .into_iter()
+                    .collect();
             }
             return out;
         };
@@ -1582,7 +1681,10 @@ impl Channel {
         if !tag_is_right(&link.header, &[header], header_tag) {
             return refused;
         }
-        // on a copy: the chain moves only for a message that opens
+        if n == u64::MAX || (n < link.recv.chain.next && !link.recv.skipped.contains_key(&n)) {
+            return refused;
+        }
+        // On a copy: the chain moves only for a message that opens.
         let mut receiving = link.recv.clone();
         let mut key = match receiving.key_for(n, &settings) {
             Key::Use(key) => key,
@@ -1595,7 +1697,9 @@ impl Channel {
                     peer.theirs.clear();
                     peer.links.clear();
                     peer.confirmed = None;
-                    out.reply = vec![hello(&self.me, from, peer, next_hello(&mut self.hello_n))];
+                    out.reply = issue_hello(&mut self.hello_n, &self.me, from, peer)
+                        .into_iter()
+                        .collect();
                 }
                 self.index();
                 return out;
