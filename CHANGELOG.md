@@ -4,6 +4,26 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.11.0](https://github.com/sorinirimies/church/compare/v0.10.0...v0.11.0) — 2026-12-13
+
+### ✨ Features
+
+- Compact saga logs and bound Seal key lifetimes ([`9070fee`](https://github.com/sorinirimies/church/commit/9070fee522bd9dad5d138c0de679dcec9abd8a1d))
+- **actor:** Add incremental dedupe storage and opt-in ACK batches ([`e68d5c3`](https://github.com/sorinirimies/church/commit/e68d5c37cf1e210e40f9c19abf6edd04c421e53a))
+
+### 🐛 Bug fixes
+
+- Harden recovery and reduce delivery hot-path work ([`9f6b486`](https://github.com/sorinirimies/church/commit/9f6b4866c7b3cb0b705954f7d9c03744154506f7))
+- **fuzz:** Scale delivery drain budget with workload ([`fd4249d`](https://github.com/sorinirimies/church/commit/fd4249d21f0e9b20cf580a736a8aa48cffd8c8fc))
+
+### 🧪 Tests
+
+- Avoid timing-dependent hello flood threshold ([`8e818fd`](https://github.com/sorinirimies/church/commit/8e818fd63f3fde7453e2546b8ce0c36ba9d1dc06))
+
+### 💄 Style
+
+- Format UDP recovery test ([`5ce2ea7`](https://github.com/sorinirimies/church/commit/5ce2ea782171eae233635b3ca437bea39789a10e))
+
 ## [0.10.0](https://github.com/sorinirimies/church/compare/v0.9.0...v0.10.0) — 2026-12-12
 
 ### ✨ Features
