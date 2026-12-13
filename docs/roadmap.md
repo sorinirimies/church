@@ -1,6 +1,6 @@
 # Roadmap
 
-Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships eight crates. This page records open work and earlier milestones; shipped behavior is documented in the crate READMEs.
+Church [0.11.0](https://github.com/sorinirimies/church/releases/tag/v0.11.0) ships eight crates. This page records open work and earlier milestones; shipped behavior is documented in the crate READMEs.
 
 ## 1. Small, closes real gaps (the 0.7 list; what is struck through shipped in 0.7 or 0.8, the rest is still open)
 
@@ -38,7 +38,7 @@ Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships
 - `TimeLimiter`, `DeadlineLimit`, `Retry`, `Bulkhead`, `RateLimiter`, `SlidingWindowRateLimiter`, `Hedge`, `Chaos` and `Observed` accept per-instance timers; `health_probing_with_timer` injects one into failover probes. Clocks used by deadlines, rate limiters and probes must advance with their timers. `Hedge::with_timer` returns `TimedHedge` to preserve `Hedge: Copy`. The no_std default system clock still uses the global timer.
 - `run_all_guarded` hands each unfinished saga's pending compensations to a callback on batch cancellation. `sim_breaker` exercises a reproducible partition and circuit-breaker recovery together; the simulation still drives only the delivery core, not actual actor tasks. No resource or validation crate was added without a demonstrated consumer.
 - Verification: `just check-all`, `just loom`, `just features`, Redis and Kotlin interop tests, and both workspace MSRV checks passed. `just coverage-check` passes at 96.67% using a fresh temporary target; stale test binaries in the shared target made earlier reports read 80.49%. The coverage runner isolates and cleans its build target without lowering the 95% threshold.
-- Unreleased timer changes remove `UnwindSafe`/`RefUnwindSafe` from `Bulkhead`, `TimeLimiter` and `Observed`. The 0.9.0 saga fix already stops counting completed irreversible steps as compensated.
+- The timer changes shipped in 0.10.0 remove `UnwindSafe`/`RefUnwindSafe` from `Bulkhead`, `TimeLimiter` and `Observed`. The 0.9.0 saga fix already stops counting completed irreversible steps as compensated.
 
 ## Quality gate follow-up
 
@@ -84,9 +84,18 @@ Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships
 - Done: opt-in ACK coalescing for peers explicitly configured as compatible, without a flush delay. Single-variable STM commits drain their existing waiter list without rebuilding it. Multi-variable STM locking and global clock changes still need a memory-ordering argument, model checks, and contention measurements. Profile policy allocation, hedge polling, cache contention and bulkhead counters before changing public semantics or optimizing layout.
 - Other open work: cache modeling for LRU/LFU and concurrency, and a backward-reading checksum upgrade for actor logs if stronger corruption detection is required. `TimeLimiter` already supplies timeout behavior.
 
-## Feature freeze
+## Future features and possible crates
 
-The core scope ends at the eight existing crates, including indexed and compactable saga logs, Seal key lifetimes, and opt-in incremental persistence and ACK batching. Maintain compatibility and fix correctness issues; treat new protocol features and optimization projects separately. Feature completeness does not establish cryptographic assurance.
+Church has eight released building blocks today. New features and crates are welcome when they solve a distinct problem for a consumer. Start with a concrete integration and tests; extract a crate when it has a useful interface on its own and a clear dependency boundary. These are candidates, not release commitments.
+
+| Candidate | First useful slice | Where it belongs |
+|---|---|---|
+| **Durable work queue** | Lease work, acknowledge it, and reclaim abandoned leases on restart. Test duplicate delivery and worker loss with Clockwerk. | Prototype over actor journals and schedule deadlines. Consider `church-queue` if non-actor callers also need it. |
+| **Shared journal and snapshot primitives** | Reuse record framing, torn-tail recovery, and atomic checkpoint replacement across actor and saga, with backward readers for existing logs. | Consider `church-journal` once both consumers agree on the durability contract. Leave dedupe and saga replay policy with their owners. |
+| **Embedded reliable delivery** | Drive the delivery core over a bounded datagram transport without Tokio or sockets; test with a simulator and one real embedded target. | Consider `church-delivery` if an embedded or custom-transport consumer can use it independently. Keep the Tokio `Node` wrapper in actor. |
+| **Workflow recovery controls** | `FileSagaLog::recorded_runs` and `DurableSaga::recovery_status` expose recorded state without executing steps. After reconciliation, rebuild the same plan and use `run` to resume. | Next: wire the controls into an operator workflow. An unrecorded result does not prove its side effect did not happen. |
+| **Replayable fault scenarios** | `church_sim::Scenario` replays a seed and a bounded in-memory script for loss, partitions, restart, and virtual time. | Next: add a persisted fixture format and storage-failure adapters when a test consumer needs them. |
+| **Seal transport policy hooks** | `Channel::peer_lifecycle` reports time-aware traffic readiness, root availability, and recovery backoff without mutating the channel. | Callers can compare snapshots at each transition. Never use these diagnostics as authorization. Keep cryptographic claims on the separate [verification track](church-seal-v3.md). |
 
 ## Not planned
 

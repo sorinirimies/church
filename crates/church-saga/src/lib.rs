@@ -32,7 +32,9 @@ mod durable;
 mod file_log;
 
 #[cfg(target_has_atomic = "ptr")]
-pub use durable::{DurableError, DurableSaga, LogEvent, Persist, ResumeError, SagaLog};
+pub use durable::{
+    DurableError, DurableSaga, LogEvent, Persist, RecoveryStatus, ResumeError, SagaLog,
+};
 #[cfg(feature = "std")]
 pub use file_log::{FileSagaLog, MemoryLog};
 #[cfg(feature = "retry")]

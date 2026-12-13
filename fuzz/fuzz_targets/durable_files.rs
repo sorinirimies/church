@@ -107,6 +107,27 @@ fuzz_target!(|data: &[u8]| {
             }),
             "an appended event was not read back"
         );
+        log.append(
+            "compressible",
+            &LogEvent::Done {
+                step: "repeat".into(),
+                output: vec![data.first().copied().unwrap_or(0); 1024],
+            },
+        )
+        .expect("seed compressible record");
+        let runs = log.recorded_runs().expect("indexed runs");
+        let expected: Vec<_> = runs
+            .iter()
+            .map(|run| log.read(run).expect("run history"))
+            .collect();
+        assert!(log.compact().expect("compact") > 0);
+        assert_eq!(log.recorded_runs().expect("compacted runs"), runs);
+        drop(log);
+        let log = FileSagaLog::open(&p, false).expect("reopen compacted log");
+        assert_eq!(log.recorded_runs().expect("reopened runs"), runs);
+        for (run, events) in runs.iter().zip(expected) {
+            assert_eq!(log.read(run).expect("reopened history"), events);
+        }
     }
     empty();
 

@@ -1569,6 +1569,14 @@ fn silence_recovery_backs_off_without_stopping_existing_one_way_traffic() {
     assert!(!a.rekey_at("b", 2_001).is_empty());
     assert!(!a.wants_rekey("b", 3_001));
     assert!(a.wants_rekey("b", 4_001));
+    let state = a.peer_lifecycle("b", 3_001).expect("trusted peer");
+    assert!(state.ready && !state.recovery_due && state.recovery_attempts == 2);
+    assert!(
+        a.peer_lifecycle("b", 4_001)
+            .expect("trusted peer")
+            .recovery_due
+    );
+    assert!(a.peer_lifecycle("unknown", 4_001).is_none());
     let data = a.seal_at("b", b"still sending", 3_001);
     assert!(data.sealed);
     assert_eq!(
@@ -1587,6 +1595,8 @@ fn bounded_lifetimes_reject_clockless_sends_and_expired_traffic() {
     assert!(!a.seal("b", b"clockless").sealed);
     let last = a.seal_at("b", b"in flight", 99);
     assert!(last.sealed);
+    assert!(a.peer_lifecycle("b", 99).expect("peer").ready);
+    assert!(!a.peer_lifecycle("b", 100).expect("peer").ready);
     assert!(b.open("a", &last.frames[0], 100).rejected);
     let expired = a.seal_at("b", b"needs new keys", 100);
     assert!(!expired.sealed);

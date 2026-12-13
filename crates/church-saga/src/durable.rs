@@ -261,6 +261,28 @@ impl Progress {
     }
 }
 
+/// Recorded progress checked against the current saga plan. This is not proof that an unrecorded action did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecoveryStatus {
+    /// No records exist for this run ID.
+    NotRecorded,
+    /// The next step has no recorded outcome and may need reconciliation before retry.
+    Forward {
+        /// Name of the next forward step.
+        next: &'static str,
+    },
+    /// All forward steps have recorded outputs.
+    Completed,
+    /// A failure was recorded. `pending` lists unconfirmed reversible compensations in rollback order.
+    Failed {
+        /// Name of the failed forward step.
+        step: &'static str,
+        /// Reversible steps whose compensations have not been confirmed.
+        pending: Vec<&'static str>,
+    },
+}
+
 struct Ctx {
     run: String,
     log: Arc<dyn SagaLog>,
@@ -360,7 +382,36 @@ where
         self
     }
 
-    /// The steps in order (see [`Saga::plan`]).
+    /// Inspect the recorded state without executing actions or compensations.
+    /// After an uncertain write, rebuild this saga from the reopened log before inspecting or running it.
+    ///
+    /// # Errors
+    /// The recorded history does not match the current plan.
+    pub fn recovery_status(&self) -> Result<RecoveryStatus, ResumeError> {
+        let plan = self.plan();
+        let p = &self.ctx.progress;
+        p.check(&plan)?;
+        let next = plan.get(p.order.len());
+        Ok(if let (Some(_), Some(failed)) = (&p.failed, next) {
+            RecoveryStatus::Failed {
+                step: failed.name,
+                pending: plan[..p.order.len()]
+                    .iter()
+                    .rev()
+                    .filter(|step| step.reversible && !p.compensated.contains(step.name))
+                    .map(|step| step.name)
+                    .collect(),
+            }
+        } else if p.order.is_empty() {
+            RecoveryStatus::NotRecorded
+        } else if let Some(step) = next {
+            RecoveryStatus::Forward { next: step.name }
+        } else {
+            RecoveryStatus::Completed
+        })
+    }
+
+    /// The planned steps, without executing them.
     #[must_use]
     pub fn plan(&self) -> Vec<PlannedStep> {
         self.saga.plan()

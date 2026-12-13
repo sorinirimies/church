@@ -1114,6 +1114,20 @@ impl KeyLifetimes {
     }
 }
 
+/// Snapshot of a trusted peer's traffic and recovery state, for scheduling and diagnostics, not authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerLifecycle {
+    /// A send-capable traffic key is present and has not expired at the supplied time.
+    pub ready: bool,
+    /// A local resumption root is present and has not expired at the supplied time.
+    pub has_root: bool,
+    /// The silence-recovery policy currently recommends a rekey.
+    pub recovery_due: bool,
+    /// Recovery attempts since the last authenticated application data.
+    pub recovery_attempts: u32,
+}
+
 /// How the peer obtained the keys whose possession was confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1561,6 +1575,27 @@ impl Channel {
             p.silent_since = Some(now_ms);
         }
         sealing
+    }
+
+    /// Observe lifecycle state at the supplied monotonic time without expiring keys or sending frames.
+    #[must_use]
+    pub fn peer_lifecycle(&self, peer: &str, now_ms: u64) -> Option<PeerLifecycle> {
+        let p = self.peers.get(peer)?;
+        let traffic = self.lifetimes.traffic_ms;
+        let roots = self.lifetimes.resumption_ms;
+        Some(PeerLifecycle {
+            ready: p.links.iter().any(|link| {
+                link.send_ok
+                    && link.send.next < MESSAGE_LIMIT
+                    && (traffic == 0 || now_ms.saturating_sub(link.made_ms) < traffic)
+            }),
+            has_root: self.can_resume(peer)
+                && (roots == 0
+                    || p.roots_since
+                        .is_some_and(|since| now_ms.saturating_sub(since) < roots)),
+            recovery_due: self.wants_rekey(peer, now_ms),
+            recovery_attempts: p.recovery_attempts,
+        })
     }
 
     /// Whether to start new keys with `peer` now ([`rekey`](Self::rekey)): [`Settings::silent_rekey_ms`] have passed since something was first sealed for it with

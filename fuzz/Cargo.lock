@@ -161,6 +161,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "church-sim"
+version = "0.11.0"
+dependencies = [
+ "church-actor",
+ "church-schedule",
+]
+
+[[package]]
 name = "church-stm"
 version = "0.11.0"
 dependencies = [
@@ -180,6 +188,7 @@ dependencies = [
  "church-saga",
  "church-schedule",
  "church-seal",
+ "church-sim",
  "church-stm",
  "libfuzzer-sys",
 ]

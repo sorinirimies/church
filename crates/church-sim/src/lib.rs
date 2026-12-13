@@ -21,6 +21,10 @@
 //! What it exercises is the delivery core (numbering, acknowledgements, resends, de-duplication, ordering), not `Node`, actors or a transport. Time is
 //! milliseconds from 0; everything is a method on [`Sim`].
 
+mod scenario;
+
+pub use scenario::{Fault, Scenario};
+
 use church_actor::NodeId;
 use church_actor::delivery::{Core, CoreConfig, Event, Inbox, Verdict};
 use std::cmp::Reverse;

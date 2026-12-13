@@ -225,6 +225,18 @@ pub struct FileSagaLog {
 }
 
 impl FileSagaLog {
+    /// List run IDs with recorded events. Inspect each against its plan to determine whether work remains.
+    ///
+    /// # Errors
+    /// An unconfirmed append requires reopening the log before it can be inspected.
+    pub fn recorded_runs(&self) -> Result<Vec<String>, String> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.needs_reopen {
+            return Err("reopen saga log after an unconfirmed write".into());
+        }
+        Ok(log.by_run.keys().cloned().collect())
+    }
+
     /// Open the log at `path`, creating it when it is not there.
     ///
     /// # Errors

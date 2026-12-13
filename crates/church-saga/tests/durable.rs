@@ -734,6 +734,47 @@ fn compaction_reclaims_space_without_forgetting_any_run_and_appends_after_reopen
 }
 
 #[test]
+fn recovery_status_lists_pending_compensations_without_running_any_effects() {
+    use church_saga::RecoveryStatus;
+    let log = Arc::new(MemoryLog::new());
+    let p = plan(None);
+    assert_eq!(
+        saga("run", log.clone(), &p).recovery_status().expect("new"),
+        RecoveryStatus::NotRecorded
+    );
+    log.append(
+        "run",
+        &LogEvent::Done {
+            step: "reserve".into(),
+            output: 2u32.to_bytes(),
+        },
+    )
+    .expect("recorded");
+    assert_eq!(
+        saga("run", log.clone(), &p)
+            .recovery_status()
+            .expect("forward"),
+        RecoveryStatus::Forward { next: "charge" }
+    );
+    log.append(
+        "run",
+        &LogEvent::Failed {
+            step: "charge".into(),
+            message: "declined".into(),
+        },
+    )
+    .expect("recorded");
+    assert_eq!(
+        saga("run", log, &p).recovery_status().expect("rollback"),
+        RecoveryStatus::Failed {
+            step: "charge",
+            pending: vec!["reserve"]
+        }
+    );
+    assert!(seen(&p).is_empty());
+}
+
+#[test]
 fn compaction_refuses_a_damaged_record_without_replacing_the_log() {
     let file = temp("compaction-damage");
     let log = FileSagaLog::open(&file.0, true).expect("open");
