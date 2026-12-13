@@ -210,6 +210,12 @@ struct Seen {
     above: BTreeSet<u64>,
     /// With ordered delivery: the frames that arrived ahead of an earlier one, waiting for it.
     held: BTreeMap<u64, Frame>,
+    held_bytes: usize,
+}
+
+// Charge retained buffers as well as fixed frame storage. Count limits separately bound tree entries.
+fn held_size(frame: &Frame) -> usize {
+    size_of::<Frame>() + frame.actor.capacity() + frame.payload.capacity()
 }
 
 impl Seen {
@@ -219,6 +225,31 @@ impl Seen {
             floor: 0,
             above: BTreeSet::new(),
             held: BTreeMap::new(),
+            held_bytes: 0,
+        }
+    }
+
+    fn hold(&mut self, frame: Frame, total: &mut usize) {
+        let bytes = held_size(&frame);
+        self.held_bytes += bytes;
+        *total += bytes;
+        self.held.insert(frame.seq, frame);
+    }
+
+    fn take_held(&mut self, seq: u64, total: &mut usize) -> Option<Frame> {
+        let frame = self.held.remove(&seq)?;
+        let bytes = held_size(&frame);
+        self.held_bytes -= bytes;
+        *total -= bytes;
+        Some(frame)
+    }
+
+    fn discard_finished(&mut self, total: &mut usize) {
+        while let Some((&seq, _)) = self.held.first_key_value() {
+            if seq > self.floor {
+                break;
+            }
+            self.take_held(seq, total);
         }
     }
 
@@ -243,7 +274,6 @@ impl Seen {
         if floor > self.floor {
             self.floor = floor;
             self.above = self.above.split_off(&(floor + 1));
-            self.held = self.held.split_off(&(floor + 1));
             self.absorb();
         }
     }
@@ -263,7 +293,8 @@ impl Seen {
 
 /// A message sent and not yet finished.
 struct Sent {
-    frame: Frame,
+    actor: String,
+    encoded: Vec<u8>,
     step: Stepper<()>,
     last_delay: Option<Duration>,
     /// The wait now running is the last one: when it ends the message is given up on.
@@ -280,6 +311,9 @@ pub struct Core {
     peers: BTreeMap<NodeId, Outgoing>,
     sent: BTreeMap<(NodeId, u64), Sent>,
     seen: BTreeMap<NodeId, Seen>,
+    held_bytes: usize,
+    held_per_sender_limit: usize,
+    held_total_limit: usize,
     timers: Deadlines<(NodeId, u64)>,
     transmits: VecDeque<Transmit>,
     events: VecDeque<Event>,
@@ -333,6 +367,9 @@ impl Core {
             peers: BTreeMap::new(),
             sent: BTreeMap::new(),
             seen: BTreeMap::new(),
+            held_bytes: 0,
+            held_per_sender_limit: 8 * 1024 * 1024,
+            held_total_limit: 64 * 1024 * 1024,
             timers: Deadlines::new(),
             transmits: VecDeque::new(),
             events: VecDeque::new(),
@@ -394,10 +431,13 @@ impl Core {
         out.next += 1;
         self.stats.sent += 1;
         let key = (peer.clone(), seq);
+        let frame = Frame::data(self.session, seq, actor, payload);
+        let encoded = frame.encode();
         self.sent.insert(
             key.clone(),
             Sent {
-                frame: Frame::data(self.session, seq, actor, payload),
+                actor: frame.actor,
+                encoded,
                 step: resend.unwrap_or(&self.config.resend).start(),
                 last_delay: None,
                 final_wait: false,
@@ -416,10 +456,11 @@ impl Core {
         let Some(s) = self.sent.get_mut(key) else {
             return;
         };
-        s.frame.low = low;
+        let mut bytes = s.encoded.clone();
+        Frame::set_encoded_low(&mut bytes, low);
         self.transmits.push_back(Transmit {
             to: key.0.clone(),
-            bytes: s.frame.encode(),
+            bytes,
         });
         // the schedule is over: the send just made still gets the time of the last delay for its acknowledgement
         let delay = match ((s.step)(&()), s.last_delay) {
@@ -462,7 +503,7 @@ impl Core {
             self.events.push_back(Event::Undelivered {
                 token: s.token,
                 to: key.0.clone(),
-                actor: s.frame.actor,
+                actor: s.actor,
                 seq: key.1,
             });
         }
@@ -495,13 +536,16 @@ impl Core {
     /// [`DedupeStore`](crate::DedupeStore). Numbers held back for **ordered** delivery are not in it: they were never acknowledged, so their senders send them again.
     #[must_use]
     pub fn export_dedupe(&self) -> Vec<u8> {
+        Self::encode_dedupe(self.seen.len(), self.seen.iter())
+    }
+
+    fn encode_dedupe<'a>(
+        count: usize,
+        records: impl IntoIterator<Item = (&'a NodeId, &'a Seen)>,
+    ) -> Vec<u8> {
         let mut out = b"CDD1".to_vec();
-        out.extend_from_slice(
-            &u32::try_from(self.seen.len())
-                .unwrap_or(u32::MAX)
-                .to_le_bytes(),
-        );
-        for (name, seen) in &self.seen {
+        out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+        for (name, seen) in records {
             let name = &name.as_str().as_bytes()[..name.as_str().len().min(usize::from(u16::MAX))];
             out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
             out.extend_from_slice(name);
@@ -519,6 +563,18 @@ impl Core {
         let sum = checksum(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
+    }
+
+    // Called immediately after processing one sender's frame; only that sender could have changed.
+    pub(crate) fn take_sender_dedupe(&mut self, sender: &NodeId, retry: bool) -> Option<Vec<u8>> {
+        (std::mem::take(&mut self.dedupe_dirty) || retry)
+            .then(|| self.seen.get(sender))
+            .flatten()
+            .map(|seen| Self::encode_dedupe(1, [(sender, seen)]))
+    }
+
+    pub(crate) fn retry_dedupe_snapshot(&mut self) {
+        self.dedupe_dirty = true;
     }
 
     /// [`export_dedupe`](Self::export_dedupe), only when something changed since this was last called.
@@ -593,6 +649,7 @@ impl Core {
                     have.floor = have.floor.max(floor);
                     have.above.extend(above);
                     have.absorb();
+                    have.discard_finished(&mut self.held_bytes);
                 }
                 Some(have) if have.session > session => {}
                 _ => {
@@ -604,7 +661,9 @@ impl Core {
                     s.floor = floor;
                     s.above = above;
                     s.absorb();
-                    self.seen.insert(name, s);
+                    if let Some(old) = self.seen.insert(name, s) {
+                        self.held_bytes -= old.held_bytes;
+                    }
                 }
             }
         }
@@ -698,7 +757,9 @@ impl Core {
                 return;
             }
             Some(_) => {
-                self.seen.insert(from.clone(), Seen::new(frame.session));
+                if let Some(old) = self.seen.insert(from.clone(), Seen::new(frame.session)) {
+                    self.held_bytes -= old.held_bytes;
+                }
             }
             None => {
                 // one sender more to remember: only while there is room
@@ -714,12 +775,16 @@ impl Core {
             stats,
             transmits,
             config,
+            held_bytes,
+            held_per_sender_limit,
+            held_total_limit,
             ..
         } = self;
         let Some(seen) = seen.get_mut(from) else {
             return;
         };
         seen.finished_below(frame.low);
+        seen.discard_finished(held_bytes);
         if seen.contains(frame.seq) {
             stats.duplicates += 1;
             push_ack(transmits, from, &frame);
@@ -728,20 +793,36 @@ impl Core {
         if config.ordered {
             // a frame not seen before waits with the others that came ahead of their turn, and whatever is next in line is handed over, one after the
             // other, each acknowledged as it goes. A frame is acknowledged only once it is in a mailbox, so one that waits here is sent again meanwhile.
-            let is_next = frame.seq == seen.floor + 1;
+            let is_next = seen.floor.checked_add(1) == Some(frame.seq);
             if !seen.held.contains_key(&frame.seq) {
-                // the next in line always has a place; the others only while there is room
-                if is_next || seen.held.len() < config.dedupe_window {
-                    seen.held.insert(frame.seq, frame);
+                // Offer the next frame directly, even when the retained buffer is full.
+                if is_next && hand_over(stats, inbox, from, &frame) {
+                    seen.floor = frame.seq;
+                    push_ack(transmits, from, &frame);
                 } else {
-                    stats.backpressure += 1;
+                    let bytes = held_size(&frame);
+                    if (is_next || seen.held.len() < config.dedupe_window)
+                        && bytes <= held_per_sender_limit.saturating_sub(seen.held_bytes)
+                        && bytes <= held_total_limit.saturating_sub(*held_bytes)
+                    {
+                        seen.hold(frame, held_bytes);
+                    } else if !is_next {
+                        stats.backpressure += 1;
+                    }
+                    if is_next {
+                        return; // Already refused; retry on new input instead of calling the inbox twice.
+                    }
                 }
             }
-            while let Some(next) = seen.held.get(&(seen.floor + 1)).cloned() {
+            while let Some(next) = seen
+                .floor
+                .checked_add(1)
+                .and_then(|seq| seen.take_held(seq, held_bytes))
+            {
                 if !(inbox.accepts(&next.actor) && hand_over(stats, inbox, from, &next)) {
+                    seen.hold(next, held_bytes);
                     break;
                 }
-                seen.held.remove(&next.seq);
                 seen.floor = next.seq;
                 push_ack(transmits, from, &next);
             }
@@ -761,6 +842,67 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordered_buffers_limit_bytes_and_still_accept_the_gap_filler() {
+        use super::*;
+        #[derive(Default)]
+        struct Log(Vec<u8>);
+        impl Inbox for Log {
+            fn accepts(&self, _: &str) -> bool {
+                true
+            }
+            fn deliver(&mut self, _: &NodeId, _: &str, payload: &[u8]) -> Verdict {
+                self.0.push(payload[0]);
+                Verdict::Delivered
+            }
+        }
+        let mut core = Core::new(
+            NodeId::new("receiver"),
+            1,
+            CoreConfig {
+                ordered: true,
+                ..CoreConfig::default()
+            },
+        );
+        let send = |core: &mut Core, inbox: &mut Log, who: &str, session, seq, low| {
+            let frame = Frame {
+                kind: Kind::Data,
+                session,
+                seq,
+                low,
+                actor: "sink".into(),
+                payload: vec![seq as u8; 128],
+            };
+            core.on_frame(0, &NodeId::new(who), &frame.encode(), inbox);
+        };
+        let mut inbox = Log::default();
+        send(&mut core, &mut inbox, "a", 1, 2, 1);
+        let one = core.held_bytes;
+        assert!(one > 128);
+        core.held_per_sender_limit = one;
+        core.held_total_limit = 2 * one;
+        send(&mut core, &mut inbox, "a", 1, 3, 1);
+        assert_eq!(core.held_bytes, one);
+        send(&mut core, &mut inbox, "b", 1, 2, 1);
+        assert_eq!(core.held_bytes, 2 * one);
+        send(&mut core, &mut inbox, "c", 1, 2, 1);
+        assert_eq!(core.held_bytes, 2 * one);
+        send(&mut core, &mut inbox, "a", 1, 1, 1);
+        assert_eq!(inbox.0, [1, 2]);
+        assert_eq!(core.held_bytes, one);
+        send(&mut core, &mut inbox, "b", 2, 1, 1);
+        assert_eq!(
+            core.held_bytes, 0,
+            "a new sender session releases the old buffer"
+        );
+        send(&mut core, &mut inbox, "c", 1, 2, 1);
+        send(&mut core, &mut inbox, "c", 1, 3, 3);
+        assert_eq!(
+            core.held_bytes, 0,
+            "the low watermark releases abandoned frames"
+        );
+    }
+
     #[test]
     fn marking_a_number_already_inside_the_run_remembers_nothing_more() {
         let mut seen = Seen::new(0);

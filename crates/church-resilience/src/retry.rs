@@ -124,12 +124,22 @@ impl RetryConfig {
     }
 }
 
+#[derive(Clone)]
+struct RetryHook(Arc<dyn Fn(u64, Duration) + Send + Sync>);
+
+impl core::fmt::Debug for RetryHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RetryHook(..)")
+    }
+}
+
 /// Retries a failed call after the delays of a [`Schedule`] (exponential backoff by default), optionally paying each retry from a [`RetryBudget`]. Only the operation's
 /// own failures (and timeouts) are retried: a refusal from another policy (a full bulkhead, an open circuit) is returned at once, since retrying it cannot help.
 #[derive(Debug, Clone)]
 pub struct Retry {
     schedule: Schedule<()>,
     budget: Option<RetryBudget>,
+    hook: Option<RetryHook>,
     timer: crate::runtime::TimerHandle,
 }
 
@@ -146,6 +156,7 @@ impl Retry {
         Self {
             schedule,
             budget: None,
+            hook: None,
             timer: crate::runtime::TimerHandle::default(),
         }
     }
@@ -154,6 +165,14 @@ impl Retry {
     #[must_use]
     pub fn with_timer(mut self, timer: impl crate::Timer) -> Self {
         self.timer = crate::runtime::TimerHandle::new(timer);
+        self
+    }
+
+    /// Observe each admitted retry before it waits. Arguments are the one-based retry number of this call and the scheduled delay.
+    /// No hook runs on initial calls, refusals, or retries rejected by the schedule, budget or deadline. A later cancellation can still prevent the retry.
+    #[must_use]
+    pub fn on_retry(mut self, hook: impl Fn(u64, Duration) + Send + Sync + 'static) -> Self {
+        self.hook = Some(RetryHook(Arc::new(hook)));
         self
     }
 
@@ -235,6 +254,7 @@ impl Retry {
         E: Send + Sync,
     {
         let mut step = self.schedule.start();
+        let mut retries = 0u64;
         loop {
             let attempt = match by {
                 None => op().await,
@@ -271,6 +291,10 @@ impl Retry {
                     {
                         // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
                         return Err(e);
+                    }
+                    if let Some(hook) = &self.hook {
+                        retries = retries.saturating_add(1);
+                        (hook.0)(retries, delay);
                     }
                     self.timer.sleep(delay).await;
                 }

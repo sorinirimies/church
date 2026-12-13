@@ -77,7 +77,7 @@ A `Node` runs over a `Transport` (a trait: send a frame to a node, receive the n
 **Questions across nodes.** `node.expose_ask(..)` on one side, `node.remote_ask(..)` and `asker.ask(&question, wait).await` on the other. Question and answer both travel
 with the guarantees above. Each failure has its own error: `Undelivered`, `NoReply`, `TimedOut`, `Undecodable`. An answer is taken only from the node that was asked.
 
-**In order** (`NodeConfig::ordered`). An actor gets each sender's messages in the order they were sent, also when some had to be sent again.
+**In order** (`NodeConfig::ordered`). An actor gets each sender's messages in the order they were sent, also when some had to be sent again. Retained frames have an 8 MiB per-sender and 64 MiB per-node budget in addition to the count limit. A full buffer does not block delivery of the next in-order frame; unacknowledged frames follow the sender's retry policy.
 
 **Across a restart** (`NodeConfig::journal`, `FileJournal`, `Node::recover`). A message is written down before it is sent and crossed out when it is delivered or given up
 on; the next life of the node sends what is left.

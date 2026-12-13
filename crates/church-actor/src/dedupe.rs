@@ -7,7 +7,7 @@
 //! stay idempotent. If the save returns an error, the node counts it and acknowledges anyway; a crash can then lose the receiver's memory even after the ACK.
 //!
 //! It costs a save per changed frame: a file with a flush each. Use it where messages are few and each matters; the memory is bounded by `dedupe_window` and
-//! `max_senders`, and a save writes all of it.
+//! `max_senders`. Snapshot stores write all of it; stores implementing sender updates write only the state of the changed sender.
 
 /// Somewhere to keep the receiver's memory between runs. Synchronous: a file, a flash page, a key-value entry.
 pub trait DedupeStore: Send + Sync {
@@ -24,6 +24,31 @@ pub trait DedupeStore: Send + Sync {
     ///
     /// The store could not be written; what it says.
     fn save(&self, state: &[u8]) -> Result<(), String>;
+
+    /// Whether this store implements [`Self::save_sender`]. Defaults to full replacement.
+    fn supports_sender_updates(&self) -> bool {
+        false
+    }
+
+    /// Durably replace one sender's record with this single-sender snapshot, retaining other records.
+    /// A store that opts in must include all sender records in its next `load`, or override `visit_snapshots` to stream them.
+    ///
+    /// # Errors
+    /// This store does not implement sender updates, or the write could not be confirmed.
+    fn save_sender(&self, _sender: &crate::NodeId, _snapshot: &[u8]) -> Result<(), String> {
+        Err("sender updates not supported".into())
+    }
+
+    /// Visit stored snapshots on startup, using one full snapshot by default. An incremental store can stream single-sender snapshots instead.
+    ///
+    /// # Errors
+    /// The store could not finish loading. Snapshots already visited may be retained by the receiver.
+    fn visit_snapshots(&self, visit: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+        if let Some(snapshot) = self.load()? {
+            visit(&snapshot);
+        }
+        Ok(())
+    }
 }
 
 /// A [`DedupeStore`] in a file: a save writes a new file beside it, flushes it, and renames it over the old, so a crash leaves the old memory or the new, never half.
@@ -55,6 +80,8 @@ impl DedupeStore for FileDedupeStore {
         file.write_all(state).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &self.path)
+            .and_then(|()| crate::durable::sync_parent(&self.path))
+            .map_err(|e| e.to_string())
     }
 }

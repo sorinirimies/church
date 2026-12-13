@@ -269,6 +269,7 @@ pub(crate) enum Keep {
 /// The delivery core, and whether a driver task is looking after its clock.
 struct Shared {
     core: Core,
+    dedupe_retries: HashSet<NodeId>,
     driver: bool,
 }
 
@@ -366,14 +367,15 @@ impl<T: Transport> Node<T> {
         let counters = Counters::default();
         if let Some(store) = &config.dedupe_store {
             // what an earlier life of this node had seen: taken back before the first frame
-            match store.load() {
-                Ok(Some(bytes)) => {
-                    if core.import_dedupe(&bytes).is_err() {
+            if store
+                .visit_snapshots(&mut |bytes| {
+                    if core.import_dedupe(bytes).is_err() {
                         bump(&counters.dedupe_errors);
                     }
-                }
-                Ok(None) => {}
-                Err(_) => bump(&counters.dedupe_errors),
+                })
+                .is_err()
+            {
+                bump(&counters.dedupe_errors);
             }
         }
         Self {
@@ -384,6 +386,7 @@ impl<T: Transport> Node<T> {
                 config,
                 shared: Mutex::new(Shared {
                     core,
+                    dedupe_retries: HashSet::new(),
                     driver: false,
                 }),
                 dedupe_write: tokio::sync::Mutex::new(()),
@@ -879,19 +882,37 @@ impl<T: Transport> Node<T> {
         // Core handlers run under the core lock: they must not call back into the node's sending.
         if let Some(store) = &self.inner.config.dedupe_store {
             let writer = self.inner.dedupe_write.lock().await;
+            let incremental = store.supports_sender_updates();
             let (acks, remembered) = {
                 let mut shared = locked(&self.inner.shared);
                 let acks = shared
                     .core
                     .on_frame_deferred(self.now_ms(), from, bytes, &mut inbox);
-                (acks, shared.core.take_dedupe_if_changed())
+                let remembered = if incremental {
+                    let retry = shared.dedupe_retries.remove(from);
+                    shared.core.take_sender_dedupe(from, retry)
+                } else {
+                    shared.core.take_dedupe_if_changed()
+                };
+                (acks, remembered)
             };
             // ACKs stay local while the store writes; the driver can still transmit unrelated data.
             // If the save fails, count it and acknowledge anyway (duplicates remain possible after restart).
-            if let Some(bytes) = remembered
-                && store.save(&bytes).is_err()
-            {
-                bump(&self.inner.counters.dedupe_errors);
+            if let Some(bytes) = remembered {
+                let result = if incremental {
+                    store.save_sender(from, &bytes)
+                } else {
+                    store.save(&bytes)
+                };
+                if result.is_err() {
+                    bump(&self.inner.counters.dedupe_errors);
+                    let mut shared = locked(&self.inner.shared);
+                    if incremental {
+                        shared.dedupe_retries.insert(from.clone());
+                    } else {
+                        shared.core.retry_dedupe_snapshot();
+                    }
+                }
             }
             drop(writer);
             self.transmit(acks).await;

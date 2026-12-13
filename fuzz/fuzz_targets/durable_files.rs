@@ -111,8 +111,18 @@ fuzz_target!(|data: &[u8]| {
     empty();
 
     let p = path("journal");
-    std::fs::write(&p, data).expect("a temporary file");
+    // A checksum-valid unknown kind is always the first record. Recovery must report it even if the suffix is torn.
+    let body = [0xFF; 9];
+    let sum = body.iter().fold(0x811c_9dc5u32, |hash, b| {
+        (hash ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    let mut bytes = 9u32.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&sum.to_le_bytes());
+    bytes.extend_from_slice(data);
+    std::fs::write(&p, bytes).expect("a temporary file");
     if let Ok(j) = FileJournal::open(&p, false) {
+        assert!(j.skipped_on_open() > 0);
         let _ = j.pending();
     }
     empty();

@@ -120,7 +120,7 @@ impl<K: Hash + Eq, V> Inner<K, V> {
     }
 }
 
-type Listeners<K, V> = Vec<Arc<dyn CacheListener<K, V>>>;
+type Listeners<K, V> = Arc<[Arc<dyn CacheListener<K, V>>]>;
 
 enum Event<K, V> {
     Put(K, V),
@@ -182,7 +182,7 @@ where
                 misses: 0,
                 evictions: 0,
             })),
-            listeners: Arc::new(Mutex::new(Vec::new())),
+            listeners: Arc::new(Mutex::new(Arc::from([]))),
             loading: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -217,9 +217,9 @@ where
         if events.is_empty() {
             return;
         }
-        let all: Listeners<K, V> = lock(&self.listeners).clone();
+        let all = Arc::clone(&lock(&self.listeners));
         for event in &events {
-            for l in &all {
+            for l in all.iter() {
                 isolate(|| match event {
                     Event::Put(k, v) => l.on_put(k, v),
                     Event::Remove(k, v) => l.on_remove(k, v),
@@ -232,15 +232,26 @@ where
 
     /// Add a listener.
     pub fn add_listener(&self, listener: Arc<dyn CacheListener<K, V>>) {
-        lock(&self.listeners).push(listener);
+        let mut all = lock(&self.listeners);
+        *all = all
+            .iter()
+            .cloned()
+            .chain(core::iter::once(listener))
+            .collect();
     }
 
     /// Remove a listener that was added (compared by identity); `false` when it was not there.
     pub fn remove_listener(&self, listener: &Arc<dyn CacheListener<K, V>>) -> bool {
         let mut all = lock(&self.listeners);
-        let before = all.len();
-        all.retain(|l| !Arc::ptr_eq(l, listener));
-        all.len() != before
+        if !all.iter().any(|l| Arc::ptr_eq(l, listener)) {
+            return false;
+        }
+        *all = all
+            .iter()
+            .filter(|l| !Arc::ptr_eq(l, listener))
+            .cloned()
+            .collect();
+        true
     }
 
     fn rank_for(&self, tick: u64, count: u64) -> (u64, u64) {

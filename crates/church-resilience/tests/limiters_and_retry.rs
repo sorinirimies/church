@@ -12,6 +12,36 @@ use tokio::sync::Notify;
 
 type Out<T> = Result<T, Rejected<String>>;
 
+#[tokio::test(start_paused = true)]
+async fn retry_hook_reports_admitted_waits_but_not_initial_or_terminal_calls() {
+    use std::sync::Mutex;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let delay = Duration::from_millis(7);
+    let retry =
+        Retry::with_schedule(church_schedule::Schedule::constant(delay).take(2)).on_retry({
+            let seen = seen.clone();
+            move |number, delay| seen.lock().unwrap().push((number, delay))
+        });
+    let attempts = AtomicU32::new(0);
+    let result: Out<()> = retry
+        .execute(|| async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(Rejected::Failed("try again".into()))
+        })
+        .await;
+    assert_eq!(result, Err(Rejected::Failed("try again".into())));
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(*seen.lock().unwrap(), [(1, delay), (2, delay)]);
+    let result: Out<()> = retry
+        .execute_if(
+            |_| false,
+            || async { Err(Rejected::Failed("permanent".into())) },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 // ── rate limiter ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

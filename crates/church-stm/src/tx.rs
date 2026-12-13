@@ -531,6 +531,14 @@ impl Tx {
                 };
             }
         }
+        // Check the erased types before taking any reservations so this invariant cannot cause a partial commit.
+        assert!(
+            self.writes
+                .0
+                .iter()
+                .all(|(_, w)| w.var.accepts_value(&*w.value)),
+            "STM writes must hold their variables' types"
+        );
         // the writes are sorted, so the locks held at any moment are the first `held` of them: no list is kept to know which to give back
         let release = |held: usize| {
             self.writes.0[..held]

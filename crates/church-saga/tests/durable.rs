@@ -725,6 +725,23 @@ fn a_log_written_by_an_earlier_version_is_still_read() {
             output: vec![1]
         }]
     );
+    let added = LogEvent::Done {
+        step: "c".into(),
+        output: vec![3],
+    };
+    log.append("other", &added).expect("another run");
+    log.append("r", &added).expect("appended to legacy log");
+    assert_eq!(log.read("r").unwrap().len(), 2);
+    drop(log);
+    let mixed = std::fs::read(&file.0).unwrap();
+    assert_eq!(mixed[record.len() + 4], 0x81, "new records mark CRC32C");
+    let reopened = FileSagaLog::open(&file.0, false).expect("mixed checksums are supported");
+    assert_eq!(
+        reopened.read("other").unwrap(),
+        std::slice::from_ref(&added)
+    );
+    assert_eq!(reopened.read("r").unwrap().last(), Some(&added));
+    drop(reopened);
     // and the sum is the FNV-1a the format names: of "a", it is a known constant
     let fnv_a = b"a".iter().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)

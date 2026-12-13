@@ -16,6 +16,8 @@ loom::lazy_static! {
 
 /// What a transaction needs from a variable without knowing its type.
 pub(crate) trait Erased: Send + Sync {
+    /// Whether an erased write holds this variable's type, checked before taking commit locks.
+    fn accepts_value(&self, value: &(dyn Any + Send + Sync)) -> bool;
     /// The version of the value now in the variable, or `None` while a commit holds it locked.
     fn version(&self) -> Option<u64>;
     /// Take the commit lock of this variable if it is free **and**, when `seen` is given, it still holds the version the transaction read: one visit to the
@@ -86,6 +88,9 @@ impl<T: Send + Sync + 'static> Inner<T> {
 }
 
 impl<T: Send + Sync + 'static> Erased for Inner<T> {
+    fn accepts_value(&self, value: &(dyn Any + Send + Sync)) -> bool {
+        value.is::<T>()
+    }
     fn version(&self) -> Option<u64> {
         let s = lock(&self.slot);
         (!s.locked).then_some(s.version)
@@ -110,9 +115,9 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         next: fn() -> u64,
     ) -> Result<Vec<Waker>, Locked> {
         // a write log entry always holds the type of its own variable
-        let Ok(value) = value.downcast::<T>() else {
-            return Ok(Vec::new());
-        };
+        let value = value
+            .downcast::<T>()
+            .expect("STM write must hold the variable's type");
         let mut s = lock(&self.slot);
         if s.locked {
             return Err(Locked::Busy);
@@ -134,11 +139,9 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
     }
 
     fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker> {
-        let Ok(value) = value.downcast::<T>() else {
-            // a write log entry always holds the type of its own variable; release the lock and do nothing else if it somehow does not
-            lock(&self.slot).locked = false;
-            return Vec::new();
-        };
+        let value = value
+            .downcast::<T>()
+            .expect("STM write type was checked before reservation");
         let mut s = lock(&self.slot);
         s.value = value;
         s.version = version;

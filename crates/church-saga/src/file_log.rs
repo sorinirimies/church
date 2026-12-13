@@ -3,8 +3,8 @@
 use crate::durable::{LogEvent, SagaLog};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A [`SagaLog`] in memory: for tests, and for a saga that only has to survive a restart of a task, not of the process.
@@ -42,11 +42,36 @@ impl SagaLog for MemoryLog {
 const DONE: u8 = 1;
 const FAILED: u8 = 2;
 const COMPENSATED: u8 = 3;
+// Legacy kinds 1–3 use FNV-1a. The high bit marks CRC32C. Mixed files are supported.
+const CRC32C: u8 = 0x80;
 
 /// FNV-1a: tells a whole record from a torn one (not a defence against someone who can write the file).
-fn checksum(bytes: &[u8]) -> u32 {
+fn legacy_checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ if crc & 1 == 1 { 0x82f6_3b78 } else { 0 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    static TABLE: [u32; 256] = crc_table();
+    !bytes.iter().fold(u32::MAX, |crc, &byte| {
+        (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)]
     })
 }
 
@@ -64,7 +89,7 @@ fn encode(run: &str, event: &LogEvent) -> Result<Vec<u8>, String> {
         LogEvent::Failed { step, message } => (FAILED, step, message.as_bytes()),
         LogEvent::Compensated { step } => (COMPENSATED, step, &[]),
     };
-    body.push(kind);
+    body.push(kind | CRC32C);
     text(&mut body, run)?;
     text(&mut body, step)?;
     body.extend_from_slice(rest);
@@ -72,7 +97,7 @@ fn encode(run: &str, event: &LogEvent) -> Result<Vec<u8>, String> {
         u32::try_from(body.len()).map_err(|_| "an event too large for the log".to_string())?;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&body);
-    out.extend_from_slice(&checksum(&body).to_le_bytes());
+    out.extend_from_slice(&crc32c(&body).to_le_bytes());
     Ok(out)
 }
 
@@ -84,7 +109,7 @@ fn field(bytes: &[u8]) -> Option<(&str, &[u8])> {
 
 /// What the whole records of `bytes` say, as (run, event), and what became of the rest.
 struct Replayed {
-    events: Vec<(String, LogEvent)>,
+    events: Vec<(String, LogEvent, RecordRange)>,
     /// Bytes taken by the whole records.
     whole: usize,
     /// What follows them is the end of one record that was being written (a crash), not damage.
@@ -103,7 +128,11 @@ fn replay(bytes: &[u8]) -> Replayed {
             ran_out = true;
             break;
         };
-        if u32::from_le_bytes(*sum) != checksum(body) {
+        let sum_matches = match body.first() {
+            Some(kind) if kind & CRC32C != 0 => crc32c(body),
+            _ => legacy_checksum(body),
+        } == u32::from_le_bytes(*sum);
+        if !sum_matches {
             break;
         }
         let parsed = (|| {
@@ -111,7 +140,7 @@ fn replay(bytes: &[u8]) -> Replayed {
             let (run, rest) = field(rest)?;
             let (step, rest) = field(rest)?;
             let step = step.to_string();
-            let event = match *kind {
+            let event = match *kind & !CRC32C {
                 DONE => LogEvent::Done {
                     step,
                     output: rest.to_vec(),
@@ -127,8 +156,15 @@ fn replay(bytes: &[u8]) -> Replayed {
         })();
         // a record whose checksum is right and whose content is not understood is damage: reading stops there too
         let Some(entry) = parsed else { break };
-        events.push(entry);
         let size = 4 + body.len() + 4;
+        events.push((
+            entry.0,
+            entry.1,
+            RecordRange {
+                offset: at as u64,
+                len: size,
+            },
+        ));
         largest = largest.max(size);
         at += size;
     }
@@ -140,16 +176,32 @@ fn replay(bytes: &[u8]) -> Replayed {
     }
 }
 
-/// A [`SagaLog`] in one file, for any number of runs: events are appended, each with a checksum, and a record cut short by a crash is ignored.
+#[derive(Clone, Copy, Debug)]
+struct RecordRange {
+    offset: u64,
+    len: usize,
+}
+
+#[derive(Debug)]
+struct IndexedLog {
+    file: File,
+    by_run: BTreeMap<String, Vec<RecordRange>>,
+    end: u64,
+    needs_reopen: bool,
+}
+
+/// A [`SagaLog`] in one file, for any number of runs. New records use CRC32C; legacy FNV-1a records remain readable.
+/// Do not open a log containing new records with an older writer: it may cut them off as damage.
+/// A record cut short by a crash is ignored.
 /// With `sync` every event is flushed to the disk before the saga goes on (it survives a power cut, and costs a flush per step); without, it survives the
-/// process dying but possibly not the machine. The file only grows: start a new file for a new period of runs.
+/// process dying but possibly not the machine. One open instance owns the log; do not append or replace it externally while open.
+/// The index holds record locations, not output payloads. A read visits only that run's records. The file still grows: start a new file for a new period of runs.
 ///
 /// Opening cuts what a crash left half written at the end, so that what is written next is read back; damage in the middle (bit rot) also stops the reading
 /// there, and the bytes cut are kept in a `.damaged-<time>` file beside the log.
 #[derive(Debug)]
 pub struct FileSagaLog {
-    path: PathBuf,
-    file: Mutex<File>,
+    log: Mutex<IndexedLog>,
     sync: bool,
 }
 
@@ -169,7 +221,11 @@ impl FileSagaLog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let Replayed { whole, torn, .. } = replay(&bytes);
+        let Replayed {
+            whole,
+            torn,
+            events,
+        } = replay(&bytes);
         if whole < bytes.len() && !torn {
             // damage: what is cut is kept beside the file, so that a person can still read it
             let mut aside = path.clone().into_os_string();
@@ -177,48 +233,121 @@ impl FileSagaLog {
                 ".damaged-{}",
                 std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
             ));
-            std::fs::write(aside, &bytes[whole..])?;
+            let mut copy = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(aside)?;
+            copy.write_all(&bytes[whole..])?;
+            copy.sync_all()?;
+            // Do not truncate the original until the recovery copy has a durable name.
+            #[cfg(unix)]
+            sync_parent(&path)?;
         }
         if whole < bytes.len() {
             // a torn or damaged end is cut off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
             // to has no right to be shortened.
-            OpenOptions::new()
-                .write(true)
-                .open(&path)?
-                .set_len(whole as u64)?;
+            let repair = OpenOptions::new().write(true).open(&path)?;
+            repair.set_len(whole as u64)?;
+            repair.sync_all()?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        #[cfg(unix)]
+        if sync {
+            sync_parent(&path)?;
+        }
+        let mut by_run: BTreeMap<String, Vec<RecordRange>> = BTreeMap::new();
+        for (run, _, record) in events {
+            by_run.entry(run).or_default().push(record);
+        }
         Ok(Self {
-            path,
-            file: Mutex::new(file),
+            log: Mutex::new(IndexedLog {
+                file,
+                by_run,
+                end: whole as u64,
+                needs_reopen: false,
+            }),
             sync,
         })
     }
 }
 
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+#[test]
+fn crc32c_matches_the_standard_check_value() {
+    assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+}
+
 impl SagaLog for FileSagaLog {
     fn append(&self, run: &str, event: &LogEvent) -> Result<(), String> {
         let bytes = encode(run, event)?;
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        if self.sync {
-            file.sync_data().map_err(|e| e.to_string())?;
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.needs_reopen {
+            return Err("reopen saga log after an unconfirmed write".into());
         }
+        let record = RecordRange {
+            offset: log.end,
+            len: bytes.len(),
+        };
+        let end = log
+            .end
+            .checked_add(bytes.len() as u64)
+            .ok_or("saga log offset overflow")?;
+        let result = log.file.write_all(&bytes).and_then(|()| {
+            if self.sync {
+                log.file.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            // Do not append behind a possibly torn record or return stale indexed data to a runner.
+            log.needs_reopen = true;
+            return Err(error.to_string());
+        }
+        log.end = end;
+        log.by_run.entry(run.to_string()).or_default().push(record);
         Ok(())
     }
 
     fn read(&self, run: &str) -> Result<Vec<LogEvent>, String> {
-        // with the file held: not while a record is half written
-        let _held = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.needs_reopen {
+            return Err("reopen saga log after an unconfirmed write".into());
+        }
+        let IndexedLog { file, by_run, .. } = &mut *log;
+        let Some(records) = by_run.get(run) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::with_capacity(records.len());
         let mut bytes = Vec::new();
-        File::open(&self.path)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
-            .map_err(|e| e.to_string())?;
-        Ok(replay(&bytes)
-            .events
-            .into_iter()
-            .filter(|(r, _)| r == run)
-            .map(|(_, e)| e)
-            .collect())
+        for record in records {
+            bytes.resize(record.len, 0);
+            file.seek(SeekFrom::Start(record.offset))
+                .and_then(|_| file.read_exact(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            let mut parsed = replay(&bytes);
+            if parsed.whole != record.len || parsed.events.len() != 1 {
+                return Err("indexed saga record is damaged; reopen the log".into());
+            }
+            let (name, event, _) = parsed.events.pop().ok_or("missing indexed saga record")?;
+            if name != run {
+                return Err("indexed saga record belongs to a different run".into());
+            }
+            events.push(event);
+        }
+        Ok(events)
     }
 }

@@ -117,3 +117,10 @@ path = "fuzz_targets/delivery_core.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cache_model"
+path = "fuzz_targets/cache_model.rs"
+test = false
+doc = false
+bench = false

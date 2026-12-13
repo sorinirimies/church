@@ -67,6 +67,7 @@ pub struct FileJournal {
     /// Flushes of the file, to flush it without holding the lock the writers write under.
     flusher: Flusher,
     flushes: AtomicU64,
+    skipped_on_open: usize,
 }
 
 /// What flushes the file to the disk (a closure holding a second handle to it). Unwind-safe, as the journal always was.
@@ -153,8 +154,9 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
 }
 
 /// The entries a journal's bytes leave standing. Reading stops at the first record that is not whole.
-fn replay(mut bytes: &[u8]) -> BTreeMap<u64, Entry> {
+fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize) {
     let mut live = BTreeMap::new();
+    let mut skipped = 0;
     while let Some((len, rest)) = bytes.split_first_chunk::<4>() {
         let len = u32::from_le_bytes(*len) as usize;
         let Some((body, rest)) = rest.split_at_checked(len) else {
@@ -172,9 +174,10 @@ fn replay(mut bytes: &[u8]) -> BTreeMap<u64, Entry> {
             .and_then(|(kind, rest)| Some((kind, rest.split_first_chunk::<8>()?)))
             .map(|(kind, (id, fields))| ((*kind, u64::from_le_bytes(*id)), fields))
         else {
+            skipped += 1;
             continue;
         };
-        if kind == DEL {
+        if kind == DEL && fields.is_empty() {
             live.remove(&id);
         } else if kind == PUT {
             let text = |bytes: &[u8]| -> Option<(String, usize)> {
@@ -193,10 +196,14 @@ fn replay(mut bytes: &[u8]) -> BTreeMap<u64, Entry> {
             });
             if let Some(entry) = entry {
                 live.insert(id, entry);
+            } else {
+                skipped += 1;
             }
+        } else {
+            skipped += 1;
         }
     }
-    live
+    (live, skipped)
 }
 
 impl FileJournal {
@@ -215,7 +222,7 @@ impl FileJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let live = replay(&bytes);
+        let (live, skipped_on_open) = replay(&bytes);
         // rewritten beside the old file and moved over it: a crash in between leaves one of the two, whole
         let fresh = path.with_extension("journal-new");
         {
@@ -226,15 +233,18 @@ impl FileJournal {
             out.sync_all()?;
         }
         std::fs::rename(&fresh, &path)?;
+        crate::durable::sync_parent(&path)?;
         let file = OpenOptions::new().append(true).open(&path)?;
         let handle = file.try_clone()?;
-        Ok(Self::with_flusher(
+        let mut journal = Self::with_flusher(
             path,
             file,
             live.keys().next_back().map_or(1, |id| id + 1),
             sync,
             Box::new(move || handle.sync_data()),
-        ))
+        );
+        journal.skipped_on_open = skipped_on_open;
+        Ok(journal)
     }
 
     fn with_flusher(path: PathBuf, file: File, next: u64, sync: bool, flusher: Flusher) -> Self {
@@ -247,7 +257,14 @@ impl FileJournal {
             flushed: Condvar::new(),
             flusher,
             flushes: AtomicU64::new(0),
+            skipped_on_open: 0,
         }
+    }
+
+    /// Number of checksum-valid records with malformed contents skipped during open.
+    #[must_use]
+    pub fn skipped_on_open(&self) -> usize {
+        self.skipped_on_open
     }
 
     /// How many times the file was flushed to the disk (with `sync`): fewer than the records written when writers overlapped.
@@ -327,7 +344,7 @@ impl Journal for FileJournal {
         let _held = self.file();
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
-        Ok(replay(&bytes).into_iter().collect())
+        Ok(replay(&bytes).0.into_iter().collect())
     }
 }
 

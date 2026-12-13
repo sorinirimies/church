@@ -4,7 +4,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use church_seal::{Channel, Identity};
-use criterion::{Criterion, Throughput};
+use criterion::{BatchSize, Criterion, Throughput};
 use std::hint::black_box;
 
 /// Two channels that have done their handshake.
@@ -50,6 +50,21 @@ fn bench(c: &mut Criterion) {
             let (mut a, _) = pair();
             bench.iter(|| a.seal("b", black_box(&message)));
         });
+        for retained in [0, 256] {
+            g.bench_function(format!("open only ({retained} retained keys)"), |bench| {
+                let (mut a, mut b) = pair();
+                for _ in 0..retained {
+                    let _ = a.seal("b", &message);
+                }
+                let first = a.seal("b", &message).frames.remove(0);
+                assert!(b.open("a", &first, 0).message.is_some());
+                bench.iter_batched(
+                    || a.seal("b", &message).frames.remove(0),
+                    |frame| b.open("a", black_box(&frame), 0),
+                    BatchSize::SmallInput,
+                );
+            });
+        }
         g.bench_function("seal and open", |bench| {
             let (mut a, mut b) = pair();
             bench.iter(|| {

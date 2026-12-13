@@ -33,7 +33,65 @@ impl Actor for Sum {
     }
 }
 
+fn delivery_core(c: &mut Criterion) {
+    use church_actor::delivery::{Core, CoreConfig, Inbox, Verdict};
+    use church_actor::{Frame, Kind};
+    use criterion::BatchSize;
+    struct Sink;
+    impl Inbox for Sink {
+        fn accepts(&self, _: &str) -> bool {
+            true
+        }
+        fn deliver(&mut self, _: &NodeId, _: &str, payload: &[u8]) -> Verdict {
+            std::hint::black_box(payload);
+            Verdict::Delivered
+        }
+    }
+    let mut group = c.benchmark_group("delivery core only");
+    for ordered in [false, true] {
+        let from = NodeId::new("sender");
+        let mut core = Core::new(
+            NodeId::new("receiver"),
+            1,
+            CoreConfig {
+                ordered,
+                ..CoreConfig::default()
+            },
+        );
+        let mut frame = Frame {
+            kind: Kind::Data,
+            session: 1,
+            seq: 0,
+            low: 1,
+            actor: "sink".into(),
+            payload: vec![7; 1_400],
+        };
+        group.bench_function(
+            if ordered {
+                "ordered receive and ACK"
+            } else {
+                "receive and ACK"
+            },
+            |b| {
+                b.iter_batched(
+                    || {
+                        frame.seq += 1;
+                        frame.encode()
+                    },
+                    |bytes| {
+                        core.on_frame(0, &from, &bytes, &mut Sink);
+                        core.poll_transmit().expect("incoming frame acknowledged")
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 fn bench(c: &mut Criterion) {
+    delivery_core(c);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_time()

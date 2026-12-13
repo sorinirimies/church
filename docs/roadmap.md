@@ -75,6 +75,14 @@ Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships
 - `church-seal` 0.9 adds atomic checkpoints, identity-bound roots, directional authentication keys, fresh resumption inputs from both peers, and a per-direction message cap. Upgrade peers together and establish fresh sessions. The resumption fuzz harness checks both directions before restart and advances time between retries.
 - Open: time-based key and root expiry, a formal protocol model, independent interoperability vectors, and independent cryptographic review. See the [verification plan](church-seal-v3.md).
 
+## Durability and hot-path follow-up
+
+- Done: sync journal replacements and saga repairs; surface skipped malformed journal records; bound retained ordered frames by bytes; stop cloning the retained Seal receive map. The delivery-core and Seal open-only benchmarks measure those paths separately from Tokio and sealing.
+- Done: opt-in single-sender dedupe persistence with retry on the sender's next frame; cached resend encoding with a patched low-water mark; indexed saga reads and CRC32C for new saga records (legacy FNV-1a records still read). Retry has an admitted-retry hook; static policy composition no longer allocates an `Arc` per call; cache notifications share listener snapshots, and FIFO/TTL has a model fuzz target.
+- Next: ship a concrete incremental dedupe backend and benchmark it against full snapshots; measure resend allocation and copy costs; design saga compaction around explicit run retention rather than forgetting completed run IDs.
+- Evaluate ACK batching separately as a wire change. Keep STM ordering and lock changes behind a memory-ordering argument, model checks, and contention measurements. Profile policy allocation, hedge polling, cache contention and bulkhead counters before changing public semantics or optimizing layout.
+- Other open work: cache modeling for LRU/LFU and concurrency, and a backward-reading checksum upgrade for actor logs if stronger corruption detection is required. `TimeLimiter` already supplies timeout behavior.
+
 ## Not planned
 
 - `no_std` for church-actor: its delivery is a state machine now (`delivery::Core`), but `Node`, actors and timers are tokio; the core could move to a `no_std` crate when someone needs it.

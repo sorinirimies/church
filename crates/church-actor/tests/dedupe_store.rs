@@ -353,6 +353,80 @@ async fn the_memory_is_saved_before_the_acknowledgement_goes_out() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn incremental_store_writes_one_sender_and_retries_unconfirmed_updates() {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Store {
+        records: Mutex<BTreeMap<String, Vec<u8>>>,
+        fail: AtomicBool,
+    }
+    impl DedupeStore for Store {
+        fn load(&self) -> Result<Option<Vec<u8>>, String> {
+            panic!("snapshot load must not be used")
+        }
+        fn save(&self, _: &[u8]) -> Result<(), String> {
+            panic!("snapshot save must not be used")
+        }
+        fn supports_sender_updates(&self) -> bool {
+            true
+        }
+        fn visit_snapshots(&self, visit: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+            for bytes in self.records.lock().unwrap().values() {
+                visit(bytes);
+            }
+            Ok(())
+        }
+        fn save_sender(&self, sender: &NodeId, bytes: &[u8]) -> Result<(), String> {
+            assert_eq!(&bytes[..8], b"CDD1\x01\x00\x00\x00");
+            if self.fail.swap(false, Ordering::Relaxed) {
+                return Err("interrupted".into());
+            }
+            self.records
+                .lock()
+                .unwrap()
+                .insert(sender.as_str().into(), bytes.to_vec());
+            Ok(())
+        }
+    }
+    let net = MemoryNetwork::new();
+    let a = net.endpoint(&id("a"));
+    let c = net.endpoint(&id("c"));
+    let store = Arc::new(Store::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let actor = spawn(Sink(tx), 8);
+    let b = node(&net, "b", Some(store.clone()), None);
+    b.expose("sink", &actor.addr(), number());
+    let hb = b.start();
+    for peer in [&a, &c] {
+        peer.send(&id("b"), data(1, 1, 1, 7)).await.unwrap();
+        assert!(peer.receive().await.unwrap().is_some());
+        rx.recv().await.unwrap();
+    }
+    store.fail.store(true, Ordering::Relaxed);
+    let next = data(1, 2, 1, 8);
+    a.send(&id("b"), next.clone()).await.unwrap();
+    assert!(a.receive().await.unwrap().is_some());
+    rx.recv().await.unwrap();
+    assert_eq!(b.stats().dedupe_errors, 1);
+    a.send(&id("b"), next.clone()).await.unwrap();
+    assert!(a.receive().await.unwrap().is_some());
+    assert_eq!(store.records.lock().unwrap().len(), 2);
+    hb.stop();
+    while hb.is_running() {
+        tokio::task::yield_now().await;
+    }
+    let b = node(&net, "b", Some(store), None);
+    b.expose("sink", &actor.addr(), number());
+    let _hb = b.start();
+    a.send(&id("b"), next).await.unwrap();
+    c.send(&id("b"), data(1, 1, 1, 7)).await.unwrap();
+    a.receive().await.unwrap();
+    c.receive().await.unwrap();
+    assert_eq!(b.stats().duplicates, 2);
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_driver_keeps_sending_but_cannot_take_an_ack_from_a_pending_save() {
     struct PausedStore {

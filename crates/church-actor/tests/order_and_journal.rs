@@ -430,8 +430,10 @@ fn a_journal_reads_what_is_whole_and_skips_what_makes_no_sense() {
     with_torn_tail.extend_from_slice(&1000u32.to_le_bytes());
     with_torn_tail.extend_from_slice(&[1, 2, 3]);
     std::fs::write(&path, &with_torn_tail).unwrap();
-    let left = FileJournal::open(&path, false).unwrap().pending().unwrap();
-    assert_eq!(left, [(one, entry("b", b"one"))]);
+    let recovered = FileJournal::open(&path, false).unwrap();
+    assert_eq!(recovered.skipped_on_open(), 4);
+    assert_eq!(recovered.pending().unwrap(), [(one, entry("b", b"one"))]);
+    drop(recovered);
 
     let mut no_sum = bytes;
     no_sum.extend_from_slice(&3u32.to_le_bytes());

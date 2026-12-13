@@ -163,12 +163,10 @@ impl<A: Policy, B: Policy> Policy for Then<A, B> {
         E: Send + Sync + 'a,
     {
         // the outer policy runs "the inner policy running the operation"; it may do that more than once (a retry)
-        let inner = &self.inner;
-        let op = Arc::new(op);
-        self.outer.execute(move || {
-            let op = Arc::clone(&op);
-            async move { inner.execute(move || op()).await }
-        })
+        async move {
+            let op = &op;
+            self.outer.execute(|| self.inner.execute(op)).await
+        }
     }
 }
 

@@ -430,16 +430,26 @@ where
         drop(out);
         let new = OpenOptions::new().append(true).open(&tmp)?;
         fs::rename(&tmp, &log.path)?;
-        if let Some(dir) = log.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            // so the rename itself survives a power cut; not every platform can open a directory
-            if let Ok(d) = File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+        // Rename already happened, even if persisting its directory entry now fails.
         log.file = new;
         log.records = entries.len() as u64;
-        Ok(())
+        sync_parent(&log.path)
     }
+}
+
+/// Persist a replacement's directory entry where directory fsync is supported.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]

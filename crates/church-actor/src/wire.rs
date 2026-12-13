@@ -175,9 +175,15 @@ impl std::error::Error for FrameError {}
 const MAGIC: u8 = 0xC4;
 const VERSION: u8 = 2;
 /// magic, version, kind, session, seq, low, name length
-const HEADER: usize = 1 + 1 + 1 + 8 + 8 + 8 + 2;
+const LOW_OFFSET: usize = 1 + 1 + 1 + 8 + 8;
+const HEADER: usize = LOW_OFFSET + 8 + 2;
 
 impl Frame {
+    /// Patch the low-water mark of bytes produced by `encode` without encoding the contents again.
+    pub(crate) fn set_encoded_low(bytes: &mut [u8], low: u64) {
+        bytes[LOW_OFFSET..LOW_OFFSET + 8].copy_from_slice(&low.to_le_bytes());
+    }
+
     /// A data frame (with nothing said about lower numbers: see [`with_low`](Self::with_low)).
     #[must_use]
     pub fn data(session: u64, seq: u64, actor: &str, payload: Vec<u8>) -> Self {

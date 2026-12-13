@@ -358,11 +358,14 @@ fn a_long_read_ends_while_atomic_writers_never_stop() {
     // the gate: a transaction that has lost often runs alone, and the short writes must wait for it like any commit; if they did not, it would be disturbed for ever
     let vars: Vec<TVar<u64>> = (0..200).map(|_| TVar::new(0)).collect();
     let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(std::sync::Barrier::new(5));
     let writers: Vec<_> = (0..4)
         .map(|w| {
-            let (vars, stop) = (vars.clone(), Arc::clone(&stop));
+            let (vars, stop, ready) = (vars.clone(), Arc::clone(&stop), Arc::clone(&ready));
             thread::spawn(move || {
                 let mut i = w;
+                vars[i].modify_atomic(|n| n + 1);
+                ready.wait();
                 while !stop.load(Ordering::Relaxed) {
                     i = (i * 31 + 7) % vars.len();
                     vars[i].modify_atomic(|n| n + 1);
@@ -370,7 +373,7 @@ fn a_long_read_ends_while_atomic_writers_never_stop() {
             })
         })
         .collect();
-    thread::sleep(Duration::from_millis(20));
+    ready.wait();
     let started = Instant::now();
     for _ in 0..5 {
         let sum = atomically_blocking(|tx| {
