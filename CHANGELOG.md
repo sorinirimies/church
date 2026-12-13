@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.11.1](https://github.com/sorinirimies/church/compare/v0.11.0...v0.11.1) — 2026-12-13
+
+### ✨ Features
+
+- Add recovery diagnostics and fuzz scenario replay ([`43e951d`](https://github.com/sorinirimies/church/commit/43e951dcce672b1ea47e7361ff349353a3d09b7d))
+
 ## [0.11.0](https://github.com/sorinirimies/church/compare/v0.10.0...v0.11.0) — 2026-12-13
 
 ### ✨ Features
