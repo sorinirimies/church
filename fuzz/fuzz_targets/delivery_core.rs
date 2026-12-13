@@ -167,7 +167,11 @@ fuzz_target!(|data: &[u8]| {
 
     // the network is mended: mailboxes have room, every frame arrives, and time passes until nothing is outstanding
     w.boxes.iter_mut().for_each(|b| b.full = false);
-    for _ in 0..4_000 {
+    // A fixed step budget can expire on perfectly healthy inputs: each unanswered send
+    // can retry thirty times, and every retry can cost a timer poll and a frame delivery.
+    // Scale the guard by workload, with headroom for queued duplicates and acknowledgements.
+    let drain_budget = (w.sent.len() + w.net.len() + 1).saturating_mul(128);
+    for _ in 0..drain_budget {
         w.collect();
         if let Some((to, bytes)) = w.net.pop_front() {
             w.deliver(to, &bytes);
