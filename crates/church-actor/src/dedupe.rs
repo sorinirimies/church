@@ -51,6 +51,113 @@ pub trait DedupeStore: Send + Sync {
     }
 }
 
+/// A durable, bounded per-sender dedupe log. Use one open store per file and one receiving node per store.
+/// The limit should match the node's `max_senders`. Existing sender records are replaced independently;
+/// obsolete records are compacted by the backing durable map. Start with a new file, not a `FileDedupeStore` snapshot.
+/// Use through a node's `dedupe_store`: full replacement via [`DedupeStore::save`] is not supported.
+#[derive(Debug)]
+pub struct IncrementalDedupeStore {
+    map: crate::DurableMap<String, Vec<u8>>,
+    max_senders: usize,
+    writes: std::sync::Mutex<()>,
+}
+
+impl IncrementalDedupeStore {
+    /// Open a synced store. A torn final record is repaired; other damage is refused.
+    /// # Errors
+    /// The file cannot be opened, is damaged, or contains more records than the configured limit.
+    pub fn open(path: impl AsRef<std::path::Path>, max_senders: usize) -> std::io::Result<Self> {
+        let map = crate::DurableMap::open_strict(path, true)?;
+        if map.len() > max_senders {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "dedupe store exceeds sender limit",
+            ));
+        }
+        Ok(Self {
+            map,
+            max_senders,
+            writes: std::sync::Mutex::new(()),
+        })
+    }
+}
+
+impl DedupeStore for IncrementalDedupeStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        let entries = self.map.entries();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut out = b"CDD1".to_vec();
+        let count = u32::try_from(entries.len()).map_err(|e| e.to_string())?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for (sender, snapshot) in entries {
+            out.extend_from_slice(sender_record(&sender, &snapshot)?);
+        }
+        let sum = crate::delivery::checksum(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        Ok(Some(out))
+    }
+
+    fn visit_snapshots(&self, visit: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+        for (sender, snapshot) in self.map.entries() {
+            sender_record(&sender, &snapshot)?;
+            visit(&snapshot);
+        }
+        Ok(())
+    }
+
+    fn save(&self, _: &[u8]) -> Result<(), String> {
+        Err("incremental dedupe store only supports sender updates".into())
+    }
+
+    fn supports_sender_updates(&self) -> bool {
+        true
+    }
+
+    fn save_sender(&self, sender: &crate::NodeId, snapshot: &[u8]) -> Result<(), String> {
+        let name = sender.as_str();
+        sender_record(name, snapshot)?;
+        let key = name.to_owned();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.map.len() >= self.max_senders && self.map.get(&key).is_none() {
+            return Err("dedupe store sender limit reached".into());
+        }
+        self.map
+            .insert(key, snapshot.to_vec())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn sender_record<'a>(name: &str, snapshot: &'a [u8]) -> Result<&'a [u8], String> {
+    let invalid = || "invalid single-sender dedupe snapshot".to_owned();
+    let (body, sum) = snapshot.split_last_chunk::<4>().ok_or_else(invalid)?;
+    if !body.starts_with(b"CDD1\x01\x00\x00\x00")
+        || u32::from_le_bytes(*sum) != crate::delivery::checksum(body)
+    {
+        return Err(invalid());
+    }
+    let record = &body[8..];
+    let (len, rest) = record.split_first_chunk::<2>().ok_or_else(invalid)?;
+    let (sender, fields) = rest
+        .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        .ok_or_else(invalid)?;
+    let count = fields
+        .get(16..20)
+        .and_then(|n| <[u8; 4]>::try_from(n).ok())
+        .ok_or_else(invalid)?;
+    if sender != name.as_bytes()
+        || (fields.len() - 20) as u64 != 8 * u64::from(u32::from_le_bytes(count))
+    {
+        return Err(invalid());
+    }
+    Ok(record)
+}
+
 /// A [`DedupeStore`] in a file: a save writes a new file beside it, flushes it, and renames it over the old, so a crash leaves the old memory or the new, never half.
 #[derive(Debug, Clone)]
 pub struct FileDedupeStore {

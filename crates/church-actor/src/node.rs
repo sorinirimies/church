@@ -96,6 +96,8 @@ pub struct NodeConfig {
     /// [`dedupe_window`](Self::dedupe_window) of them per sender) until the earlier one has arrived or its sender has given up on it. Off by default: without it a
     /// message that had to be sent again can arrive after later ones.
     pub ordered: bool,
+    /// Peers known to understand batched ACKs. Empty by default for compatibility with older peers.
+    pub ack_batch_peers: HashSet<NodeId>,
     /// Where messages are written down until they are delivered, so that a node that stops and starts again still sends them ([`Node::recover`]). Applies to
     /// [`Remote::send`] and [`Remote::send_confirmed`]; questions and answers are not kept (whoever asked is gone with the node).
     pub journal: Option<Arc<dyn Journal>>,
@@ -147,6 +149,7 @@ impl Default for NodeConfig {
             max_senders: 4096,
             accept_from: None,
             ordered: false,
+            ack_batch_peers: HashSet::new(),
             journal: None,
             dedupe_store: None,
         }
@@ -775,7 +778,12 @@ impl<T: Transport> Node<T> {
     }
 
     async fn transmit(&self, frames: impl IntoIterator<Item = Transmit>) {
-        for t in frames {
+        let config = &self.inner.config;
+        for t in batch_acks(
+            frames.into_iter(),
+            &config.ack_batch_peers,
+            config.max_frame_bytes,
+        ) {
             if self.inner.transport.send(&t.to, t.bytes).await.is_err() {
                 bump(&self.inner.counters.transport_errors);
             }
@@ -983,6 +991,80 @@ impl Drop for NodeHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+fn batch_acks(
+    frames: impl Iterator<Item = Transmit>,
+    peers: &HashSet<NodeId>,
+    max_frame_bytes: usize,
+) -> impl Iterator<Item = Transmit> {
+    use crate::wire::{MAX_ACK_BATCH, ack_parts, encode_ack_batch};
+    let mut frames = frames.peekable();
+    std::iter::from_fn(move || {
+        let mut first = frames.next()?;
+        if !peers.contains(&first.to) {
+            return Some(first);
+        }
+        let Some((session, seq)) = ack_parts(&first.bytes) else {
+            return Some(first);
+        };
+        let limit = MAX_ACK_BATCH.min(max_frame_bytes.saturating_sub(first.bytes.len()) / 8);
+        let mut seqs = [0; MAX_ACK_BATCH];
+        seqs[0] = seq;
+        let mut count = 1;
+        while count < limit {
+            let Some(next) = frames.peek().filter(|next| next.to == first.to) else {
+                break;
+            };
+            let Some((other_session, seq)) = ack_parts(&next.bytes) else {
+                break;
+            };
+            if other_session != session {
+                break;
+            }
+            seqs[count] = seq;
+            count += 1;
+            frames.next();
+        }
+        if count > 1 {
+            first.bytes = encode_ack_batch(session, &seqs[..count]);
+        }
+        Some(first)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn ack_batches_are_opt_in_session_scoped_and_bounded() {
+    let peer = NodeId::new("new");
+    let old = NodeId::new("old");
+    let peers = HashSet::from([peer.clone()]);
+    let ack = |to: &NodeId, session, seq| Transmit {
+        to: to.clone(),
+        bytes: crate::Frame::ack(session, seq).encode(),
+    };
+    let frames = [
+        ack(&old, 1, 1),
+        ack(&old, 1, 2),
+        ack(&peer, 1, 1),
+        ack(&peer, 1, 2),
+        ack(&peer, 2, 3),
+        ack(&peer, 2, 4),
+        ack(&peer, 2, 5),
+    ];
+    let out: Vec<_> = batch_acks(frames.into_iter(), &peers, 29 + 16).collect();
+    assert_eq!(out.len(), 5);
+    assert!(
+        out[..2]
+            .iter()
+            .all(|frame| crate::wire::ack_parts(&frame.bytes).is_some())
+    );
+    for (i, session, seqs) in [(2, 1, [1, 2]), (3, 2, [3, 4])] {
+        let (seen, batch) = crate::wire::decode_ack_batch(&out[i].bytes).expect("batch");
+        assert_eq!(seen, session);
+        assert_eq!(batch.collect::<Vec<_>>(), seqs);
+    }
+    assert_eq!(crate::wire::ack_parts(&out[4].bytes), Some((2, 5)));
 }
 
 /// The address of an actor on another node.

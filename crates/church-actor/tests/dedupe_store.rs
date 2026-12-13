@@ -353,6 +353,48 @@ async fn the_memory_is_saved_before_the_acknowledgement_goes_out() {
     );
 }
 
+#[test]
+fn file_incremental_store_replaces_one_sender_and_restores_the_others() {
+    use church_actor::IncrementalDedupeStore;
+
+    let dir =
+        std::env::temp_dir().join(format!("church-dedupe-incremental-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("temporary directory");
+    let path = dir.join("dedupe");
+    let a = id("a");
+    let b = id("b");
+    let c = id("c");
+    let snapshot = |peer: &NodeId, seq| {
+        let mut core = Core::new(id("receiver"), 1, CoreConfig::default());
+        core.on_frame(0, peer, &data(1, seq, 1, 7), &mut Mailbox(Vec::new()));
+        core.export_dedupe()
+    };
+    let store = IncrementalDedupeStore::open(&path, 2).expect("open");
+    assert_eq!(store.load().expect("read empty"), None);
+    assert!(store.save_sender(&b, &snapshot(&a, 1)).is_err());
+    store.save_sender(&a, &snapshot(&a, 1)).expect("save a");
+    store.save_sender(&b, &snapshot(&b, 1)).expect("save b");
+    assert!(store.save_sender(&c, &snapshot(&c, 1)).is_err());
+    let latest = snapshot(&a, 2);
+    store.save_sender(&a, &latest).expect("replace a at limit");
+    drop(store);
+
+    assert!(IncrementalDedupeStore::open(&path, 1).is_err());
+    let store = IncrementalDedupeStore::open(&path, 2).expect("reopen");
+    let mut restored = Core::new(id("receiver"), 1, CoreConfig::default());
+    restored
+        .import_dedupe(&store.load().expect("read").expect("saved"))
+        .expect("combined snapshot");
+    let mut inbox = Mailbox(Vec::new());
+    restored.on_frame(0, &a, &data(1, 2, 1, 7), &mut inbox);
+    restored.on_frame(0, &b, &data(1, 1, 1, 7), &mut inbox);
+    assert!(inbox.0.is_empty());
+    assert_eq!(restored.stats().duplicates, 2);
+    drop(store);
+    std::fs::remove_dir_all(dir).expect("remove fixture");
+}
+
 #[tokio::test(start_paused = true)]
 async fn incremental_store_writes_one_sender_and_retries_unconfirmed_updates() {
     use std::collections::BTreeMap;

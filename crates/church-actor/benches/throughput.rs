@@ -90,8 +90,71 @@ fn delivery_core(c: &mut Criterion) {
     group.finish();
 }
 
+fn dedupe_persistence(c: &mut Criterion) {
+    use church_actor::delivery::{Core, CoreConfig, Inbox, Verdict};
+    use church_actor::{DedupeStore, FileDedupeStore, Frame, IncrementalDedupeStore};
+    struct Sink;
+    impl Inbox for Sink {
+        fn accepts(&self, _: &str) -> bool {
+            true
+        }
+        fn deliver(&mut self, _: &NodeId, _: &str, _: &[u8]) -> Verdict {
+            Verdict::Delivered
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("church-dedupe-bench-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("fresh benchmark directory");
+    let receiver = NodeId::new("receiver");
+    let snapshot_store = FileDedupeStore::new(dir.join("full"));
+    let store =
+        IncrementalDedupeStore::open(dir.join("incremental"), 128).expect("incremental store");
+    let mut full = Core::new(receiver.clone(), 1, CoreConfig::default());
+    let mut single = Core::new(receiver, 1, CoreConfig::default());
+    for i in 0..128 {
+        let peer = NodeId::new(&format!("sender-{i}"));
+        let bytes = Frame::data(1, 1, "sink", vec![1]).with_low(1).encode();
+        full.on_frame(0, &peer, &bytes, &mut Sink);
+        let mut seed = Core::new(NodeId::new("receiver"), 1, CoreConfig::default());
+        seed.on_frame(0, &peer, &bytes, &mut Sink);
+        store
+            .save_sender(&peer, &seed.export_dedupe())
+            .expect("seed sender");
+    }
+    let peer = NodeId::new("sender-0");
+    let mut group = c.benchmark_group("sync one dedupe update out of 128 senders");
+    for incremental in [false, true] {
+        let mut seq = 1;
+        group.bench_function(
+            if incremental {
+                "sender record"
+            } else {
+                "full snapshot"
+            },
+            |b| {
+                b.iter(|| {
+                    seq += 1;
+                    let core = if incremental { &mut single } else { &mut full };
+                    let bytes = Frame::data(1, seq, "sink", vec![1]).with_low(seq).encode();
+                    core.on_frame(0, &peer, &bytes, &mut Sink);
+                    let _ = core.poll_transmit();
+                    let snapshot = core.take_dedupe_if_changed().expect("changed");
+                    if incremental {
+                        store.save_sender(&peer, &snapshot).expect("sync record");
+                    } else {
+                        snapshot_store.save(&snapshot).expect("sync snapshot");
+                    }
+                })
+            },
+        );
+    }
+    group.finish();
+    drop(store);
+    std::fs::remove_dir_all(dir).expect("clean benchmark files");
+}
+
 fn bench(c: &mut Criterion) {
     delivery_core(c);
+    dedupe_persistence(c);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_time()

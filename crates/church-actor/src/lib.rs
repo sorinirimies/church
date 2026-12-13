@@ -54,7 +54,7 @@ pub use auth::Authenticated;
 pub use church_seal::FileStateStore;
 #[cfg(feature = "secure")]
 pub use church_seal::{Channel, Identity, PublicIdentity, Settings as SealSettings, StateStore};
-pub use dedupe::{DedupeStore, FileDedupeStore};
+pub use dedupe::{DedupeStore, FileDedupeStore, IncrementalDedupeStore};
 pub use delivery::DedupeError;
 pub use durable::{DurableMap, Persist, Recovery};
 pub use journal::{Entry, FileJournal, Journal};

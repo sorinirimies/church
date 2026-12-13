@@ -14,6 +14,8 @@ loom::lazy_static! {
     static ref NEXT_ID: AtomicU64 = AtomicU64::new(1);
 }
 
+pub(crate) type Waiters = Vec<(u64, Waker)>;
+
 /// What a transaction needs from a variable without knowing its type.
 pub(crate) trait Erased: Send + Sync {
     /// Whether an erased write holds this variable's type, checked before taking commit locks.
@@ -30,11 +32,11 @@ pub(crate) trait Erased: Send + Sync {
         seen: Option<u64>,
         value: Arc<dyn Any + Send + Sync>,
         next: fn() -> u64,
-    ) -> Result<Vec<Waker>, Locked>;
+    ) -> Result<Waiters, Locked>;
     /// Release a lock taken with [`Erased::try_lock`] without changing the value (the commit was abandoned).
     fn unlock(&self);
     /// Replace the value (a `Arc<T>` of this variable's own type), stamp it with `version` and release the lock; the waiters that were watching it are returned to be woken.
-    fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker>;
+    fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Waiters;
     /// Ask to be woken when the variable changes from `seen`. `false` when it has changed already: do not wait. `waiter` names the waiting transaction
     /// (see [`waiter_id`]), which [`unwatch`](Erased::unwatch)es before it asks again, so it is in line at most once.
     fn watch(&self, seen: u64, waiter: u64, waker: &Waker) -> bool;
@@ -113,7 +115,7 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         seen: Option<u64>,
         value: Arc<dyn Any + Send + Sync>,
         next: fn() -> u64,
-    ) -> Result<Vec<Waker>, Locked> {
+    ) -> Result<Waiters, Locked> {
         // a write log entry always holds the type of its own variable
         let value = value
             .downcast::<T>()
@@ -128,17 +130,14 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         // the new version is drawn with the variable held, as a longer commit draws it with all of its variables held
         s.version = next();
         s.value = value;
-        Ok(core::mem::take(&mut s.waiters)
-            .into_iter()
-            .map(|(_, waker)| waker)
-            .collect())
+        Ok(core::mem::take(&mut s.waiters))
     }
 
     fn unlock(&self) {
         lock(&self.slot).locked = false;
     }
 
-    fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Vec<Waker> {
+    fn install(&self, value: Arc<dyn Any + Send + Sync>, version: u64) -> Waiters {
         let value = value
             .downcast::<T>()
             .expect("STM write type was checked before reservation");
@@ -147,9 +146,6 @@ impl<T: Send + Sync + 'static> Erased for Inner<T> {
         s.version = version;
         s.locked = false;
         core::mem::take(&mut s.waiters)
-            .into_iter()
-            .map(|(_, waker)| waker)
-            .collect()
     }
 
     fn watch(&self, seen: u64, waiter: u64, waker: &Waker) -> bool {

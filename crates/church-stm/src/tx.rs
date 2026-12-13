@@ -7,7 +7,7 @@
 
 use crate::map::HashMap;
 use crate::sync::{Arc, AtomicU64, Ordering};
-use crate::tvar::{Erased, Locked, TVar};
+use crate::tvar::{Erased, Locked, TVar, Waiters};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::task::Waker;
@@ -151,11 +151,17 @@ pub(crate) fn next_version() -> u64 {
 }
 
 /// Commit one variable alone (see [`Erased::commit_one`]), spinning a little while another commit holds it. The caller has passed the gate.
+fn wake_waiters(waiters: Waiters) {
+    for (_, waker) in waiters {
+        waker.wake();
+    }
+}
+
 pub(crate) fn commit_one(
     var: &dyn Erased,
     seen: Option<u64>,
     value: &Arc<dyn Any + Send + Sync>,
-) -> Result<Vec<Waker>, Locked> {
+) -> Result<Waiters, Locked> {
     let mut spins = 0;
     loop {
         match var.commit_one(seen, Arc::clone(value), next_version) {
@@ -194,7 +200,7 @@ where
         match commit_one(&*var.inner, Some(version), &value) {
             Ok(woken) => {
                 drop(in_flight);
-                woken.into_iter().for_each(Waker::wake);
+                wake_waiters(woken);
                 return result;
             }
             Err(_) => drop(in_flight),
@@ -224,7 +230,7 @@ where
         let done = commit_one(&*var.inner, None, &boxed);
         drop(in_flight);
         if let Ok(woken) = done {
-            woken.into_iter().for_each(Waker::wake);
+            wake_waiters(woken);
             return;
         }
         crate::sync::pause();
@@ -524,7 +530,7 @@ impl Tx {
                     Ok(woken) => {
                         // the gate is given back before the wake-ups, as in `update_one`: a transaction waiting to run alone need not wait for them
                         drop(in_flight);
-                        woken.into_iter().for_each(Waker::wake);
+                        wake_waiters(woken);
                         true
                     }
                     Err(_) => false,
@@ -578,6 +584,7 @@ impl Tx {
             .0
             .into_iter()
             .flat_map(|(_, w)| w.var.install(w.value, version))
+            .map(|(_, waker)| waker)
             .collect();
         for w in woken {
             w.wake();

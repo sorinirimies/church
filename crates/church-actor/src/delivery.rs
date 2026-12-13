@@ -41,7 +41,7 @@ impl std::fmt::Display for DedupeError {
 impl std::error::Error for DedupeError {}
 
 /// FNV-1a: tells whole bytes from cut ones (not a defence against someone who can write the file).
-fn checksum(bytes: &[u8]) -> u32 {
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
     })
@@ -699,7 +699,7 @@ impl Core {
         self.events.pop_front()
     }
 
-    /// Bytes arrived from `from`. Acknowledgements finish messages (an [`Event`]); data goes to `inbox`, and is acknowledged when it is in a mailbox.
+    /// Bytes arrived from `from`. Single and batched acknowledgements finish messages (an [`Event`]); data goes to `inbox` and is acknowledged when accepted.
     pub fn on_frame(&mut self, _now_ms: u64, from: &NodeId, bytes: &[u8], inbox: &mut impl Inbox) {
         if bytes.len() > self.config.max_frame_bytes
             || self
@@ -709,6 +709,12 @@ impl Core {
                 .is_some_and(|allowed| !allowed.contains(from))
         {
             self.stats.refused += 1;
+            return;
+        }
+        if let Some((session, seqs)) = crate::wire::decode_ack_batch(bytes) {
+            for seq in seqs {
+                self.acknowledged(from, session, seq);
+            }
             return;
         }
         let Ok(frame) = Frame::decode(bytes) else {
@@ -722,10 +728,14 @@ impl Core {
     }
 
     fn on_ack(&mut self, from: &NodeId, frame: &Frame) {
-        if frame.session != self.session {
+        self.acknowledged(from, frame.session, frame.seq);
+    }
+
+    fn acknowledged(&mut self, from: &NodeId, session: u64, seq: u64) {
+        if session != self.session {
             return; // an ack for a message of an earlier life of this node
         }
-        let key = (from.clone(), frame.seq);
+        let key = (from.clone(), seq);
         if let Some(s) = self.finish(&key) {
             self.stats.acked += 1;
             self.events.push_back(Event::Acked {
@@ -843,8 +853,45 @@ impl Core {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn ack_batch_rejects_wrong_session_and_malformed_tail() {
+        use super::*;
+
+        struct NoData;
+        impl Inbox for NoData {
+            fn accepts(&self, _: &str) -> bool {
+                false
+            }
+            fn deliver(&mut self, _: &NodeId, _: &str, _: &[u8]) -> Verdict {
+                panic!("not a data frame")
+            }
+        }
+        let peer = NodeId::new("peer");
+        let mut core = Core::new(NodeId::new("local"), 7, CoreConfig::default());
+        let a = core.send(0, &peer, "sink", vec![], 10);
+        let b = core.send(0, &peer, "sink", vec![], 11);
+        core.on_frame(
+            0,
+            &peer,
+            &crate::wire::encode_ack_batch(6, &[a, b]),
+            &mut NoData,
+        );
+        let batch = crate::wire::encode_ack_batch(7, &[a, b]);
+        let mut truncated = batch.clone();
+        truncated.pop();
+        core.on_frame(0, &peer, &truncated, &mut NoData);
+        assert_eq!(core.outstanding(), 2);
+        assert_eq!(core.stats().bad_frames, 1);
+        for _ in 0..2 {
+            core.on_frame(0, &peer, &batch, &mut NoData);
+        }
+        assert_eq!(core.outstanding(), 0);
+        assert_eq!(std::iter::from_fn(|| core.poll_event()).count(), 2);
+    }
+
+    #[test]
     fn ordered_buffers_limit_bytes_and_still_accept_the_gap_filler() {
         use super::*;
+
         #[derive(Default)]
         struct Log(Vec<u8>);
         impl Inbox for Log {

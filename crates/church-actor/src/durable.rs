@@ -173,6 +173,8 @@ pub struct Recovery {
 }
 
 struct Log {
+    needs_reopen: bool,
+    needs_parent_sync: bool,
     file: File,
     path: PathBuf,
     sync: bool,
@@ -262,12 +264,14 @@ where
         if dropped > 0 {
             // a torn or damaged end: cut it off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
             // to has no right to be shortened.
-            OpenOptions::new()
-                .write(true)
-                .open(&path)?
-                .set_len(whole as u64)?;
+            let repair = OpenOptions::new().write(true).open(&path)?;
+            repair.set_len(whole as u64)?;
+            repair.sync_all()?;
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if sync {
+            sync_parent(&path)?;
+        }
         let map = TMap::new();
         atomically_blocking(|tx| {
             for (k, v) in &entries {
@@ -278,6 +282,8 @@ where
         Ok(Self {
             map,
             log: Mutex::new(Log {
+                needs_reopen: false,
+                needs_parent_sync: false,
                 file,
                 path,
                 sync,
@@ -300,9 +306,25 @@ where
     }
 
     fn write(log: &mut Log, bytes: &[u8]) -> io::Result<()> {
-        log.file.write_all(bytes)?;
-        if log.sync {
-            log.file.sync_data()?;
+        if log.needs_reopen {
+            return Err(io::Error::other(
+                "reopen durable map after an unconfirmed write",
+            ));
+        }
+        if log.needs_parent_sync {
+            sync_parent(&log.path)?;
+            log.needs_parent_sync = false;
+        }
+        let result = log.file.write_all(bytes).and_then(|()| {
+            if log.sync {
+                log.file.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            log.needs_reopen = true;
+            return Err(error);
         }
         log.records += 1;
         Ok(())
@@ -394,7 +416,7 @@ where
     ///
     /// # Errors
     ///
-    /// The new file could not be written or put in place; the old one is then still the file.
+    /// The replacement could not be written, installed or synced. If the rename succeeded, later appends use the replacement and retry the parent sync.
     pub fn compact(&self) -> io::Result<()> {
         let mut log = self.log();
         self.compact_locked(&mut log)
@@ -411,6 +433,11 @@ where
     }
 
     fn compact_locked(&self, log: &mut Log) -> io::Result<()> {
+        if log.needs_reopen {
+            return Err(io::Error::other(
+                "reopen durable map after an unconfirmed write",
+            ));
+        }
         let entries = atomically_blocking(|tx| self.map.entries(tx));
         let mut bytes = Vec::new();
         for (k, v) in &entries {
@@ -433,7 +460,10 @@ where
         // Rename already happened, even if persisting its directory entry now fails.
         log.file = new;
         log.records = entries.len() as u64;
-        sync_parent(&log.path)
+        log.needs_parent_sync = true;
+        sync_parent(&log.path)?;
+        log.needs_parent_sync = false;
+        Ok(())
     }
 }
 

@@ -175,6 +175,42 @@ impl std::error::Error for FrameError {}
 const MAGIC: u8 = 0xC4;
 const VERSION: u8 = 2;
 /// magic, version, kind, session, seq, low, name length
+pub(crate) const MAX_ACK_BATCH: usize = 32;
+const ACK_BATCH_KIND: u8 = 2;
+
+pub(crate) fn ack_parts(bytes: &[u8]) -> Option<(u64, u64)> {
+    if bytes.len() != HEADER || bytes.get(..3)? != [MAGIC, VERSION, 1] {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(bytes[3..11].try_into().ok()?),
+        u64::from_le_bytes(bytes[11..19].try_into().ok()?),
+    ))
+}
+
+pub(crate) fn encode_ack_batch(session: u64, seqs: &[u64]) -> Vec<u8> {
+    let mut bytes = Frame::ack(session, 0).encode();
+    bytes[2] = ACK_BATCH_KIND;
+    bytes.extend(seqs.iter().flat_map(|n| n.to_le_bytes()));
+    bytes
+}
+
+pub(crate) fn decode_ack_batch(bytes: &[u8]) -> Option<(u64, impl Iterator<Item = u64> + '_)> {
+    if bytes.get(..3)? != [MAGIC, VERSION, ACK_BATCH_KIND]
+        || bytes.get(11..HEADER)?.iter().any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    let (words, tail) = bytes.get(HEADER..)?.as_chunks::<8>();
+    if !tail.is_empty() || !(2..=MAX_ACK_BATCH).contains(&words.len()) {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(bytes[3..11].try_into().ok()?),
+        words.iter().copied().map(u64::from_le_bytes),
+    ))
+}
+
 const LOW_OFFSET: usize = 1 + 1 + 1 + 8 + 8;
 const HEADER: usize = LOW_OFFSET + 8 + 2;
 
