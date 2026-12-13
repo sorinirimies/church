@@ -701,6 +701,59 @@ fn the_bytes_of_a_value_are_what_the_log_format_says_not_just_something_that_rea
     assert_eq!(Vec::<u8>::from_bytes(&vec![9u8].to_bytes()), Some(vec![9]));
 }
 
+#[test]
+fn compaction_reclaims_space_without_forgetting_any_run_and_appends_after_reopen() {
+    let file = temp("compaction");
+    let log = FileSagaLog::open(&file.0, true).expect("open");
+    let done = LogEvent::Done {
+        step: "reserve".into(),
+        output: vec![7; 64 * 1024],
+    };
+    let failed = LogEvent::Failed {
+        step: "charge".into(),
+        message: "refused".into(),
+    };
+    log.append("finished", &done).expect("finished run");
+    log.append("failed", &done).expect("other run");
+    log.append("failed", &failed).expect("failed step");
+    let before = std::fs::metadata(&file.0).expect("size").len();
+    assert!(log.compact().expect("compact") > before / 2);
+    assert_eq!(
+        log.read("finished").expect("finished"),
+        std::slice::from_ref(&done)
+    );
+    assert_eq!(log.compact().expect("already compacted"), 0);
+    drop(log);
+    let log = FileSagaLog::open(&file.0, true).expect("reopen compacted log");
+    assert_eq!(
+        log.read("failed").expect("failure history"),
+        [done.clone(), failed]
+    );
+    log.append("new", &done).expect("append after compaction");
+    assert_eq!(log.read("new").expect("new event"), [done]);
+}
+
+#[test]
+fn compaction_refuses_a_damaged_record_without_replacing_the_log() {
+    let file = temp("compaction-damage");
+    let log = FileSagaLog::open(&file.0, true).expect("open");
+    let event = LogEvent::Done {
+        step: "reserve".into(),
+        output: vec![7; 8192],
+    };
+    log.append("finished", &event).expect("first record");
+    log.append("other", &event).expect("second record");
+    let mut on_disk = std::fs::read(&file.0).expect("read fixture");
+    *on_disk.last_mut().expect("checksum") ^= 1;
+    std::fs::write(&file.0, &on_disk).expect("simulate bit rot after opening");
+    assert!(log.compact().is_err());
+    assert_eq!(std::fs::read(&file.0).expect("original retained"), on_disk);
+    assert_eq!(
+        log.read("finished").expect("intact earlier record"),
+        [event]
+    );
+}
+
 /// The checksum is part of the file format: a log written by an earlier version must still be read.
 #[test]
 fn a_log_written_by_an_earlier_version_is_still_read() {

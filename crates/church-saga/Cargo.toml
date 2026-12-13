@@ -18,13 +18,14 @@ name = "church_saga"
 path = "src/lib.rs"
 
 [dependencies]
+miniz_oxide = { version = "0.8.9", optional = true }
 church-schedule = { workspace = true, optional = true }
 
 [features]
 # `MemoryLog` and `FileSagaLog` (the logs of durable sagas). Without it (`default-features = false`) the crate is `no_std` with `alloc`: the `SagaLog` trait is there
 # for a log of your own.
 default = ["std"]
-std = ["retry", "church-schedule/std"]
+std = ["retry", "church-schedule/std", "dep:miniz_oxide"]
 # `retried` (needs `church-schedule`, which needs atomics: not for a chip with none). `bounded` needs nothing and is always there.
 retry = ["dep:church-schedule"]
 

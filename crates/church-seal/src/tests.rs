@@ -77,6 +77,7 @@ fn stolen(c: &Channel) -> Channel {
         pending_roots: BTreeMap::new(),
         last_sessions: None,
         last_checkpoint: None,
+        lifetimes: KeyLifetimes::default(),
         pending_seen: BTreeMap::new(),
         last_state: Vec::new(),
         not_sent: 0,
@@ -1558,6 +1559,41 @@ fn anything_genuine_from_the_peer_ends_the_silence_and_a_forged_frame_does_not()
 }
 
 #[test]
+fn silence_recovery_backs_off_without_stopping_existing_one_way_traffic() {
+    let (mut a, mut b) = silent_pair(1_000);
+    connect(&mut a, &mut b);
+    assert!(a.seal_at("b", b"start", 1).sealed);
+    assert!(a.wants_rekey("b", 1_001));
+    assert!(!a.rekey_at("b", 1_001).is_empty());
+    assert!(a.wants_rekey("b", 2_001));
+    assert!(!a.rekey_at("b", 2_001).is_empty());
+    assert!(!a.wants_rekey("b", 3_001));
+    assert!(a.wants_rekey("b", 4_001));
+    let data = a.seal_at("b", b"still sending", 3_001);
+    assert!(data.sealed);
+    assert_eq!(
+        b.open("a", &data.frames[0], 3_001).message.as_deref(),
+        Some(&b"still sending"[..])
+    );
+}
+
+#[test]
+fn bounded_lifetimes_reject_clockless_sends_and_expired_traffic() {
+    let (mut a, mut b) = pair();
+    a.lifetimes = KeyLifetimes::new(100, 0);
+    b.lifetimes = a.lifetimes;
+    let hello = a.seal_at("b", b"", 0);
+    carry(&mut a, "a", &mut b, "b", hello.frames);
+    assert!(!a.seal("b", b"clockless").sealed);
+    let last = a.seal_at("b", b"in flight", 99);
+    assert!(last.sealed);
+    assert!(b.open("a", &last.frames[0], 100).rejected);
+    let expired = a.seal_at("b", b"needs new keys", 100);
+    assert!(!expired.sealed);
+    assert_eq!(expired.frames[0][0], HELLO);
+}
+
+#[test]
 fn a_limit_of_zero_never_asks_and_an_unknown_peer_or_an_unsealed_message_starts_no_silence() {
     let (mut a, mut b) = silent_pair(0);
     connect(&mut a, &mut b);
@@ -2532,6 +2568,24 @@ fn resumption_matches_the_pending_initiator_nonce_as_well_as_the_number() {
     assert!(!other.is_ready("b"));
     assert!(!original.open("b", &ack, 0).rejected);
     assert!(original.is_ready("b"));
+}
+
+#[test]
+fn lifetime_policy_discards_expired_roots_and_never_adopts_unaged_persisted_roots() {
+    let d = resumed_duo(resume_settings());
+    let mut fresh =
+        Channel::with_settings("a", Identity::from_secret_bytes(&d.sa), resume_settings())
+            .with_key_lifetimes(KeyLifetimes::new(0, 100));
+    fresh
+        .import_sessions(&d.a.export_sessions())
+        .expect("validate saved format");
+    assert!(fresh.trust("b", &d.pb));
+    assert!(!fresh.can_resume("b"));
+    let mut a = d.a;
+    a.lifetimes = KeyLifetimes::new(0, 100);
+    assert!(a.can_resume("b"));
+    assert!(a.seal_at("b", b"still live", 100).sealed);
+    assert!(!a.can_resume("b"));
 }
 
 #[test]

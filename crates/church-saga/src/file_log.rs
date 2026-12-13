@@ -4,7 +4,8 @@ use crate::durable::{LogEvent, SagaLog};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A [`SagaLog`] in memory: for tests, and for a saga that only has to survive a restart of a task, not of the process.
@@ -44,6 +45,8 @@ const FAILED: u8 = 2;
 const COMPENSATED: u8 = 3;
 // Legacy kinds 1–3 use FNV-1a. The high bit marks CRC32C. Mixed files are supported.
 const CRC32C: u8 = 0x80;
+const DEFLATED: u8 = 0x40;
+const MAX_INFLATED: usize = 16 * 1024 * 1024;
 
 /// FNV-1a: tells a whole record from a torn one (not a defence against someone who can write the file).
 fn legacy_checksum(bytes: &[u8]) -> u32 {
@@ -93,11 +96,15 @@ fn encode(run: &str, event: &LogEvent) -> Result<Vec<u8>, String> {
     text(&mut body, run)?;
     text(&mut body, step)?;
     body.extend_from_slice(rest);
+    wrap_record(&body)
+}
+
+fn wrap_record(body: &[u8]) -> Result<Vec<u8>, String> {
     let len =
         u32::try_from(body.len()).map_err(|_| "an event too large for the log".to_string())?;
     let mut out = len.to_le_bytes().to_vec();
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32c(&body).to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&crc32c(body).to_le_bytes());
     Ok(out)
 }
 
@@ -137,10 +144,21 @@ fn replay(bytes: &[u8]) -> Replayed {
         }
         let parsed = (|| {
             let (kind, rest) = body.split_first()?;
+            let expanded;
+            let rest = if kind & DEFLATED != 0 {
+                if kind & CRC32C == 0 {
+                    return None;
+                }
+                expanded =
+                    miniz_oxide::inflate::decompress_to_vec_with_limit(rest, MAX_INFLATED).ok()?;
+                expanded.as_slice()
+            } else {
+                rest
+            };
             let (run, rest) = field(rest)?;
             let (step, rest) = field(rest)?;
             let step = step.to_string();
-            let event = match *kind & !CRC32C {
+            let event = match *kind & !(CRC32C | DEFLATED) {
                 DONE => LogEvent::Done {
                     step,
                     output: rest.to_vec(),
@@ -201,6 +219,7 @@ struct IndexedLog {
 /// there, and the bytes cut are kept in a `.damaged-<time>` file beside the log.
 #[derive(Debug)]
 pub struct FileSagaLog {
+    path: PathBuf,
     log: Mutex<IndexedLog>,
     sync: bool,
 }
@@ -264,6 +283,7 @@ impl FileSagaLog {
             by_run.entry(run).or_default().push(record);
         }
         Ok(Self {
+            path,
             log: Mutex::new(IndexedLog {
                 file,
                 by_run,
@@ -272,6 +292,105 @@ impl FileSagaLog {
             }),
             sync,
         })
+    }
+}
+
+impl FileSagaLog {
+    /// Atomically rewrite the log, compressing records where it saves space without dropping any events or run IDs.
+    /// Use only with a single owner; never open a compacted log with an older writer that cannot read compressed records.
+    /// Returns bytes reclaimed. High-entropy outputs may not shrink.
+    ///
+    /// # Errors
+    /// An unconfirmed prior write requires reopen; damaged records and filesystem failures are reported.
+    pub fn compact(&self) -> std::io::Result<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.needs_reopen {
+            return Err(std::io::Error::other("reopen saga log before compacting"));
+        }
+        let tmp = self.path.with_extension(format!(
+            "compacting-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let replacement = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(&tmp)?;
+        let result = self.rewrite(&mut log, replacement, &tmp);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn rewrite(
+        &self,
+        log: &mut IndexedLog,
+        mut replacement: File,
+        tmp: &Path,
+    ) -> std::io::Result<u64> {
+        use std::io::Error;
+        let mut records: Vec<_> = log
+            .by_run
+            .iter()
+            .flat_map(|(run, records)| {
+                records
+                    .iter()
+                    .map(move |range| (range.offset, run.as_str(), range.len))
+            })
+            .collect();
+        records.sort_unstable();
+        let mut index: BTreeMap<String, Vec<RecordRange>> = BTreeMap::new();
+        let mut offset = 0;
+        let mut bytes = Vec::new();
+        for (old_offset, run, len) in records {
+            bytes.resize(len, 0);
+            log.file.seek(SeekFrom::Start(old_offset))?;
+            log.file.read_exact(&mut bytes)?;
+            let parsed = replay(&bytes);
+            if parsed.whole != len || parsed.events.len() != 1 || parsed.events[0].0 != run {
+                return Err(Error::other(
+                    "indexed saga record is damaged; reopen the log",
+                ));
+            }
+            let body = &bytes[4..len - 4];
+            let compressed;
+            let use_bytes = if body[0] & DEFLATED == 0 && body.len() <= MAX_INFLATED {
+                let mut packed = vec![body[0] | CRC32C | DEFLATED];
+                packed.extend(miniz_oxide::deflate::compress_to_vec(&body[1..], 6));
+                compressed = wrap_record(&packed).map_err(Error::other)?;
+                if compressed.len() < len {
+                    &compressed
+                } else {
+                    &bytes
+                }
+            } else {
+                &bytes
+            };
+            replacement.write_all(use_bytes)?;
+            index.entry(run.to_string()).or_default().push(RecordRange {
+                offset,
+                len: use_bytes.len(),
+            });
+            offset += use_bytes.len() as u64;
+        }
+        replacement.sync_all()?;
+        std::fs::rename(tmp, &self.path)?;
+        let reclaimed = log.end - offset;
+        *log = IndexedLog {
+            file: replacement,
+            by_run: index,
+            end: offset,
+            needs_reopen: false,
+        };
+        #[cfg(unix)]
+        if let Err(error) = sync_parent(&self.path) {
+            log.needs_reopen = true;
+            return Err(error);
+        }
+        Ok(reclaimed)
     }
 }
 

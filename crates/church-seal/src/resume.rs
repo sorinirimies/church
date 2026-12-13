@@ -372,6 +372,10 @@ impl Channel {
         if !self.settings.resume {
             return Ok(());
         }
+        // Persisted roots have no trustworthy age on a new monotonic clock.
+        if self.lifetimes.resumption_ms != 0 {
+            return Ok(());
+        }
         for (name, saved) in parsed {
             if let Some(peer) = self.peers.get_mut(&name) {
                 apply_binding(&self.me, &self.identity, &name, peer, &saved);

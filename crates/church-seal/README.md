@@ -177,6 +177,12 @@ Per message it is one AEAD and three HMACs (the two steps of the key chain and t
 4. **Forgetting.** A message key is dropped when used, and every secret is overwritten when it goes (`zeroize`). When the first message under new keys
    opens, the one-time secrets behind them are replaced; the keys they replace are kept for receiving only, until newer ones again are proven.
 
+## Key lifetime and silence recovery
+
+Use `Channel::with_key_lifetimes(KeyLifetimes::new(traffic_ms, resumption_ms))` on a fresh channel. Zero disables its corresponding limit. With limits enabled, use `seal_at` and `open` with the same monotonic clock; clockless `seal` refuses to send. Expired traffic keys are not used for sending or receiving. A bounded root's lifetime starts with its full handshake, never renews through symmetric resumption, and cannot be restored across a reboot.
+
+Silence recovery is separate from expiry. Use `silent_rekey_ms = 0` for intentionally one-way links. When recovery is enabled, unanswered attempts back off to 64 times the initial interval; authenticated data resets the backoff. A hello or confirmation alone does not reset it.
+
 ## Gate access on a pinned peer
 
 For paired devices on a reliable ordered connection, give each connection a fresh `Channel`, trust the peer's independently verified Seal identity, and leave resumption off (the default). Start the handshake with `rekey_at`. Both sides call `open_authenticated` on incoming frames and send all replies in order. Grant access only after a `FullHandshake` event for the expected fingerprint, not on an accepted hello or `is_ready()`. Close on handshake failure or deadline and do not fall back to the transport's identity. Keep application grants, framing limits, and reconnect policy in the application.

@@ -73,16 +73,20 @@ Church [0.9.0](https://github.com/sorinirimies/church/releases/tag/v0.9.0) ships
 - Durable replay rejects duplicate step names and incompatible event histories before effects. An uncertain forward log write pauses without rollback and reports completed effects; restore the log and reconcile before resuming.
 - The delivery driver cannot drain ACKs from a pending dedupe save. Resends below one millisecond take one tick; the end of the clock cannot requeue a due timer forever. These paths have direct regression tests, including the `Node` driver running concurrently with a paused save.
 - `church-seal` 0.9 adds atomic checkpoints, identity-bound roots, directional authentication keys, fresh resumption inputs from both peers, and a per-direction message cap. Upgrade peers together and establish fresh sessions. The resumption fuzz harness checks both directions before restart and advances time between retries.
-- Open: time-based key and root expiry, a formal protocol model, independent interoperability vectors, and independent cryptographic review. See the [verification plan](church-seal-v3.md).
+- Seal now supports opt-in traffic-key and root expiry and bounded silence-recovery backoff. Keep formal protocol modeling, independent interoperability vectors, and review of the exact implementation on the [verification track](church-seal-v3.md).
 
 ## Durability and hot-path follow-up
 
 - Done: sync journal replacements and saga repairs; surface skipped malformed journal records; bound retained ordered frames by bytes; stop cloning the retained Seal receive map. The delivery-core and Seal open-only benchmarks measure those paths separately from Tokio and sealing.
 - Done: opt-in single-sender dedupe persistence with retry on the sender's next frame; cached resend encoding with a patched low-water mark; indexed saga reads and CRC32C for new saga records (legacy FNV-1a records still read). Retry has an admitted-retry hook; static policy composition no longer allocates an `Arc` per call; cache notifications share listener snapshots, and FIFO/TTL has a model fuzz target.
 - Done: `IncrementalDedupeStore` syncs only the changed sender and compacts superseded records. The `throughput` benchmark compares incremental and full saves with 128 senders.
-- Next: measure resend allocation and copy costs. Saga compaction must retain a completed run's plan, final output, and outcome, or archive the full history behind a lookup. Verify replay before/after compaction at every crash boundary before allowing history to be removed.
+- Done: explicit saga log compaction compresses records without forgetting any run or event. It syncs a replacement before installing it; older binaries cannot read compressed records. Resend allocation and copy measurements remain performance work.
 - Done: opt-in ACK coalescing for peers explicitly configured as compatible, without a flush delay. Single-variable STM commits drain their existing waiter list without rebuilding it. Multi-variable STM locking and global clock changes still need a memory-ordering argument, model checks, and contention measurements. Profile policy allocation, hedge polling, cache contention and bulkhead counters before changing public semantics or optimizing layout.
 - Other open work: cache modeling for LRU/LFU and concurrency, and a backward-reading checksum upgrade for actor logs if stronger corruption detection is required. `TimeLimiter` already supplies timeout behavior.
+
+## Feature freeze
+
+The core scope ends at the eight existing crates, including indexed and compactable saga logs, Seal key lifetimes, and opt-in incremental persistence and ACK batching. Maintain compatibility and fix correctness issues; treat new protocol features and optimization projects separately. Feature completeness does not establish cryptographic assurance.
 
 ## Not planned
 

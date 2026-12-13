@@ -766,6 +766,8 @@ struct Peer {
     heard_at: Option<u64>,
     silent_since: Option<u64>,
     rekeyed_at: Option<u64>,
+    recovery_attempts: u32,
+    roots_since: Option<u64>,
     /// The roots a resumption may start from, newest first ([`Settings::resume`]).
     roots: Vec<[u8; 32]>,
     /// The request for a resumption that is waiting for its answer: its number and the root it was made with, and how many have gone unanswered.
@@ -1090,6 +1092,28 @@ pub struct Opened {
     pub rejected: bool,
 }
 
+/// Optional age limits measured on the caller's monotonic millisecond clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyLifetimes {
+    /// Maximum age of live traffic keys. Zero disables expiry.
+    pub traffic_ms: u64,
+    /// Maximum age of roots since a full handshake, not since the latest resumption. Zero disables expiry.
+    /// With a limit, roots saved across a restart are not restored because the clock may have reset.
+    pub resumption_ms: u64,
+}
+
+impl KeyLifetimes {
+    /// Set maximum ages in milliseconds. Use `seal_at` and a single monotonic time source for sends and receives.
+    #[must_use]
+    pub const fn new(traffic_ms: u64, resumption_ms: u64) -> Self {
+        Self {
+            traffic_ms,
+            resumption_ms,
+        }
+    }
+}
+
 /// How the peer obtained the keys whose possession was confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1149,6 +1173,7 @@ pub struct Channel {
     last_sessions: Option<[u8; 32]>,
     /// Digest of the last checkpoint confirmed by its store.
     last_checkpoint: Option<[u8; 32]>,
+    lifetimes: KeyLifetimes,
     /// The state last handed out by [`take_state_if_changed`](Self::take_state_if_changed).
     last_state: Vec<u8>,
 }
@@ -1208,6 +1233,7 @@ impl Channel {
             pending_roots: BTreeMap::new(),
             last_sessions: None,
             last_checkpoint: None,
+            lifetimes: KeyLifetimes::default(),
             last_state: Vec::new(),
         }
     }
@@ -1338,6 +1364,8 @@ impl Channel {
                 heard_at: None,
                 silent_since: None,
                 rekeyed_at: None,
+                recovery_attempts: 0,
+                roots_since: None,
                 roots: Vec::new(),
                 resume_pending: None,
                 resume_tries: 0,
@@ -1422,6 +1450,7 @@ impl Channel {
             root.zeroize();
         }
         p.roots.clear();
+        p.roots_since = None;
         p.resume_pending = None;
         self.index();
         true
@@ -1473,10 +1502,58 @@ impl Channel {
             .collect();
     }
 
+    /// Set age limits on a fresh channel before attaching a store or trusting peers.
+    ///
+    /// # Panics
+    /// Panics if peers or imported roots are already present.
+    #[must_use]
+    pub fn with_key_lifetimes(mut self, lifetimes: KeyLifetimes) -> Self {
+        assert!(
+            self.peers.is_empty() && self.pending_roots.is_empty(),
+            "configure lifetimes on a fresh channel"
+        );
+        self.lifetimes = lifetimes;
+        self
+    }
+
+    fn expire_due(&mut self, peer: &str, now_ms: u64) {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let root_limit = self.lifetimes.resumption_ms;
+        if root_limit != 0
+            && p.roots_since
+                .is_some_and(|since| now_ms.saturating_sub(since) >= root_limit)
+        {
+            p.roots.iter_mut().for_each(Zeroize::zeroize);
+            p.roots.clear();
+            p.resume_pending = None;
+        }
+        let limit = self.lifetimes.traffic_ms;
+        if limit == 0 {
+            return;
+        }
+        let before = p.links.len();
+        p.links.retain(|l| now_ms.saturating_sub(l.made_ms) < limit);
+        if p.links.len() == before {
+            return;
+        }
+        p.confirmed = p
+            .confirmed
+            .filter(|kid| p.links.iter().any(|link| link.kid == *kid));
+        // Do not recreate an expired link, or crash its ratchet back to message zero, from the old offers.
+        p.theirs.clear();
+        if let Some(mine) = Mine::new(&p.public, &mut self.rng) {
+            p.mine = mine;
+        }
+        self.index();
+    }
+
     /// [`seal`](Self::seal), noting at `now_ms` that something was sent: the silence of a peer that never answers is counted from the first message sealed after it
     /// last spoke ([`wants_rekey`](Self::wants_rekey)).
     pub fn seal_at(&mut self, peer: &str, message: &[u8], now_ms: u64) -> Sealing {
-        let sealing = self.seal(peer, message);
+        self.expire_due(peer, now_ms);
+        let sealing = self.seal_inner(peer, message);
         if let Some(p) = self.peers.get_mut(peer)
             && sealing.sealed
             && p.silent_since.is_none()
@@ -1487,7 +1564,8 @@ impl Channel {
     }
 
     /// Whether to start new keys with `peer` now ([`rekey`](Self::rekey)): [`Settings::silent_rekey_ms`] have passed since something was first sealed for it with
-    /// nothing genuine heard back, and no rekey was asked for within that time. Asking is free of side effects; call [`rekey_at`](Self::rekey_at) to do it.
+    /// no authenticated application data heard back. Repeated attempts back off up to 64 times the initial interval; authenticated data resets the backoff.
+    /// This is recovery, not scheduled rotation. Set the silence interval to zero for intentionally one-way links. Call [`rekey_at`](Self::rekey_at) to act.
     #[must_use]
     pub fn wants_rekey(&self, peer: &str, now_ms: u64) -> bool {
         let limit = self.settings.silent_rekey_ms;
@@ -1499,23 +1577,37 @@ impl Channel {
         };
         limit > 0
             && now_ms.saturating_sub(since) >= limit
-            && p.rekeyed_at
-                .is_none_or(|at| now_ms.saturating_sub(at) >= limit)
+            && p.rekeyed_at.is_none_or(|at| {
+                let factor = 1u64 << p.recovery_attempts.saturating_sub(1).min(6);
+                now_ms.saturating_sub(at) >= limit.saturating_mul(factor)
+            })
     }
 
-    /// [`rekey`](Self::rekey), remembering at `now_ms` that it was asked for (so [`wants_rekey`](Self::wants_rekey) waits a full period before saying so again).
+    /// [`rekey`](Self::rekey), recording this attempt for [`wants_rekey`](Self::wants_rekey).
     pub fn rekey_at(&mut self, peer: &str, now_ms: u64) -> Vec<Vec<u8>> {
         let frames = self.rekey(peer);
         if !frames.is_empty()
             && let Some(p) = self.peers.get_mut(peer)
         {
             p.rekeyed_at = Some(now_ms);
+            if p.silent_since.is_some() {
+                p.recovery_attempts = p.recovery_attempts.saturating_add(1);
+            }
         }
         frames
     }
 
     /// Seal `message` for `peer`. See [`Sealing`] for what comes back; each call uses a fresh key, so a message that has to go again is sealed again.
+    /// With configured key lifetimes this clockless API returns no frames; use [`Self::seal_at`].
     pub fn seal(&mut self, peer: &str, message: &[u8]) -> Sealing {
+        if self.lifetimes != KeyLifetimes::default() {
+            self.not_sent += 1;
+            return Sealing::default();
+        }
+        self.seal_inner(peer, message)
+    }
+
+    fn seal_inner(&mut self, peer: &str, message: &[u8]) -> Sealing {
         let Some(state) = self.peers.get_mut(peer) else {
             self.not_sent += 1;
             return Sealing::default();
@@ -1629,6 +1721,7 @@ impl Channel {
         now_ms: u64,
         report: bool,
     ) -> AuthenticatedOpen {
+        self.expire_due(peer, now_ms);
         let mut authentication = None;
         let opened = match frame.first() {
             Some(&HELLO) => self.take_hello(peer, frame, now_ms).map(|reply| Opened {
@@ -1652,7 +1745,12 @@ impl Channel {
         {
             // A confirmation authenticates a role, but does not establish freshness.
             p.heard_at = Some(now_ms);
-            p.silent_since = None;
+            // Control traffic can complete a rekey but does not establish that a one-way flow has a return path.
+            if opened.message.is_some() {
+                p.silent_since = None;
+                p.recovery_attempts = 0;
+                p.rekeyed_at = None;
+            }
         }
         AuthenticatedOpen {
             opened,
@@ -1890,6 +1988,8 @@ impl Channel {
         link.send_ok = true;
         *authentication = link.take_proof(&peer.public, report);
         let order = link.order;
+        let full = link.authentication == AuthenticationKind::FullHandshake;
+        let made_ms = link.made_ms;
         // only the peer could have sealed it: if these keys are newer than the ones in use, they are the ones in use now. The keys they replace are
         // kept for receiving (frames under them may still be on their way) until newer ones again are proven; anything older goes. So does everything
         // that could make these keys again: the one-time secrets behind this peer's offer (a new offer takes its place, for the next handshake) and the
@@ -1911,7 +2011,16 @@ impl Channel {
                 })
                 .unwrap_or(order);
             peer.links.retain(|l| l.order >= keep_from);
-            if settings.resume {
+            let root_limit = self.lifetimes.resumption_ms;
+            if full {
+                peer.roots_since = Some(made_ms);
+            }
+            if settings.resume
+                && (root_limit == 0
+                    || peer
+                        .roots_since
+                        .is_some_and(|since| now_ms.saturating_sub(since) < root_limit))
+            {
                 // these keys are proven: a resumption starts from theirs, or from another set made as new as theirs (two peers that resumed at once each prove
                 // a different one). The roots of anything older are gone, so a root copied before is of no use.
                 let mut kept: Vec<(u64, [u8; 32])> = peer
