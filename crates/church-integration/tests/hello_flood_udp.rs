@@ -159,8 +159,7 @@ async fn forged_hellos_in_the_workers_name_cost_no_budget_and_do_not_keep_the_wo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_coordinator_recovers_after_a_storm_of_valid_hellos()
-{
+async fn the_coordinator_recovers_after_a_storm_of_valid_hellos() {
     let f = fleet().await;
     // a peer that keeps making new keys (a bug, or a stolen secret): every hello is genuine, fresh and numbered above the last, so each costs key agreement
     let coord = NodeId::new("coord");
