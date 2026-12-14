@@ -57,3 +57,7 @@ It is `no_std` (with `alloc`) as it is, on any chip: it needs a future executor,
 ## License
 
 MIT OR Apache-2.0, at your option.
+
+## Recovery and compaction
+
+`FileSagaLog::recorded_runs` lists recorded runs and `DurableSaga::recovery_status` reports the next forward step or the compensations still pending, without executing anything. Reconcile uncertain side effects first, then rebuild the same plan and call `run`.

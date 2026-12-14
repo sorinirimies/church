@@ -22,3 +22,7 @@ assert_eq!(sim.acked("a"), 20);
 ```
 
 It tests the delivery core (numbering, acknowledgements, resends, de-duplication, ordering), not `Node`, actors or a real transport. Part of [church](https://github.com/sorinirimies/church).
+
+## Replayable fault scenarios
+
+`Scenario::new(seed, faults)` builds a bounded script of partitions, loss, crashes, restarts and virtual-time advances. `replay` runs it against a fresh simulator, so the same scenario gives the same deliveries; a failing trace from a fuzz run can be pasted into a test.

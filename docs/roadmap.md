@@ -1,6 +1,6 @@
 # Roadmap
 
-Church [0.11.0](https://github.com/sorinirimies/church/releases/tag/v0.11.0) ships eight crates. This page records open work and earlier milestones; shipped behavior is documented in the crate READMEs.
+Church [0.11.1](https://github.com/sorinirimies/church/releases/tag/v0.11.1) ships eight crates. This page records open work and earlier milestones; shipped behavior is documented in the crate READMEs.
 
 ## 1. Small, closes real gaps (the 0.7 list; what is struck through shipped in 0.7 or 0.8, the rest is still open)
 
@@ -72,7 +72,7 @@ Church [0.11.0](https://github.com/sorinirimies/church/releases/tag/v0.11.0) shi
 
 - Durable replay rejects duplicate step names and incompatible event histories before effects. An uncertain forward log write pauses without rollback and reports completed effects; restore the log and reconcile before resuming.
 - The delivery driver cannot drain ACKs from a pending dedupe save. Resends below one millisecond take one tick; the end of the clock cannot requeue a due timer forever. These paths have direct regression tests, including the `Node` driver running concurrently with a paused save.
-- `church-seal` 0.9 adds atomic checkpoints, identity-bound roots, directional authentication keys, fresh resumption inputs from both peers, and a per-direction message cap. Upgrade peers together and establish fresh sessions. The resumption fuzz harness checks both directions before restart and advances time between retries.
+- `church-seal` 0.10 added atomic checkpoints, identity-bound roots, directional authentication keys, fresh resumption inputs from both peers, and a per-direction message cap. Upgrade peers together and establish fresh sessions. The resumption fuzz harness checks both directions before restart and advances time between retries.
 - Seal now supports opt-in traffic-key and root expiry and bounded silence-recovery backoff. Keep formal protocol modeling, independent interoperability vectors, and review of the exact implementation on the [verification track](church-seal-v3.md).
 
 ## Durability and hot-path follow-up
@@ -96,6 +96,11 @@ Church has eight released building blocks today. New features and crates are wel
 | **Workflow recovery controls** | `FileSagaLog::recorded_runs` and `DurableSaga::recovery_status` expose recorded state without executing steps. After reconciliation, rebuild the same plan and use `run` to resume. | Next: wire the controls into an operator workflow. An unrecorded result does not prove its side effect did not happen. |
 | **Replayable fault scenarios** | `church_sim::Scenario` replays a seed and a bounded in-memory script for loss, partitions, restart, and virtual time. | Next: add a persisted fixture format and storage-failure adapters when a test consumer needs them. |
 | **Seal transport policy hooks** | `Channel::peer_lifecycle` reports time-aware traffic readiness, root availability, and recovery backoff without mutating the channel. | Callers can compare snapshots at each transition. Never use these diagnostics as authorization. Keep cryptographic claims on the separate [verification track](church-seal-v3.md). |
+
+## Released in 0.11
+
+- 0.11.0: saga log compaction, Seal traffic-key and root lifetimes, silence-recovery backoff, `IncrementalDedupeStore`, opt-in ACK batching.
+- 0.11.1: `FileSagaLog::recorded_runs`, `DurableSaga::recovery_status`, `church_sim::Scenario`, `Channel::peer_lifecycle`; new `sim_scenario` fuzz target and compaction checks in `durable_files`.
 
 ## Not planned
 

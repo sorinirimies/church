@@ -113,7 +113,7 @@ Every no_std crate is built for a RISC-V and an ARM microcontroller in the quali
 for a chip without atomics, and the no_std builds of church-stm, church-seal and church-resilience run their own tests on the host. They have not
 been run on hardware yet.
 
-## Upgrading sealed peers to 0.9
+## Upgrading sealed peers from 0.8
 
 Upgrade both ends together. The key schedule and resumption frames changed; establish fresh sessions instead of restoring older roots. For opt-in resumption, use one protected checkpoint for replay counters and roots. See the [seal README](crates/church-seal/README.md).
 

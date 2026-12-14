@@ -216,3 +216,7 @@ This checks composition at build time, not authentication or protocol security.
   one side had heard from the other.
 
 MIT OR Apache-2.0.
+
+## Inspecting lifecycle
+
+`Channel::peer_lifecycle(peer, now_ms)` reports traffic-key readiness, root availability and recovery backoff without changing the channel. Use it to tell "reconnecting" from "pin rejected"; never use it as authorization.
