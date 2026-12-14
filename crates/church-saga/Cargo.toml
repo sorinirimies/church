@@ -18,7 +18,7 @@ name = "church_saga"
 path = "src/lib.rs"
 
 [dependencies]
-miniz_oxide = { version = "0.8.9", optional = true }
+miniz_oxide = { version = "0.9.1", optional = true }
 church-schedule = { workspace = true, optional = true }
 
 [features]
