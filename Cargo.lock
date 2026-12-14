@@ -366,9 +366,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "backon"
@@ -1871,9 +1871,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.4"
+version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
+checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -2298,9 +2298,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stem-mqtt-broker"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaab5ef62c23bf16aaebb7f8576de75f5255bc1eadd8693e561cc801fa89ad31"
+checksum = "166d7904e4f9ebe2f65e38fd6445670894740d49262c62108fb9de6782ed8ddf"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2320,9 +2320,9 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-client"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dffc9cba0688cfcce40fa4e5f1d6a75eaa0e826a2947cb3ea3cdf333ca1a1c78"
+checksum = "3b8c17ef24deb7a820761c82f3af161e87575cb8e7c0a2360fcb950afc11306f"
 dependencies = [
  "bytes",
  "rustls",
@@ -2336,9 +2336,9 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-proto"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35c3ca51ab934b96cfa4430da45b0a72b9033c389b83d546d9d9cd13eb79f606"
+checksum = "2cfbaf883ff610b010175b68bec98ff6f15ca2f39e5a0ecba5e031730f1704a5"
 dependencies = [
  "bytes",
  "thiserror",

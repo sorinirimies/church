@@ -155,7 +155,7 @@ version = "0.1.92"
 criteria = "safe-to-deploy"
 
 [[exemptions.autocfg]]
-version = "1.5.1"
+version = "1.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.backon]]
@@ -180,7 +180,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.block-buffer]]
 version = "0.12.2"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.blocking]]
 version = "1.7.0"
@@ -220,27 +220,27 @@ criteria = "safe-to-deploy"
 notes = "The AEAD of church-seal (RustCrypto). Not reviewed here."
 
 [[exemptions.church-actor]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-resilience]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-saga]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-schedule]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-seal]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-stm]]
-version = "0.8.0"
+version = "0.11.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap]]
@@ -259,6 +259,10 @@ criteria = "safe-to-run"
 version = "1.1.2"
 criteria = "safe-to-run"
 
+[[exemptions.cmov]]
+version = "0.5.4"
+criteria = "safe-to-deploy"
+
 [[exemptions.colorchoice]]
 version = "1.0.6"
 criteria = "safe-to-run"
@@ -273,7 +277,7 @@ criteria = "safe-to-run"
 
 [[exemptions.const-oid]]
 version = "0.10.3"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.cpufeatures]]
 version = "0.2.17"
@@ -305,7 +309,11 @@ criteria = "safe-to-deploy"
 
 [[exemptions.crypto-common]]
 version = "0.2.2"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
+
+[[exemptions.ctutils]]
+version = "0.4.9"
+criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek]]
 version = "5.1.0"
@@ -334,7 +342,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.digest]]
 version = "0.11.3"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.displaydoc]]
 version = "0.2.7"
@@ -445,12 +453,8 @@ version = "1.10.1"
 criteria = "safe-to-run"
 
 [[exemptions.hybrid-array]]
-version = "0.2.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.hybrid-array]]
 version = "0.4.16"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.icu_collections]]
 version = "2.4.0"
@@ -505,11 +509,11 @@ version = "1.0.19"
 criteria = "safe-to-deploy"
 
 [[exemptions.keccak]]
-version = "0.1.6"
+version = "0.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.kem]]
-version = "0.3.0-pre.0"
+version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.lazy_static]]
@@ -548,14 +552,21 @@ criteria = "safe-to-deploy"
 version = "0.2.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.miniz_oxide]]
+version = "0.9.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.mio]]
 version = "1.2.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.ml-kem]]
-version = "0.2.3"
+version = "0.3.8"
 criteria = "safe-to-deploy"
-notes = "ML-KEM-768 for church-seal: NOT reviewed by anyone here, and the crate says itself it is unaudited. Exempt, not trusted: a real audit (or an audited replacement) is the way out."
+
+[[exemptions.module-lattice]]
+version = "0.2.7"
+criteria = "safe-to-deploy"
 
 [[exemptions.num-bigint]]
 version = "0.4.8"
@@ -654,7 +665,7 @@ version = "0.5.0"
 criteria = "safe-to-run"
 
 [[exemptions.redis]]
-version = "1.8.4"
+version = "1.8.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.redox_syscall]]
@@ -758,7 +769,11 @@ version = "0.10.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.sha3]]
-version = "0.10.9"
+version = "0.12.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.shake]]
+version = "0.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.signal-hook-registry]]
@@ -793,20 +808,24 @@ criteria = "safe-to-deploy"
 version = "0.12.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.sponge-cursor]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.stable_deref_trait]]
 version = "1.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.stem-mqtt-broker]]
-version = "0.10.2"
+version = "0.10.3"
 criteria = "safe-to-run"
 
 [[exemptions.stem-mqtt-client]]
-version = "0.10.2"
+version = "0.10.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.stem-mqtt-proto]]
-version = "0.10.2"
+version = "0.10.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.subtle]]
