@@ -11,6 +11,7 @@ Shared state without locks, actors that talk across machines, and calls that sur
 <a href="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml"><img alt="Fuzz" src="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml/badge.svg"></a>
 <a href="https://crates.io/crates/church-stm"><img alt="crates.io" src="https://img.shields.io/crates/v/church-stm.svg"></a>
 <a href="https://docs.rs/church-stm"><img alt="docs.rs" src="https://img.shields.io/docsrs/church-stm"></a>
+<a href="https://crates.io/users/sorinirimies"><img alt="downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsorinirimies%2Fchurch%2Fbadges%2Fdownloads.json"></a>
 <img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success.svg">
 <img alt="license" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
 </p>

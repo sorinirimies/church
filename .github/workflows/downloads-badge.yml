@@ -1,0 +1,30 @@
+name: Downloads badge
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  badge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hustcer/setup-nu@v3
+      - name: Compute total
+        run: nu scripts/ci/downloads_badge.nu "$RUNNER_TEMP/downloads.json"
+      - name: Publish to the badges branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin badges >/dev/null; then
+            git fetch origin badges && git checkout badges
+          else
+            git checkout --orphan badges && git rm -rf . >/dev/null
+          fi
+          cp "$RUNNER_TEMP/downloads.json" downloads.json
+          git add downloads.json
+          git diff --cached --quiet || { git commit -m "chore: update downloads badge"; git push origin badges; }
