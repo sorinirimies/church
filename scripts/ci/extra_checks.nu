@@ -33,11 +33,13 @@ def "main features" [] {
 }
 
 def "main semver" [] {
-    let name = (open Cargo.toml | get package.name)
-    let status = (http get --allow-errors --full -H [User-Agent "church-stm-ci"] $"https://crates.io/api/v1/crates/($name)" | get status)
-    let why = (semver_skip $status)
-    if $why != null { print -e $why; return }
-    cargo semver-checks
+    let names = (cargo metadata --no-deps --format-version 1 | from json | get packages | where {|p| $p.publish != [] } | get name)
+    for name in $names {
+        let status = (http get --allow-errors --full -H [User-Agent "church-stm-ci"] $"https://crates.io/api/v1/crates/($name)" | get status)
+        let why = (semver_skip $status)
+        if $why != null { print -e $"($name): ($why)"; continue }
+        cargo semver-checks -p $name
+    }
 }
 
 def "main duplicates" [] {
