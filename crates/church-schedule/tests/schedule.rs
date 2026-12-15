@@ -247,6 +247,43 @@ fn a_seeded_generator_repeats_stays_in_range_and_a_zero_seed_still_works() {
     assert!(seen.len() > 990);
 }
 
+#[test]
+fn a_seeded_generator_gives_the_numbers_of_xorshift64_star() {
+    use church_schedule::Rng;
+    // worked out by hand from the algorithm (shifts of 12, 25 and 27, the multiplier, the top 53 bits): a seed with many bits set, so every step matters
+    let mut rng = Rng::seeded(0xDEAD_BEEF_CAFE_F00D);
+    let top = |x: f64| (x * (1u64 << 53) as f64) as u64;
+    assert_eq!(
+        [
+            top(rng.next_f64()),
+            top(rng.next_f64()),
+            top(rng.next_f64())
+        ],
+        [
+            2_860_559_221_411_561,
+            4_363_800_167_307_458,
+            5_602_953_634_355_663
+        ]
+    );
+}
+
+#[test]
+fn seeded_jitter_moves_a_delay_up_for_a_high_draw_and_down_for_a_low_one() {
+    use church_schedule::Rng;
+    for seed in 1..50 {
+        // the draw the schedule makes first, and where it must put a delay of one second with a spread of 0.5
+        let draw = Rng::seeded(seed).next_f64();
+        let want = Duration::from_secs_f64(1.0 + (draw - 0.5));
+        let got = delays(&Schedule::constant(ms(1_000)).jittered_seeded(0.5, seed), 1)[0]
+            .expect("a delay");
+        let apart = got.abs_diff(want);
+        assert!(
+            apart < Duration::from_micros(1),
+            "seed {seed}: {got:?}, not {want:?}"
+        );
+    }
+}
+
 fn draws(s: &Schedule<()>, n: usize) -> Vec<Duration> {
     let mut step = s.start();
     (0..n).map(|_| step(&()).expect("a delay")).collect()

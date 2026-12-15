@@ -163,6 +163,10 @@ async fn retry_or_else_hands_the_last_error_to_a_fallback() {
 #[tokio::test(start_paused = true)]
 async fn the_history_lists_every_attempt_and_the_total_time() {
     let calls = Arc::new(AtomicU32::new(0));
+    let lost = retry_with_history(&Schedule::constant(ms(50)).take(1), flaky(9, &calls)).await;
+    assert!(!lost.is_success(), "every attempt failed");
+    assert_eq!(lost.attempt_count(), 2);
+    calls.store(0, Ordering::SeqCst);
     let out = retry_with_history(&Schedule::constant(ms(50)).take(5), flaky(2, &calls)).await;
     assert!(out.is_success());
     assert_eq!(out.attempt_count(), 3);

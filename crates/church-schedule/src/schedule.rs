@@ -38,9 +38,7 @@ fn scaled(base: Duration, factor: f64, n: u32) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
     }
-    let exponent = i32::try_from(n).unwrap_or(i32::MAX);
-    Duration::try_from_secs_f64(base.as_secs_f64() * powi(factor, exponent))
-        .unwrap_or(Duration::MAX)
+    Duration::try_from_secs_f64(base.as_secs_f64() * powi(factor, n)).unwrap_or(Duration::MAX)
 }
 
 /// `d * by` for a `by` that is not negative, saturating: `Duration::mul_f64` panics when the product does not fit.
@@ -49,8 +47,8 @@ fn stretched(d: Duration, by: f64) -> Duration {
 }
 
 /// `x` to the power `n` by repeated squaring: `f64::powi` needs the standard library.
-fn powi(x: f64, n: i32) -> f64 {
-    let (mut base, mut e, mut out) = (x, n.unsigned_abs(), 1.0);
+fn powi(x: f64, n: u32) -> f64 {
+    let (mut base, mut e, mut out) = (x, n, 1.0);
     while e > 0 {
         if e & 1 == 1 {
             out *= base;
@@ -58,7 +56,7 @@ fn powi(x: f64, n: i32) -> f64 {
         base *= base;
         e >>= 1;
     }
-    if n < 0 { 1.0 / out } else { out }
+    out
 }
 
 fn sane_factor(factor: f64) -> f64 {
