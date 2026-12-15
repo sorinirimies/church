@@ -330,3 +330,35 @@ async fn a_group_member_can_have_a_guard_too() {
     assert_eq!(log.lock().unwrap().len(), 1);
     assert_eq!(lives.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_factory_that_panics_or_has_no_actor_left_gives_the_actor_up_and_tells_the_group() {
+    for panics in [true, false] {
+        let g = Group::new(Strategy::Escalate);
+        let (lives, done) = (Arc::new(AtomicU32::new(0)), Done::default());
+        // the first life is made; a second one cannot be
+        let a = g.spawn(
+            move || {
+                if lives.load(Ordering::SeqCst) == 0 {
+                    worker(&lives, &done)
+                } else if panics {
+                    panic!("no second life")
+                } else {
+                    None
+                }
+            },
+            8,
+            RestartPolicy::fixed(5, ms(10)),
+        );
+        let (b, _, _) = member(&g, 5);
+        let addr = a.addr().clone();
+        addr.send(Msg::Crash).await.unwrap();
+        let failed = tokio::time::timeout(ms(60_000), g.failed())
+            .await
+            .expect("the group is told, not left waiting");
+        assert_eq!(failed, 0);
+        assert_eq!(a.join().await, Exit::GaveUp, "panics: {panics}");
+        assert!(addr.is_closed());
+        assert_eq!(b.join().await, Exit::Escalated);
+    }
+}

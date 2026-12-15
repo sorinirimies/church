@@ -737,3 +737,99 @@ async fn nodes_of_two_versions_talk_through_a_versioned_codec() {
         .expect("sent");
     assert_eq!(rx.recv().await, Some(("bob".to_string(), 7)));
 }
+
+/// A transport whose receives are written down beforehand: each ends at its time (ms after the start) with its result; after the last, nothing ever comes.
+struct Scripted {
+    start: Instant,
+    receives: std::sync::Mutex<std::collections::VecDeque<(u64, Received)>>,
+}
+
+type Received = Result<Option<(NodeId, Vec<u8>)>, Down>;
+
+fn scripted(receives: Vec<(u64, Received)>) -> Scripted {
+    Scripted {
+        start: Instant::now(),
+        receives: std::sync::Mutex::new(receives.into()),
+    }
+}
+
+impl Transport for Scripted {
+    type Error = Down;
+    async fn send(&self, _: &NodeId, _: Vec<u8>) -> Result<(), Down> {
+        Ok(())
+    }
+    async fn receive(&self) -> Received {
+        // the entry is taken only when its time has come: a receive dropped while it waits loses nothing
+        let at = self.receives.lock().expect("a script").front().map(|r| r.0);
+        let Some(at) = at else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(self.start + Duration::from_millis(at)).await;
+        let next = self.receives.lock().expect("a script").pop_front();
+        next.expect("still there").1
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failover_receive_reports_the_errors_of_both_sides_whichever_failed_first() {
+    let frame = || (id("x"), vec![7]);
+    let receive = |primary, secondary| async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Failover::new(scripted(primary), scripted(secondary), Duration::ZERO).receive(),
+        )
+        .await
+        .expect("an answer, not a wait for ever")
+    };
+    // both ended in peace: the end
+    let ended = receive(vec![(10, Ok(None))], vec![(20, Ok(None))]).await;
+    assert!(matches!(ended, Ok(None)));
+    // one failed and the other still gives frames: the frame
+    let got = receive(vec![(10, Err(Down))], vec![(20, Ok(Some(frame())))]).await;
+    assert_eq!(got.expect("a frame"), Some(frame()));
+    let got = receive(vec![(20, Ok(Some(frame())))], vec![(10, Err(Down))]).await;
+    assert_eq!(got.expect("a frame"), Some(frame()));
+    // one failed and the other ended: the error of the one that failed, whichever it was
+    let err = receive(vec![(10, Err(Down))], vec![(20, Ok(None))]).await;
+    assert!(matches!(err, Err(FailoverError::Primary(Down))));
+    let err = receive(vec![(20, Err(Down))], vec![(10, Ok(None))]).await;
+    assert!(matches!(err, Err(FailoverError::Primary(Down))));
+    let err = receive(vec![(20, Ok(None))], vec![(10, Err(Down))]).await;
+    assert!(matches!(err, Err(FailoverError::Secondary(Down))));
+    let err = receive(vec![(10, Ok(None))], vec![(20, Err(Down))]).await;
+    assert!(matches!(err, Err(FailoverError::Secondary(Down))));
+    // both failed: both errors, in either order
+    let err = receive(vec![(10, Err(Down))], vec![(20, Err(Down))]).await;
+    assert!(matches!(err, Err(FailoverError::Both(Down, Down))));
+    let err = receive(vec![(20, Err(Down))], vec![(10, Err(Down))]).await;
+    assert!(matches!(err, Err(FailoverError::Both(Down, Down))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn during_the_sticky_time_a_failed_secondary_falls_back_to_the_primary() {
+    let net = MemoryNetwork::new();
+    let (a1, a1_up, a1_sent) = switch(&net, "a1");
+    let (a2, a2_up, a2_sent) = switch(&net, "a2");
+    let _receiver = net.endpoint(&id("b"));
+    let f = Failover::new(a1, a2, Duration::from_secs(1));
+    // the primary fails once: the secondary goes first from now on
+    a1_up.store(false, Ordering::SeqCst);
+    f.send(&id("b"), vec![1]).await.expect("by the secondary");
+    assert_eq!(f.failed_over(), 1);
+    // now the secondary is the one that is down and the primary is back: the frame goes by the primary, inside the sticky time
+    a1_up.store(true, Ordering::SeqCst);
+    a2_up.store(false, Ordering::SeqCst);
+    f.send(&id("b"), vec![2]).await.expect("by the primary");
+    assert_eq!(
+        (
+            a1_sent.load(Ordering::SeqCst),
+            a2_sent.load(Ordering::SeqCst),
+            f.failed_over()
+        ),
+        (1, 1, 1)
+    );
+    // and with both down it is both, in the order primary, secondary
+    a1_up.store(false, Ordering::SeqCst);
+    let err = f.send(&id("b"), vec![3]).await.expect_err("both are down");
+    assert!(matches!(err, FailoverError::Both(Down, Down)));
+}

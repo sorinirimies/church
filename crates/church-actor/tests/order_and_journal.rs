@@ -403,6 +403,31 @@ fn raw_record(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn a_journal_whose_numbers_are_used_up_is_refused_and_left_as_it_was() {
+    let dir = temp("last-number");
+    let path = dir.journal();
+    // a whole, well-formed entry that carries the highest number: the one after it does not exist
+    let mut last = vec![1];
+    last.extend_from_slice(&u64::MAX.to_le_bytes());
+    last.extend_from_slice(&[1, 0, b'b', 1, 0, b'a', b'x']);
+    let bytes = raw_record(&last);
+    std::fs::write(&path, &bytes).unwrap();
+    let Err(err) = FileJournal::open(&path, false) else {
+        panic!("no number is left for the next entry");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // one below the end still opens, and holds its entry
+    let mut near = vec![1];
+    near.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+    near.extend_from_slice(&[1, 0, b'b', 1, 0, b'a', b'x']);
+    std::fs::write(&path, raw_record(&near)).unwrap();
+    let journal = FileJournal::open(&path, false).unwrap();
+    assert_eq!(journal.pending().unwrap().len(), 1);
+}
+
+#[test]
 fn a_journal_reads_what_is_whole_and_skips_what_makes_no_sense() {
     let dir = temp("garbled");
     let path = dir.journal();

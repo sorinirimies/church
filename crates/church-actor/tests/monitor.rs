@@ -180,3 +180,23 @@ async fn two_nodes_watch_each_other_and_a_cut_is_seen_from_both_sides() {
     assert_eq!(next(&mut ma).await, PeerState::Down);
     assert_eq!(next(&mut mb).await, PeerState::Down);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_default_monitor_probes_every_second_and_gives_a_node_three_chances() {
+    let c = MonitorConfig::default();
+    assert_eq!(
+        (c.interval, c.timeout, c.down_after),
+        (ms(1_000), ms(400), 3)
+    );
+    let w = world(true);
+    let mut m = w.a.monitor(&id("b"), c);
+    assert_eq!(next(&mut m).await, PeerState::Up);
+    let cut = tokio::time::Instant::now();
+    w.net.partition(&id("a"), &id("b"));
+    assert_eq!(next(&mut m).await, PeerState::Down);
+    let took = cut.elapsed();
+    assert!(
+        took > ms(3_000) && took < ms(4_000),
+        "down on the third failed probe: {took:?}"
+    );
+}

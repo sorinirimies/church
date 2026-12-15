@@ -223,6 +223,16 @@ impl FileJournal {
             Err(e) => return Err(e),
         }
         let (live, skipped_on_open) = replay(&bytes);
+        // the next entry takes the number after the highest: a file that holds the last number there is has none left to give
+        let next = match live.keys().next_back() {
+            None => 1,
+            Some(id) => id.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the journal holds the last entry number there is",
+                )
+            })?,
+        };
         // rewritten beside the old file and moved over it: a crash in between leaves one of the two, whole
         let fresh = path.with_extension("journal-new");
         {
@@ -236,13 +246,8 @@ impl FileJournal {
         crate::durable::sync_parent(&path)?;
         let file = OpenOptions::new().append(true).open(&path)?;
         let handle = file.try_clone()?;
-        let mut journal = Self::with_flusher(
-            path,
-            file,
-            live.keys().next_back().map_or(1, |id| id + 1),
-            sync,
-            Box::new(move || handle.sync_data()),
-        );
+        let mut journal =
+            Self::with_flusher(path, file, next, sync, Box::new(move || handle.sync_data()));
         journal.skipped_on_open = skipped_on_open;
         Ok(journal)
     }

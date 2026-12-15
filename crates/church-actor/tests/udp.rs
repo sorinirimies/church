@@ -212,6 +212,19 @@ async fn half_joined_frames_are_bounded_and_the_oldest_makes_room() {
 }
 
 #[tokio::test]
+async fn a_frame_of_one_segment_is_held_to_the_limit_too() {
+    // the limit is smaller than what one segment carries (20 bytes at an mtu of 32): found by the `actor_segments` fuzz target
+    let net = MemoryNetwork::new();
+    let b = Segmented::new(net.endpoint(&id("b")), 32).max_frame(8);
+    let raw = net.endpoint(&id("evil"));
+    raw.send(&id("b"), segment(1, 0, 1, &[7; 16]))
+        .await
+        .unwrap();
+    raw.send(&id("b"), segment(2, 0, 1, &[7; 8])).await.unwrap();
+    assert_eq!(recv(&b).await, Some((id("evil"), vec![7; 8])));
+}
+
+#[tokio::test]
 async fn a_frame_over_the_limit_is_refused_when_sent() {
     let (a, _b, _) = memory_pair(13);
     let a = a.max_frame(100);

@@ -372,7 +372,8 @@ impl<A: Transport, B: Transport> Transport for Failover<A, B> {
     async fn receive(&self) -> Result<Option<(NodeId, Vec<u8>)>, Self::Error> {
         // from whichever has a frame first; one that has ended or failed is left alone while the other goes on
         let (mut primary_done, mut secondary_done) = (false, false);
-        let mut last_error = None;
+        // the error of the transport that failed first, kept until the other one has ended too
+        let (mut primary_error, mut secondary_error) = (None, None);
         loop {
             tokio::select! {
                 r = self.primary.receive(), if !primary_done => match r {
@@ -380,8 +381,10 @@ impl<A: Transport, B: Transport> Transport for Failover<A, B> {
                     Ok(None) => primary_done = true,
                     Err(e) => {
                         // a receive that failed is not tried again at once: it would fail again at once
-                        if secondary_done { return Err(FailoverError::Primary(e)); }
-                        last_error = Some(e);
+                        if secondary_done {
+                            return Err(match secondary_error.take() { Some(b) => FailoverError::Both(e, b), None => FailoverError::Primary(e) });
+                        }
+                        primary_error = Some(e);
                         primary_done = true;
                     }
                 },
@@ -390,16 +393,18 @@ impl<A: Transport, B: Transport> Transport for Failover<A, B> {
                     Ok(None) => secondary_done = true,
                     Err(e) => {
                         if primary_done {
-                            return Err(match last_error { Some(a) => FailoverError::Both(a, e), None => FailoverError::Secondary(e) });
+                            return Err(match primary_error.take() { Some(a) => FailoverError::Both(a, e), None => FailoverError::Secondary(e) });
                         }
+                        secondary_error = Some(e);
                         secondary_done = true;
                     }
                 },
             }
             if primary_done && secondary_done {
-                return match last_error {
-                    Some(a) => Err(FailoverError::Primary(a)),
-                    None => Ok(None),
+                return match (primary_error, secondary_error) {
+                    (Some(a), _) => Err(FailoverError::Primary(a)),
+                    (None, Some(b)) => Err(FailoverError::Secondary(b)),
+                    (None, None) => Ok(None),
                 };
             }
         }

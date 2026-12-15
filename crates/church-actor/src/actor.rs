@@ -620,7 +620,7 @@ pub fn spawn<A: Actor>(actor: A, capacity: usize) -> ActorHandle<A::Message> {
 }
 
 /// Start an actor made by `factory`, and make a new one with `factory` after each crash (up to `supervision.max_restarts`), after the restart delay. The message being
-/// handled when it crashed is lost; the others stay in the mailbox, and are thrown away (their askers told) if the actor is given up on. `factory` returns `None` when it has no actor to give (then the actor ends as [`Exit::GaveUp`]).
+/// handled when it crashed is lost; the others stay in the mailbox, and are thrown away (their askers told) if the actor is given up on. `factory` returns `None` when it has no actor to give (then the actor ends as [`Exit::GaveUp`], and its [`Group`] is told); a factory that panics is taken as one that returned `None`.
 ///
 /// For backoff, a time window, a healthy period and a crash hook, see [`spawn_with_policy`].
 pub fn spawn_supervised<A, F>(
@@ -974,6 +974,19 @@ enum LifeEnd {
     Stop,
 }
 
+/// The next actor from the factory. A factory that panics has no actor to give: caught here, or the supervising task would die with it, the exit would read as
+/// cancelled and the group would never be told.
+fn made<A>(factory: &mut impl FnMut() -> Option<A>) -> Option<A> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)).unwrap_or(None)
+}
+
+/// Tell the group, if there is one, that this actor was given up on.
+fn tell_gave_up(link: Option<&GroupLink>) {
+    if let Some(l) = link {
+        l.gave_up();
+    }
+}
+
 fn spawn_inner<A, F>(
     mut factory: F,
     capacity: usize,
@@ -1014,9 +1027,10 @@ where
             };
         }
         loop {
-            let Some(mut actor) = factory() else {
+            let Some(mut actor) = made(&mut factory) else {
                 mailbox.abandon();
                 set_aside!(carry.take(), "the actor was given up on".to_string());
+                tell_gave_up(link.as_ref());
                 return Exit::GaveUp;
             };
             let born = tokio::time::Instant::now();
@@ -1097,9 +1111,7 @@ where
             let Some(wait) = wait else {
                 mailbox.abandon();
                 set_aside!(carry.take(), reason);
-                if let Some(l) = &link {
-                    l.gave_up();
-                }
+                tell_gave_up(link.as_ref());
                 return Exit::GaveUp;
             };
             restarts.made(now);

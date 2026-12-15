@@ -259,7 +259,12 @@ where
                 ".damaged-{}",
                 std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
             ));
-            fs::write(aside, &bytes[whole..])?;
+            // never over a copy kept earlier: two damaged ends in one instant are an error, not one lost
+            let mut copy = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(aside)?;
+            copy.write_all(&bytes[whole..])?;
         }
         if dropped > 0 {
             // a torn or damaged end: cut it off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append

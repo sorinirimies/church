@@ -268,7 +268,8 @@ impl<T: Transport> Segmented<T> {
             return None;
         }
         if count == 1 {
-            return Some(body.to_vec());
+            // one segment is the whole frame: the limit holds for it too (a segment can be larger than a small limit)
+            return (body.len() <= self.max_frame).then(|| body.to_vec());
         }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (from.clone(), id);

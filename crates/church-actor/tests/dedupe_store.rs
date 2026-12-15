@@ -391,7 +391,32 @@ fn file_incremental_store_replaces_one_sender_and_restores_the_others() {
     restored.on_frame(0, &b, &data(1, 1, 1, 7), &mut inbox);
     assert!(inbox.0.is_empty());
     assert_eq!(restored.stats().duplicates, 2);
+
+    // a node reads a store of this kind one sender at a time: every snapshot is whole by itself, and together they are the same memory
+    assert!(store.supports_sender_updates());
+    let mut streamed = Core::new(id("receiver"), 1, CoreConfig::default());
+    let mut visited = 0;
+    store
+        .visit_snapshots(&mut |bytes| {
+            visited += 1;
+            streamed.import_dedupe(bytes).expect("one sender's memory");
+        })
+        .expect("visited");
+    assert_eq!(visited, 2);
+    let mut inbox = Mailbox(Vec::new());
+    streamed.on_frame(0, &a, &data(1, 2, 1, 7), &mut inbox);
+    streamed.on_frame(0, &b, &data(1, 1, 1, 7), &mut inbox);
+    assert!(inbox.0.is_empty());
+    assert_eq!(streamed.stats().duplicates, 2);
+    // the whole memory in one piece is not what this store takes
+    let whole = store.load().expect("read").expect("saved");
+    assert!(store.save(&whole).is_err());
     drop(store);
+
+    // and a store that only replaces the whole says so when asked for one sender
+    let plain = FileDedupeStore::new(dir.join("plain"));
+    assert!(!plain.supports_sender_updates());
+    assert!(plain.save_sender(&a, &latest).is_err());
     std::fs::remove_dir_all(dir).expect("remove fixture");
 }
 
