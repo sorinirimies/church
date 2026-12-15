@@ -17,13 +17,13 @@ exclude_re = [
   "replace \\+ with - in replay",
   # zeroizing on drop: memory a safe program cannot look at after it is freed, so no test can see the difference (church-seal)
   "replace <impl Drop for .*>::drop with \\(\\)",
-  # which side goes first in the key derivation: both sides flip together (and equal names are refused at trust), so the keys agree either way
   # the fallback for targets without 64-bit atomics: cfg'd out on every target CI builds (x86_64, aarch64), so no test can run it
   "AtomicU64::",
   # loom, and no-std (spin lock, no per-thread flag): cfg'd out on the std build CI tests, so no test can run them
   "sync.rs:(85|91|101|105|132):",
   # a yield only hands the CPU to another thread: it changes when a waiting thread runs, never what a transaction commits
   "replace pause with \\(\\)",
+  # which side goes first in the key derivation: both sides flip together (and equal names are refused at trust), so the keys agree either way
   "replace < with (>|<=) in make_link",
   # a floor equal to the old floor changes nothing: the block it guards is then a no-op (the receiver's run only ever moves up)
   "replace > with >= in Seen::finished_below",
