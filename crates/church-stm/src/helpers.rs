@@ -356,7 +356,7 @@ impl RateWindow {
         // the refusal above left the live requests in the variable (or in this transaction's write of them)
         let oldest = tx.read(&self.requests)?.iter().copied().min();
         let wait = oldest.map_or(self.window_ms, |t| {
-            (t + self.window_ms).saturating_sub(now_ms)
+            t.saturating_add(self.window_ms).saturating_sub(now_ms)
         });
         Ok(Err(wait.max(1)))
     }

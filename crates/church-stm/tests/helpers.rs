@@ -67,6 +67,20 @@ fn a_rate_window_says_how_long_until_there_is_room() {
 }
 
 #[test]
+fn a_rate_window_that_never_forgets_says_so_without_overflowing() {
+    // a window as long as the clock: the request never leaves it, and the wait is the rest of time, not a wrapped sum
+    let w = RateWindow::new(u64::MAX);
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 1, 10)),
+        Ok(())
+    );
+    assert_eq!(
+        atomically_blocking(|tx| w.acquire_or_wait(tx, 1, 25)),
+        Err(u64::MAX - 25)
+    );
+}
+
+#[test]
 fn a_tset_keeps_what_it_is_told_to_and_can_be_emptied() {
     let s = church_stm::TSet::<u32>::new();
     atomically_blocking(|tx| (0..10).try_for_each(|n| s.insert(tx, n).map(drop)));
