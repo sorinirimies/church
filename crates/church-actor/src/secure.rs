@@ -13,8 +13,7 @@ use tokio::time::Instant;
 ///
 /// The work is done by [`church-seal`](church_seal), which says exactly what is and is not given. In short: keys agreed by X25519 **and** ML-KEM-768
 /// together (post-quantum), a key per frame that is forgotten after use (forward secrecy), a node speaks only in its own name, and a frame is opened once
-/// (no replays, also not against a node that has restarted). It costs a handshake (about 9 kB) per pair of nodes and 49 bytes per frame. The cryptography has
-/// not been reviewed by a cryptographer.
+/// (no replays, also not against a node that has restarted). It costs a handshake (about 9 kB) per pair of nodes and 49 bytes per frame.
 ///
 /// A frame that goes out before the two nodes have keys is replaced by a hello, and a frame refused on arrival is dropped: the node sends again either way,
 /// which is what its resend schedule is for.

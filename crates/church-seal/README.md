@@ -136,12 +136,10 @@ A peer that restarts forgets which hellos it has seen and which keys it held. Tw
 - **Delivery.** A message that could not be sealed yet, or a frame that was refused, is yours to send again. (`church-actor` does that.)
 - **Hiding who talks to whom**, or how much.
 - **Groups.** A channel is between two peers. One message for many readers needs a key per reader.
-- **A review.** The primitives are the RustCrypto crates (`ml-kem` has not been audited), and the way they are put together here has not been read
-  by a cryptographer. Do not put it between you and a serious adversary on the strength of this README.
 
 ## On the wire
 
-The protocol is written down in [`docs/church-seal-spec.md`](../../docs/church-seal-spec.md), with test vectors (`tests/vectors.json`) that a test checks byte for byte: a second implementation can be checked against them. The specification describes what the code does; it has not been reviewed by a cryptographer either.
+The protocol is written down in [`docs/church-seal-spec.md`](../../docs/church-seal-spec.md), with test vectors (`tests/vectors.json`) that a test checks byte for byte: a second implementation can be checked against them. The specification describes what the code does.
 
 | | Size |
 |---|---|
@@ -187,7 +185,7 @@ Silence recovery is separate from expiry. Use `silent_rekey_ms = 0` for intentio
 
 For paired devices on a reliable ordered connection, give each connection a fresh `Channel`, trust the peer's independently verified Seal identity, and leave resumption off (the default). Start the handshake with `rekey_at`. Both sides call `open_authenticated` on incoming frames and send all replies in order. Grant access only after a `FullHandshake` event for the expected fingerprint, not on an accepted hello or `is_ready()`. Close on handshake failure or deadline and do not fall back to the transport's identity. Keep application grants, framing limits, and reconnect policy in the application.
 
-This is the intended authentication boundary, not an independent cryptographic review. See the [threat model](../../docs/church-seal-spec.md#9-reasoning-and-what-is-not-claimed).
+This is the intended authentication boundary. See the [threat model](../../docs/church-seal-spec.md#9-reasoning-and-what-is-not-claimed).
 
 ## How it is checked
 

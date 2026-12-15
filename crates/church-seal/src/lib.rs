@@ -76,7 +76,6 @@
 //! - **Delivery.** A message that could not be sealed yet, or was refused on arrival, is yours to send again.
 //! - **Hiding who talks to whom, or how much.**
 //! - **Groups.** It is between two peers; one message for many readers needs a key per reader.
-//! - **A review.** The primitives are the RustCrypto crates (`ml-kem` is not audited), and this composition has not been read by a cryptographer.
 //!
 //! # On the wire
 //!

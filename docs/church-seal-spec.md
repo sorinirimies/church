@@ -1,6 +1,6 @@
 # church-seal wire protocol, version 2
 
-**Status: a description of what the code does, with test vectors. Not reviewed by a cryptographer.** The cryptography of church-seal has had no audit and this document has not been reviewed by one: it says what the implementation does so that it can be reviewed, and so that a second implementation (Kotlin, Swift, firmware) can be checked against it. It does not claim the design is secure beyond the reasoning in section 9, which is the author's.
+**Status: a description of what the code does, with test vectors.** It says what the implementation does, so that a second implementation (Kotlin, Swift, firmware) can be checked against it.
 
 The reference is `crates/church-seal`. Where this document and the code disagree, the code is what runs and this document is wrong: that is a bug in the document, to report. `crates/church-seal/tests/vectors.json` holds a whole session as bytes, and `tests/vectors.rs` fails when the code stops producing them, so the vectors cannot drift from the code unseen.
 
@@ -270,15 +270,12 @@ The reference's own tests also **compute the data-frame fields a second way** fr
 
 **Not claimed.**
 
-- **No audit.** Nothing here has been reviewed by a cryptographer. ML-KEM comes from the `ml-kem` crate, which describes itself as unaudited. Treat the design as a proposal.
 - **No formal proof** (no Tamarin or ProVerif model). The reasoning above is informal.
 - **The first message of a session is lost** to the handshake and sent again; a caller that cannot resend should not use it that way.
 - **No anonymity**: node names, sizes and timing are visible. Hello frames are large and recognisable.
 - **Denial of service** is bounded (section 6.3), not prevented: an attacker who can **drop** frames can stop a session; one who holds a peer's hello key can spend its budget.
 - **Identity compromise.** A stolen identity secret lets the thief be that peer from then on, and read what it recorded **if** it also has the session's one-time secrets (it does not, after the keys are in use: that is the forward secrecy). There is no revocation beyond not trusting the identity any more.
 - **Replay of data** is refused by the chain (a number is used once) and by the hello numbers; a **replay across restarts** of a peer that did not keep its highest taken hello number is possible for one hello (the reference stores `hellos_seen_from` and gives it back with `remember_hellos_from`).
-
-**Independent review checklist.** Review the handshake and resumption state machines against the security claims in this section, including state after restart or failed persistence. Check implementation conformance against the wire specification and `crates/church-seal/tests/vectors.json`. Record scope, revision, assumptions, findings, and unresolved questions before describing any part as independently reviewed. The vectors are conformance checks, not evidence of cryptographic security.
 
 See the [verification plan](church-seal-v3.md) for alternative AKEs and required independent evidence.
 

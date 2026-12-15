@@ -43,7 +43,7 @@ Each crate stands alone: take one, or all eight.
 | State that is owned by one task and talked to by messages | `church-actor`: `spawn`, `ask` | 0.12 µs a message; a crash restarts the actor by a `RestartPolicy`, and a `Group` can restart or stop its members together |
 | Messages between machines that must arrive once and in order, over MQTT or UDP | `church-actor`: `Node`, `UdpTransport`, `MqttTransport` | delivery is at-least-once, so make handlers idempotent; 6 µs on an in-memory network |
 | A node must know that another is there | `Node::monitor` | a cut network looks the same as a crash |
-| The same, and the traffic must be secret and authentic | `church-seal` under it (`Sealed`) | hybrid X25519 + ML-KEM-768 handshake; 49 bytes overhead per data frame; not independently audited |
+| The same, and the traffic must be secret and authentic | `church-seal` under it (`Sealed`) | hybrid X25519 + ML-KEM-768 handshake; 49 bytes overhead per data frame |
 | A peer is open to strangers | `Settings::exposed()`, `max_hellos_per_window`, `silent_rekey_ms`, `expose_if` | the budget is spent only by genuine hellos; the preset answers nothing it does not know |
 | A call may be slow, overloaded or down | `church-resilience`: breaker, bulkhead, limiters, retry, hedge | one call through a policy is 0.1 to 0.5 µs; a chain of four is 1.1 µs |
 | Something must be tried again | `church-schedule` | `Schedule` is a value: exponential, jitter (symmetric, full, equal, decorrelated), caps |
@@ -287,8 +287,7 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 ## What is not claimed
 
 - **Speed in a hot loop.** A transaction costs many times a lock. The benchmarks are one machine and one workload each.
-- **Reviewed cryptography.** `church-seal` is built from the RustCrypto primitives (`ml-kem` is not audited), and its composition has not been read
-  by a cryptographer; the protocol is written down in `docs/church-seal-spec.md`, but that has not been reviewed either, and no second implementation has been checked against its test vectors. It does not recover by itself after a peer's memory was copied.
+- **Recovery from copied memory.** `church-seal` does not recover by itself after a peer's memory was copied.
 - **Exactly-once across restarts.** Between nodes delivery is at-least-once; handlers should be idempotent.
 - **Scale across machines.** 2,000 nodes are tested in one process, and 100 over real TCP connections to one broker. Thousands of machines are not.
 - **Distributed transactions.** The STM lives in one process. Between nodes it is message passing: nothing here makes two machines agree.

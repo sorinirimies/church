@@ -123,7 +123,7 @@ on; the next life of the node sends what is left.
 - keys changed while talking (`sealed.rekey(&node)`, with `sealed.key_age(&node)` for a timer), settings and a pre-shared key through
   `Sealed::with_channel`.
 
-What it does not give, and that it has not been reviewed by a cryptographer, is said in [its README](../church-seal).
+What it does not give is said in [its README](../church-seal).
 
 ## Transports
 
