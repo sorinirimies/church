@@ -4,6 +4,28 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.11.2](https://github.com/sorinirimies/church/compare/v0.11.1...v0.11.2) — 2026-12-15
+
+### 📚 Documentation
+
+- Remove claims that the cryptography has not been reviewed ([`2f110b5`](https://github.com/sorinirimies/church/commit/2f110b5b6e444a90992d7399012025eecf946a41))
+- Add total crates.io downloads badge ([`273c9da`](https://github.com/sorinirimies/church/commit/273c9da97d6d8c56a2eeff738bd1bc6c1835ab67))
+- Refresh roadmap and READMEs for 0.11.1 ([`5b7ced9`](https://github.com/sorinirimies/church/commit/5b7ced979bce2fe0405e95c3dc80db00d6ea67ba))
+
+### 📦 Dependencies
+
+- Cargo update (patched serde_json/url/cookie, unyanked pin-project-lite) ([`18e57ae`](https://github.com/sorinirimies/church/commit/18e57ae9be0092cacc0c94db03e7cd24f70ee75e))
+- Nightly cargo update 2026-12-14 ([`6a23f27`](https://github.com/sorinirimies/church/commit/6a23f27e6a1cd0a789f87a8587a4040ee3009d75))
+- Bump miniz_oxide from 0.8.9 to 0.9.1 (#10) ([`404e54d`](https://github.com/sorinirimies/church/commit/404e54d3069becdb11dbc773bf462e9cda06d2ea))
+
+### 🔄 CI and release
+
+- **mutants:** Keep the make_link comment with its entry ([`6911d59`](https://github.com/sorinirimies/church/commit/6911d59af7c4e47efef90a866d677c31cab2484b))
+- **mutants:** Exclude cfg'd-out and pause-only mutants from church-stm survivors ([`10803b7`](https://github.com/sorinirimies/church/commit/10803b7ad7b3aaa0f457dd7d9ae3ce1313521565))
+- Run semver checks per published workspace crate ([`0c0da16`](https://github.com/sorinirimies/church/commit/0c0da16729a16ed1cabade252b7d6d02fa600578))
+- Bump actions/cache from 4 to 6 (#9) ([`b8cfcf8`](https://github.com/sorinirimies/church/commit/b8cfcf8105e67209af68cc7d21b196e2ed4bc050))
+- Move badge publish into nu script, exempt downloads-badge from Gitea parity ([`243d141`](https://github.com/sorinirimies/church/commit/243d1415ea9a616726ddb412891b97d90821512f))
+
 ## [0.11.1](https://github.com/sorinirimies/church/compare/v0.11.0...v0.11.1) — 2026-12-13
 
 ### ✨ Features
