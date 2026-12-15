@@ -125,7 +125,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [church-seal, church-stm]
+        crate: [church-seal, church-stm, church-clock, church-schedule, church-saga]
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust stable

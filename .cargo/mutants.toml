@@ -1,10 +1,20 @@
-# cargo-mutants: the nightly Security workflow runs it on the crates where a surviving mutant is a safeguard nobody tests (church-seal, church-stm).
+# cargo-mutants: the nightly Security workflow runs it on the crates where a surviving mutant is a safeguard nobody tests (church-seal, church-stm, church-clock, church-schedule, church-saga).
 # A mutant that survives is a missing test or an equivalent change: fix the test, or say here why it is equivalent.
 exclude_globs = ["**/tests/**", "**/tests.rs", "**/benches/**", "**/examples/**"]
 # fmt/Debug output and the like say nothing about behaviour
 # equivalent mutants, checked by hand: the result cannot differ
 exclude_re = [
   "impl (Debug|Display) for", "impl .*Debug for", "impl .*Display for",
+  # how the time, an address and a counter are mixed into a seed: every mix gives some seed, and no test can tell one unpredictable seed from another (church-schedule)
+  "in Rng::from_entropy",
+  # church-saga's file log. The flag bits are disjoint from the kinds 1 to 3, so `|` and `^` set and clear the same bits
+  "replace \\| with \\^ in (encode|replay)",
+  # a record of the indexed length that does not read back as itself is both "not whole" and "not one event": the two tests are true together or not at all
+  "file_log.rs:365:36: replace \\|\\| with &&", "replace \\|\\| with && in <impl SagaLog for FileSagaLog>::read",
+  # a packed record of the same size as the plain one: either is kept, the file is as large and reads the same
+  "replace < with <= in FileSagaLog::rewrite",
+  # syncing the directory after a rename: what it changes can only be seen by cutting the power
+  "file_log.rs.*sync_parent",
   # truncating to the length it already has, and `<=` equal lengths: set_len is then a no-op
   "replace < with <= in DurableMap<K, V>::open",
   # an error from File::open that is not NotFound still fails at the create that follows
