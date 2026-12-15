@@ -3,7 +3,8 @@
 #![cfg(feature = "std")]
 
 use church_saga::{
-    DurableError, DurableSaga, FileSagaLog, LogEvent, MemoryLog, Persist, ResumeError, SagaLog,
+    DurableError, DurableSaga, FileSagaLog, LogEvent, MemoryLog, OnCompensationFailure, Persist,
+    RecoveryStatus, ResumeError, SagaLog,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1018,4 +1019,192 @@ fn a_torn_end_a_few_records_long_is_a_crashs_and_a_length_run_wild_in_the_middle
     for k in kept {
         let _ = std::fs::remove_file(k);
     }
+}
+
+#[tokio::test]
+async fn a_durable_rollback_told_to_stop_ends_at_the_failed_compensation_and_the_next_run_goes_on_from_it()
+ {
+    let log: Arc<dyn SagaLog> = Arc::new(MemoryLog::new());
+    let calls: Calls = Arc::default();
+    let stuck = Arc::new(AtomicU32::new(1));
+    let build = || {
+        let (undo_a, undo_b, stuck) = (Arc::clone(&calls), Arc::clone(&calls), Arc::clone(&stuck));
+        DurableSaga::start(
+            "stop",
+            Arc::clone(&log),
+            "a",
+            |n: u32| async move { Ok::<_, String>(n + 1) },
+            move |_: u32| {
+                let calls = Arc::clone(&undo_a);
+                async move {
+                    note(&calls, "undo a");
+                    Ok(())
+                }
+            },
+        )
+        .expect("a readable log")
+        .then(
+            "b",
+            |n| async move { Ok(n * 2) },
+            move |_: u32| {
+                let (calls, stuck) = (Arc::clone(&undo_b), Arc::clone(&stuck));
+                async move {
+                    note(&calls, "undo b");
+                    // fails the first time it is asked, and never again
+                    if stuck.swap(0, Ordering::SeqCst) == 1 {
+                        Err("stuck".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .then(
+            "c",
+            |_| async move { Err::<u32, _>("no".to_string()) },
+            |_: u32| async { Ok(()) },
+        )
+        .on_compensation_failure(OnCompensationFailure::Stop)
+    };
+    let first = build().run(1).await.expect("runs");
+    assert_eq!(first.failure().expect("failed").step, "c");
+    assert_eq!(first.compensation_failures.len(), 1);
+    assert!(first.compensated.is_empty());
+    assert_eq!(
+        *calls.lock().expect("a log"),
+        ["undo b"],
+        "a was left alone after b's compensation failed"
+    );
+    // the next life: b was not written as undone, so it is tried again, and then a
+    let second = build().run(1).await.expect("resumes");
+    assert!(second.compensation_failures.is_empty());
+    assert_eq!(second.compensated, ["b", "a"]);
+    assert_eq!(
+        *calls.lock().expect("a log"),
+        ["undo b", "undo b", "undo a"]
+    );
+}
+
+#[tokio::test]
+async fn a_file_log_lists_the_runs_it_holds_and_each_says_where_it_stands() {
+    let file = temp("runs");
+    let opened = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
+    assert!(opened.recorded_runs().expect("listed").is_empty());
+    let log: Arc<dyn SagaLog> = opened.clone();
+    let p = plan(None);
+    saga("done", Arc::clone(&log), &p)
+        .run(1)
+        .await
+        .expect("runs");
+    let p = plan(Some("ship"));
+    saga("failed", Arc::clone(&log), &p)
+        .run(1)
+        .await
+        .expect("runs");
+    assert_eq!(opened.recorded_runs().expect("listed"), ["done", "failed"]);
+    drop((log, opened));
+    // a new life reads the same list from the file, and each run can be asked where it stands without running anything
+    let opened = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
+    assert_eq!(opened.recorded_runs().expect("listed"), ["done", "failed"]);
+    let log: Arc<dyn SagaLog> = opened;
+    let p = plan(None);
+    assert!(matches!(
+        saga("done", Arc::clone(&log), &p).recovery_status(),
+        Ok(RecoveryStatus::Completed)
+    ));
+    // the failed run was undone to the end: it failed at `ship`, and nothing is left to undo
+    assert!(matches!(
+        saga("failed", Arc::clone(&log), &p).recovery_status(),
+        Ok(RecoveryStatus::Failed { step: "ship", pending }) if pending.is_empty()
+    ));
+    assert!(matches!(
+        saga("never", log, &p).recovery_status(),
+        Ok(RecoveryStatus::NotRecorded)
+    ));
+    assert!(seen(&p).is_empty(), "asking runs nothing");
+}
+
+#[tokio::test]
+async fn a_failure_recorded_after_the_last_step_fits_no_plan() {
+    // every step is done, and then the log says one more failed: there is no step left for it to be
+    let log: Arc<dyn SagaLog> = Arc::new(MemoryLog::new());
+    let p = plan(None);
+    saga("r", Arc::clone(&log), &p).run(1).await.expect("runs");
+    log.append(
+        "r",
+        &LogEvent::Failed {
+            step: "ghost".into(),
+            message: "what".into(),
+        },
+    )
+    .expect("written");
+    let p = plan(None);
+    let refused = saga("r", log, &p).run(1).await;
+    assert!(matches!(refused, Err(ResumeError::Mismatch { .. })));
+    assert!(seen(&p).is_empty(), "nothing ran");
+}
+
+/// A record as the file holds it: length, body, checksum.
+fn framed(body: &[u8], sum: u32) -> Vec<u8> {
+    let mut record = u32::try_from(body.len())
+        .expect("small")
+        .to_le_bytes()
+        .to_vec();
+    record.extend_from_slice(body);
+    record.extend_from_slice(&sum.to_le_bytes());
+    record
+}
+
+#[test]
+fn compaction_packs_a_large_output_and_a_packed_record_without_the_new_checksum_is_damage() {
+    let file = temp("packed");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    // two mebibytes of zeros: far over what an inflated record was once feared to be, far under the limit there is
+    let big = LogEvent::Done {
+        step: "a".into(),
+        output: vec![0; 2 << 20],
+    };
+    log.append("r", &big).expect("written");
+    let reclaimed = log.compact().expect("compacted");
+    assert!(reclaimed > 2_000_000, "only {reclaimed} bytes came back");
+    assert_eq!(log.read("r").expect("read"), std::slice::from_ref(&big));
+    drop(log);
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert_eq!(log.read("r").expect("read"), [big]);
+    drop(log);
+
+    // a packed record under the old checksum is one no version ever wrote: it is damage, not an event
+    let fields: Vec<u8> = [&[1u8, 0][..], b"r", &[1, 0], b"a", &[1]].concat();
+    let mut body = vec![0x41];
+    body.extend(miniz_oxide::deflate::compress_to_vec(&fields, 6));
+    let fnv = body.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    std::fs::write(&file.0, framed(&body, fnv)).expect("written");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert!(log.read("r").expect("read").is_empty());
+}
+
+#[test]
+fn a_record_that_changed_places_under_an_open_log_is_refused_by_reading_and_compacting() {
+    let file = temp("swapped");
+    let log = FileSagaLog::open(&file.0, false).expect("opened");
+    let event = LogEvent::Done {
+        step: "a".into(),
+        output: vec![1],
+    };
+    log.append("aa", &event).expect("written");
+    log.append("bb", &event).expect("written");
+    // someone else rewrites the file while it is open: the two records, whole and of one length, change places
+    let bytes = std::fs::read(&file.0).expect("read");
+    let (first, second) = bytes.split_at(bytes.len() / 2);
+    std::fs::write(&file.0, [second, first].concat()).expect("written");
+    let refused = log.read("aa").expect_err("the record of another run");
+    assert!(refused.contains("different run"), "{refused}");
+    assert!(log.compact().is_err());
+    assert_eq!(
+        std::fs::read(&file.0).expect("read").len(),
+        bytes.len(),
+        "a refused compaction leaves the file alone"
+    );
 }

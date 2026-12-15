@@ -34,7 +34,7 @@
 //! append); rolling back then could leave the log claiming that effects still exist when they do not. Restore the log, reconcile any uncertain effects, then
 //! rebuild the same run and resume using idempotent actions. Use one runner at a time for each run name.
 
-use crate::{Journal, Outcome, PlannedStep, Saga, Stage, compensate};
+use crate::{Journal, OnCompensationFailure, Outcome, PlannedStep, Saga, Stage, compensate};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
@@ -379,6 +379,14 @@ where
     #[must_use]
     pub fn describe(mut self, description: impl Into<String>) -> Self {
         self.saga = self.saga.describe(description);
+        self
+    }
+
+    /// What to do when a compensation fails (see [`Saga::on_compensation_failure`]). With [`OnCompensationFailure::Stop`] the rollback ends at the first
+    /// compensation that fails: it is not written as undone, so the next run of this run name tries it again before the ones behind it.
+    #[must_use]
+    pub fn on_compensation_failure(mut self, policy: OnCompensationFailure) -> Self {
+        self.saga = self.saga.on_compensation_failure(policy);
         self
     }
 

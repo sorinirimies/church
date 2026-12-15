@@ -390,7 +390,7 @@ impl FileSagaLog {
         }
         replacement.sync_all()?;
         std::fs::rename(tmp, &self.path)?;
-        let reclaimed = log.end - offset;
+        let reclaimed = log.end.saturating_sub(offset);
         *log = IndexedLog {
             file: replacement,
             by_run: index,
