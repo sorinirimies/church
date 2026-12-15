@@ -446,3 +446,30 @@ fn frames_from_different_senders_due_together_are_taken_in_the_order_they_were_s
     let from: Vec<&str> = sim.received("b").iter().map(|r| r.from.as_str()).collect();
     assert_eq!(from, ["c", "a"]);
 }
+
+#[test]
+fn bandwidth_set_for_every_link_holds_for_links_made_before_and_after() {
+    let mut sim = pair(2);
+    sim.node_config(|| CoreConfig {
+        resend: Schedule::constant(ms(100_000)).take(1),
+        ..CoreConfig::default()
+    });
+    // one link exists already, the other is made later from the defaults: both get 10 bytes a millisecond
+    sim.link("a", "b");
+    sim.link_all().bandwidth(Some(10));
+    sim.add_node("c").expose("sink");
+    sim.add_node("d");
+    for n in 0..5u8 {
+        sim.send("a", "b", "sink", vec![n; 100]);
+        sim.send("d", "c", "sink", vec![n; 100]);
+    }
+    sim.run_until(100_000);
+    for node in ["b", "c"] {
+        let times: Vec<u64> = sim.received(node).iter().map(|r| r.at).collect();
+        assert_eq!(times.len(), 5);
+        assert!(
+            times.windows(2).all(|w| w[1] - w[0] >= 10),
+            "{node}: each ~110 bytes takes 11 ms: {times:?}"
+        );
+    }
+}

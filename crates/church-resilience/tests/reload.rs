@@ -266,3 +266,33 @@ async fn a_policy_taken_from_the_handle_runs_and_one_taken_after_a_reload_is_the
         "the old instance kept its own counts"
     );
 }
+
+#[tokio::test]
+async fn a_rate_limiter_added_or_changed_by_a_reload_is_built_as_the_file_says() {
+    const LIMITER: &str = "\n[rate_limiters.api]\nper_second = 100.0\nburst = 1\n";
+    let d = dir("limiter");
+    d.write(V1);
+    let handle = ConfigHandle::open(d.file()).expect("a valid file");
+    // added by a reload, refusing (the default): the second call at once has no token
+    d.write(&format!("{V1}{LIMITER}"));
+    let report = handle.reload().expect("valid");
+    assert_eq!(report.added, ["rate_limiters/api"]);
+    let current = handle.current();
+    let limiter = current.rate_limiter("api").expect("there");
+    let call = || limiter.execute(|| async { Ok::<_, Rejected<String>>(1) });
+    assert_eq!(call().await, Ok(1));
+    assert_eq!(call().await, Err(Rejected::RateLimited));
+    // changed to waiting: a new limiter, and its second call waits for its token instead of being refused
+    d.write(&format!("{V1}{LIMITER}wait = true\n"));
+    let report = handle.reload().expect("valid");
+    assert_eq!(report.changed, ["rate_limiters/api"]);
+    let current = handle.current();
+    let limiter = current.rate_limiter("api").expect("there");
+    let call = || limiter.execute(|| async { Ok::<_, Rejected<String>>(1) });
+    assert_eq!(call().await, Ok(1));
+    let second = tokio::time::timeout(Duration::from_secs(30), call())
+        .await
+        .expect("a token comes");
+    assert_eq!(second, Ok(1));
+    assert_eq!(limiter.statistics().rejected, 0);
+}

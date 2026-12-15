@@ -2594,8 +2594,13 @@ fn lifetime_policy_discards_expired_roots_and_never_adopts_unaged_persisted_root
     let mut a = d.a;
     a.lifetimes = KeyLifetimes::new(0, 100);
     assert!(a.can_resume("b"));
+    // the diagnostic says the same without changing anything: a root now, none once its time is over
+    assert!(a.peer_lifecycle("b", 0).expect("peer").has_root);
+    assert!(!a.peer_lifecycle("b", u64::MAX).expect("peer").has_root);
+    assert!(a.can_resume("b"), "asking did not expire it");
     assert!(a.seal_at("b", b"still live", 100).sealed);
     assert!(!a.can_resume("b"));
+    assert!(!a.peer_lifecycle("b", 0).expect("peer").has_root);
 }
 
 #[test]

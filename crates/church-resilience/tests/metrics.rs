@@ -2,9 +2,10 @@
 #![cfg(feature = "tokio")]
 
 use church_resilience::{
-    Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Metrics, Policy, PolicyExt,
-    RateLimiter, RateLimiterConfig, RecordingMetrics, Rejected, TimeLimiter, report_bulkhead,
-    report_circuit_breaker, report_rate_limiter, report_time_limiter, system_clock,
+    Bulkhead, BulkheadConfig, Cache, CacheConfig, CircuitBreaker, CircuitBreakerConfig,
+    ManualClock, Metrics, Policy, PolicyExt, RateLimiter, RateLimiterConfig, RecordingMetrics,
+    Rejected, TimeLimiter, report_bulkhead, report_cache, report_circuit_breaker,
+    report_rate_limiter, report_time_limiter, system_clock,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,6 +189,52 @@ async fn the_statistics_of_each_pattern_are_written_as_gauges_when_asked() {
     assert_eq!(
         m.gauge_value("church_bulkhead_calls_total", &[("bulkhead", "nobody")]),
         None
+    );
+}
+
+#[tokio::test]
+async fn a_cache_reports_its_hits_misses_and_size_and_a_half_open_breaker_is_one() {
+    let m = RecordingMetrics::new();
+    let cache: Cache<u32, &str> = Cache::new(
+        CacheConfig {
+            max_size: 2,
+            ..CacheConfig::default()
+        },
+        system_clock(),
+    );
+    cache.put(1, "one");
+    cache.put(2, "two");
+    cache.put(3, "three");
+    assert_eq!(cache.get(&3), Some("three"));
+    assert_eq!(cache.get(&9), None);
+    report_cache(&m, "names", &cache);
+    let c = [("cache", "names")];
+    assert_eq!(m.gauge_value("church_cache_hits_total", &c), Some(1.0));
+    assert_eq!(m.gauge_value("church_cache_misses_total", &c), Some(1.0));
+    assert_eq!(m.gauge_value("church_cache_evictions_total", &c), Some(1.0));
+    assert_eq!(m.gauge_value("church_cache_size", &c), Some(2.0));
+    assert_eq!(m.gauge_value("church_cache_hit_rate", &c), Some(0.5));
+
+    // a breaker on trial is 1, between closed and open
+    let clock = ManualClock::new();
+    let breaker = CircuitBreaker::new(
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            reset_timeout: ms(100),
+            half_open_success_threshold: 2,
+            half_open_max_calls: 3,
+        },
+        Arc::new(clock.clone()),
+    );
+    let _: Result<u32, Rejected<String>> = breaker
+        .execute(|| async { Err(Rejected::Failed("x".into())) })
+        .await;
+    clock.advance_ms(100);
+    let _: Result<u32, Rejected<String>> = breaker.execute(|| async { Ok(1) }).await;
+    report_circuit_breaker(&m, "trial", &breaker);
+    assert_eq!(
+        m.gauge_value("church_circuit_breaker_state", &[("breaker", "trial")]),
+        Some(1.0)
     );
 }
 
