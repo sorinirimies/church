@@ -108,7 +108,7 @@ fn resumed_link(
     Some(link)
 }
 
-fn remember(peer: &mut Peer, root: [u8; 32]) {
+pub(crate) fn remember(peer: &mut Peer, root: [u8; 32]) {
     if let Some(i) = peer.roots.iter().position(|r| *r == root) {
         peer.roots.remove(i).zeroize();
     }

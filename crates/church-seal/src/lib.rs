@@ -1340,7 +1340,8 @@ impl Channel {
     }
 
     /// Talk to `peer`, which must hold the secret half of `public`. Calling it again for a peer replaces what was trusted and makes the pair agree on
-    /// new keys. Returns whether `public` is usable: a malformed one, or this peer's own name, is refused.
+    /// new keys. Returns whether `public` is usable: a malformed one, this peer's own name, or a name longer than 65 535 bytes (the saved state writes a name's
+    /// length in two bytes) is refused.
     pub fn trust(&mut self, peer: &str, public: &PublicIdentity) -> bool {
         self.trust_with_psk(peer, public, [0; 32])
     }
@@ -1349,7 +1350,7 @@ impl Channel {
     /// make and into the tags on their hellos: someone who breaks X25519 can then not even forge a hello. Without it that is the one thing such an
     /// attacker can do (make a peer do a handshake for nothing).
     pub fn trust_with_psk(&mut self, peer: &str, public: &PublicIdentity, psk: [u8; 32]) -> bool {
-        if peer == self.me {
+        if peer == self.me || u16::try_from(peer.len()).is_err() {
             return false;
         }
         let shared = self.identity.x.diffie_hellman(&PublicKey::from(public.x));

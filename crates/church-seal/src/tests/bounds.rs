@@ -9,6 +9,34 @@ fn the_exposed_preset_limits_the_jump_a_single_frame_may_make() {
 }
 
 #[test]
+fn a_peer_name_that_the_saved_state_could_not_hold_whole_is_refused() {
+    let mut a = channel("a");
+    let b = Identity::generate().public();
+    let longest = "n".repeat(usize::from(u16::MAX));
+    assert!(a.trust(&longest, &b), "the longest name that fits");
+    // one byte more: the state would save it cut, and after a restart the hello numbers seen from it would belong to no one
+    assert!(!a.trust(&(longest.clone() + "n"), &b));
+    assert!(!a.trusts(&(longest.clone() + "n")));
+    let saved = a.export_state();
+    let mut again = channel("a");
+    assert!(again.import_state(&saved).is_ok());
+}
+
+#[test]
+fn the_roots_kept_for_a_peer_are_the_newest_four_and_one_seen_again_moves_to_the_front() {
+    let (mut a, _b) = pair();
+    let peer = a.peers.get_mut("b").expect("b");
+    peer.roots.clear();
+    for n in 1..=5u8 {
+        resume::remember(peer, [n; 32]);
+    }
+    // the oldest is dropped, the newest is first
+    assert_eq!(peer.roots, vec![[5; 32], [4; 32], [3; 32], [2; 32]]);
+    resume::remember(peer, [3; 32]);
+    assert_eq!(peer.roots, vec![[3; 32], [5; 32], [4; 32], [2; 32]]);
+}
+
+#[test]
 fn every_kind_of_message_not_sealed_is_counted_once() {
     // a clockless seal while key lifetimes are configured
     let (mut a, _b) = pair();
