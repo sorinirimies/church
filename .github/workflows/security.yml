@@ -102,6 +102,9 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --locked
       - name: Switch each safeguard off, in turn; a test must fail every time

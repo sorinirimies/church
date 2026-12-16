@@ -132,11 +132,16 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Install Nushell
+        run: |
+          V=0.116.1
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/nu.tgz https://github.com/nushell/nushell/releases/download/$V/nu-$V-x86_64-unknown-linux-gnu.tar.gz && tar -xzf /tmp/nu.tgz -C /tmp
+          sudo install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu /usr/local/bin/nu || { mkdir -p $HOME/.cargo/bin; install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu $HOME/.cargo/bin/nu; }
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --locked
       - name: Switch each safeguard off, in turn; a test must fail every time
         # the claim "every safeguard has a test that fails with it switched off" is checked here on every night, not once by hand
-        run: cargo mutants -p ${{ matrix.crate }} --in-place --no-shuffle
+        run: nu scripts/ci/mutants.nu ${{ matrix.crate }}
       - name: Survivors
         if: failure()
         run: cat mutants.out/missed.txt || true

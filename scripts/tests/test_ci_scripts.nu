@@ -14,15 +14,24 @@ use ../ci/gitea_release.nu [release_payload]
 use ../ci/auto_merge.nu [decide checks_green sweep_action]
 use ../ci/actions_update.nu [uses major_of bump PINNED]
 
-use ../ci/mutants.nu [passes mutants_args]
+use ../ci/mutants.nu [passes mutants_args missed_count]
 use ../ci/no_std.nu [TARGETS NO_ATOMICS CRATES build_args]
 use ../ci/integration_coverage.nu [uncovered appearances]
 use ../project.nu [PUBLISH]
 
 def "test mutants: survivors and errors fail the night, timeouts do not" [] {
-    assert (passes 0)
-    assert (passes 3) "a mutant that hangs the tests is caught"
-    for code in [1 2 4 70] { assert (not (passes $code)) $"exit ($code)" }
+    assert (passes 0 0)
+    assert (passes 3 0) "a mutant that hangs the tests is caught"
+    # exit 3 hides exit 2: with a timeout and a survivor cargo-mutants says 3
+    assert (not (passes 3 1)) "a survivor behind a timeout"
+    assert (not (passes 0 1))
+    # 4 is a baseline that fails: no mutant was tried
+    for code in [1 2 4 70] { assert (not (passes $code 0)) $"exit ($code)" }
+    let dir = (mktemp -d)
+    assert equal (missed_count ($dir | path join "none.txt")) 0
+    "a.rs:1:1: replace x\n\nb.rs:2:2: replace y\n" | save ($dir | path join "missed.txt")
+    assert equal (missed_count ($dir | path join "missed.txt")) 2
+    rm -rf $dir
     assert equal (mutants_args church-stm) [mutants -p church-stm --in-place --no-shuffle]
 }
 
