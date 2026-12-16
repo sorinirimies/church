@@ -218,7 +218,7 @@ impl Channel {
         peer.add_link(link);
         let ack = [&[RESUME_ACK][..], &rid(&root), &n.to_le_bytes(), &nonces].concat();
         let tag = tag(key.as_slice(), &[&ack, &names(&self.me, from)]);
-        self.index();
+        self.index(from);
         Some(Opened {
             reply: vec![[ack.as_slice(), &tag].concat()],
             ..Opened::default()
@@ -262,7 +262,7 @@ impl Channel {
         peer.resume_tries = 0;
         let confirmation = confirm(&link);
         peer.add_link(link);
-        self.index();
+        self.index(from);
         Some(Opened {
             reply: vec![confirmation],
             ..Opened::default()

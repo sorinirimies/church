@@ -1393,7 +1393,7 @@ impl Channel {
         {
             p.hello_seen = Some(n);
         }
-        self.index();
+        self.index(peer);
         true
     }
 
@@ -1401,7 +1401,7 @@ impl Channel {
     pub fn distrust(&mut self, peer: &str) -> bool {
         self.pending_roots.remove(peer);
         let was = self.peers.remove(peer).is_some();
-        self.index();
+        self.index(peer);
         was
     }
 
@@ -1466,7 +1466,7 @@ impl Channel {
         p.roots.clear();
         p.roots_since = None;
         p.resume_pending = None;
-        self.index();
+        self.index(peer);
         true
     }
 
@@ -1507,13 +1507,15 @@ impl Channel {
         self.not_sent
     }
 
-    /// Build the index from keys to peers again (after keys came or went: rare).
-    fn index(&mut self) {
-        self.by_key = self
-            .peers
-            .iter()
-            .flat_map(|(name, p)| p.links.iter().map(move |l| (l.kid, name.clone())))
-            .collect();
+    /// Bring the index from keys to peers up to date for `peer`, whose keys came or went. Only that peer's entries are touched: with many peers, building
+    /// the whole index again on every handshake (and on every `trust`) was work that grew with their number each time.
+    fn index(&mut self, peer: &str) {
+        self.by_key.retain(|_, name| name != peer);
+        if let Some(p) = self.peers.get(peer) {
+            for link in &p.links {
+                self.by_key.insert(link.kid, peer.into());
+            }
+        }
     }
 
     /// Set age limits on a fresh channel before attaching a store or trusting peers.
@@ -1560,7 +1562,7 @@ impl Channel {
         if let Some(mine) = Mine::new(&p.public, &mut self.rng) {
             p.mine = mine;
         }
-        self.index();
+        self.index(peer);
     }
 
     /// [`seal`](Self::seal), noting at `now_ms` that something was sent: the silence of a peer that never answers is counted from the first message sealed after it
@@ -1914,7 +1916,7 @@ impl Channel {
             peer.repeat_answered_at = Some(now_ms);
             issue_hello(&mut self.hello_n, &self.me, from, peer)
         };
-        self.index();
+        self.index(from);
         Some(reply)
     }
 
@@ -2028,7 +2030,7 @@ impl Channel {
                         .into_iter()
                         .collect();
                 }
-                self.index();
+                self.index(from);
                 return out;
             }
         };
@@ -2092,7 +2094,7 @@ impl Channel {
             if let Some(mine) = Mine::new(&peer.public.clone(), &mut self.rng) {
                 peer.mine = mine;
             }
-            self.index();
+            self.index(from);
         }
         Opened {
             message: Some(message),

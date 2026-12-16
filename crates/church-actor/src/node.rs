@@ -964,7 +964,7 @@ impl<T: Transport> Node<T> {
                 Delivery::Delivered
             }));
         }
-        atomically_blocking(|tx| self.inner.routes.get(tx, &actor.to_string()))
+        atomically_blocking(|tx| self.inner.routes.get(tx, actor))
     }
 }
 

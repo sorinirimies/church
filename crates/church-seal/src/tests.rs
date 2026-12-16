@@ -722,9 +722,21 @@ fn the_sender_of_a_frame_is_read_from_the_frame_itself() {
     for junk in [&unknown[..], &[][..], &[DATA, 1][..], &[9; 40][..]] {
         assert_eq!(b.identify(junk), None);
     }
+    // one peer's keys going leaves the other's where they were, whichever goes
+    let from_c = c.seal("b", b"z").frames.remove(0);
+    assert!(b.expire("c"));
+    assert_eq!(
+        (b.identify(&from_a), b.identify(&from_c)),
+        (Some("a"), None)
+    );
     // a peer no longer trusted is no longer found
     assert!(b.distrust("a"));
     assert_eq!(b.identify(&from_a), None);
+    // and keys that come back are found again
+    let hello_c = c.rekey("b");
+    carry(&mut c, "c", &mut b, "b", hello_c);
+    let again = c.seal("b", b"w").frames.remove(0);
+    assert_eq!(b.identify(&again), Some("c"));
 }
 
 #[test]

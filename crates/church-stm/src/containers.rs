@@ -6,6 +6,7 @@ use crate::map::{HashMap, HashSet, RandomState};
 use crate::{Abort, Stm, TVar, Tx, check};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use core::hash::{BuildHasher, Hash};
 
 /// A variable that holds a value or is empty: a mailbox for one item. `take` waits for a value, `put` waits for the box to be empty.
@@ -590,14 +591,22 @@ where
     S: BuildHasher + Send + Sync + 'static,
 {
     /// The bucket of `key` in `table`.
-    fn pick<'t>(&self, table: &'t Table<K, V>, key: &K) -> &'t TVar<Index<K, V>> {
+    fn pick<'t, Q>(&self, table: &'t Table<K, V>, key: &Q) -> &'t TVar<Index<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let h = self.hasher.hash_one(key);
         let n = table.len() as u64;
         &table[usize::try_from(h % n).unwrap_or(0)]
     }
 
     /// The variable of `key`, if the key is present.
-    fn var(&self, tx: &mut Tx, key: &K) -> Stm<Option<TVar<V>>> {
+    fn var<Q>(&self, tx: &mut Tx, key: &Q) -> Stm<Option<TVar<V>>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let table = tx.read(&self.table)?;
         Ok(tx.read(self.pick(&table, key))?.get(key).cloned())
     }
@@ -630,12 +639,17 @@ where
         Ok(())
     }
 
-    /// The value for `key`.
+    /// The value for `key`. As with the standard maps, the key may be given in any borrowed form of `K` (a `&str` for a map of `String`s): no key is
+    /// built to look one up.
     ///
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn get(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
+    pub fn get<Q>(&self, tx: &mut Tx, key: &Q) -> Stm<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         match self.var(tx, key)? {
             Some(var) => tx.read(&var).map(Some),
             None => Ok(None),
@@ -647,7 +661,11 @@ where
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn contains_key(&self, tx: &mut Tx, key: &K) -> Stm<bool> {
+    pub fn contains_key<Q>(&self, tx: &mut Tx, key: &Q) -> Stm<bool>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let table = tx.read(&self.table)?;
         Ok(tx.read(self.pick(&table, key))?.contains_key(key))
     }
@@ -682,7 +700,11 @@ where
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn remove(&self, tx: &mut Tx, key: &K) -> Stm<Option<V>> {
+    pub fn remove<Q>(&self, tx: &mut Tx, key: &Q) -> Stm<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let table = tx.read(&self.table)?;
         let bucket = self.pick(&table, key);
         let index = tx.read(bucket)?;
@@ -701,7 +723,11 @@ where
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn update(&self, tx: &mut Tx, key: &K, f: impl FnOnce(V) -> V) -> Stm<Option<V>> {
+    pub fn update<Q>(&self, tx: &mut Tx, key: &Q, f: impl FnOnce(V) -> V) -> Stm<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         match self.var(tx, key)? {
             Some(var) => tx.modify(&var, f).map(Some),
             None => Ok(None),
@@ -713,7 +739,11 @@ where
     /// # Errors
     ///
     /// A retry while the key is absent.
-    pub fn wait_for(&self, tx: &mut Tx, key: &K) -> Stm<V> {
+    pub fn wait_for<Q>(&self, tx: &mut Tx, key: &Q) -> Stm<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.get(tx, key)?.ok_or_else(Abort::retry)
     }
 
@@ -876,7 +906,11 @@ where
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn remove(&self, tx: &mut Tx, item: &T) -> Stm<bool> {
+    pub fn remove<Q>(&self, tx: &mut Tx, item: &Q) -> Stm<bool>
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         Ok(self.map.remove(tx, item)?.is_some())
     }
 
@@ -885,7 +919,11 @@ where
     /// # Errors
     ///
     /// An [`Abort`] to pass on with `?`.
-    pub fn contains(&self, tx: &mut Tx, item: &T) -> Stm<bool> {
+    pub fn contains<Q>(&self, tx: &mut Tx, item: &Q) -> Stm<bool>
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.map.contains_key(tx, item)
     }
 

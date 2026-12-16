@@ -159,22 +159,16 @@ fn a_map_inserts_replaces_updates_and_removes() {
         Some(1)
     );
     assert_eq!(
-        atomically_blocking(|tx| m.update(tx, &"a".into(), |v| v * 10)),
+        atomically_blocking(|tx| m.update(tx, "a", |v| v * 10)),
         Some(20)
     );
-    assert_eq!(
-        atomically_blocking(|tx| m.update(tx, &"zz".into(), |v| v)),
-        None
-    );
-    assert!(atomically_blocking(|tx| m.contains_key(tx, &"a".into())));
-    assert_eq!(atomically_blocking(|tx| m.get(tx, &"a".into())), Some(20));
+    assert_eq!(atomically_blocking(|tx| m.update(tx, "zz", |v| v)), None);
+    assert!(atomically_blocking(|tx| m.contains_key(tx, "a")));
+    assert_eq!(atomically_blocking(|tx| m.get(tx, "a")), Some(20));
     assert_eq!(atomically_blocking(|tx| m.len(tx)), 1);
-    assert_eq!(
-        atomically_blocking(|tx| m.remove(tx, &"a".into())),
-        Some(20)
-    );
+    assert_eq!(atomically_blocking(|tx| m.remove(tx, "a")), Some(20));
     assert!(atomically_blocking(|tx| m.is_empty(tx)));
-    assert_eq!(atomically_blocking(|tx| m.remove(tx, &"a".into())), None);
+    assert_eq!(atomically_blocking(|tx| m.remove(tx, "a")), None);
 }
 
 #[test]
@@ -435,4 +429,24 @@ fn a_map_of_keys_that_all_collide_does_not_double_forever() {
     }
     assert_eq!(atomically_blocking(|tx| m.len(tx)), 200);
     assert_eq!(atomically_blocking(|tx| m.get(tx, &Same(77))), Some(77));
+}
+
+#[test]
+fn a_map_and_a_set_of_strings_are_asked_with_a_str_and_no_key_is_built() {
+    let m: TMap<String, u32> = TMap::new();
+    let s: TSet<String> = TSet::new();
+    atomically_blocking(|tx| {
+        m.insert(tx, "k".to_string(), 1)?;
+        s.insert(tx, "k".to_string())
+    });
+    let key: &str = "k";
+    assert_eq!(atomically_blocking(|tx| m.wait_for(tx, key)), 1);
+    // an owned key still works as before
+    assert_eq!(
+        atomically_blocking(|tx| m.get(tx, &"k".to_string())),
+        Some(1)
+    );
+    assert!(atomically_blocking(|tx| s.contains(tx, key)));
+    assert!(atomically_blocking(|tx| s.remove(tx, key)));
+    assert!(!atomically_blocking(|tx| s.contains(tx, key)));
 }
