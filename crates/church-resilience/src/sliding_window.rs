@@ -8,8 +8,9 @@ use crate::breaker_core::{Machine, Recorded, Recovery, Rule};
 use crate::circuit_breaker::CircuitState;
 use crate::clock::SharedClock;
 use crate::policy::{Policy, Rejected};
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::time::Duration;
 
@@ -84,29 +85,63 @@ struct FailureRate {
     threshold: f64,
 }
 
-/// The calls in a window, how many failed, and that as a fraction (0 for an empty window).
-fn failure_rate(outcomes: &VecDeque<bool>) -> (usize, usize, f64) {
-    let failed = outcomes.iter().filter(|ok| !**ok).count();
-    let n = outcomes.len();
-    let rate = if n == 0 {
-        0.0
-    } else {
-        failed as f64 / n as f64
-    };
-    (n, failed, rate)
+/// The outcomes of the most recent calls made while closed: one bit a call (set for a failure) in a ring, and how many are set. The breaker's state lives
+/// in a transactional variable, which copies it on every call: a window of 100 calls is two words to copy, and the failures are counted as they come and
+/// go instead of over the whole window each time.
+#[derive(Debug, Clone, Default)]
+struct Window {
+    bits: Vec<u64>,
+    /// Where the oldest outcome is.
+    head: usize,
+    calls: usize,
+    failed: usize,
+}
+
+impl Window {
+    fn failed_at(&self, at: usize) -> bool {
+        self.bits[at / 64] >> (at % 64) & 1 == 1
+    }
+
+    /// Add an outcome, pushing the oldest out once `size` are held.
+    fn push(&mut self, size: usize, ok: bool) {
+        if self.bits.is_empty() {
+            self.bits = vec![0; size.div_ceil(64)];
+        }
+        let at = if self.calls == size {
+            // full: the oldest gives its place to the newest
+            let at = self.head;
+            self.failed -= usize::from(self.failed_at(at));
+            self.head = (self.head + 1) % size;
+            at
+        } else {
+            self.calls += 1;
+            (self.head + self.calls - 1) % size
+        };
+        let bit = 1 << (at % 64);
+        if ok {
+            self.bits[at / 64] &= !bit;
+        } else {
+            self.bits[at / 64] |= bit;
+            self.failed += 1;
+        }
+    }
+
+    /// `failed / calls`, or 0 for an empty window.
+    fn rate(&self) -> f64 {
+        if self.calls == 0 {
+            0.0
+        } else {
+            self.failed as f64 / self.calls as f64
+        }
+    }
 }
 
 impl Rule for FailureRate {
-    /// The outcomes of the most recent calls made while closed; `true` is a success.
-    type Counts = VecDeque<bool>;
+    type Counts = Window;
 
-    fn record(&self, outcomes: &mut VecDeque<bool>, ok: bool) -> Recorded {
-        outcomes.push_back(ok);
-        while outcomes.len() > self.window_size {
-            outcomes.pop_front();
-        }
-        let (calls, _, rate) = failure_rate(outcomes);
-        if calls >= self.minimum_calls && rate >= self.threshold {
+    fn record(&self, window: &mut Window, ok: bool) -> Recorded {
+        window.push(self.window_size, ok);
+        if window.calls >= self.minimum_calls && window.rate() >= self.threshold {
             Recorded::Open
         } else {
             Recorded::Counted
@@ -170,13 +205,12 @@ impl SlidingWindowCircuitBreaker {
     /// The window and its failure rate.
     #[must_use]
     pub fn statistics(&self) -> SlidingWindowStatistics {
-        let (state, outcomes) = self.machine.snapshot();
-        let (calls, failed, rate) = failure_rate(&outcomes);
+        let (state, window) = self.machine.snapshot();
         SlidingWindowStatistics {
             state,
-            calls_in_window: calls,
-            failures_in_window: failed,
-            failure_rate: rate,
+            calls_in_window: window.calls,
+            failures_in_window: window.failed,
+            failure_rate: window.rate(),
         }
     }
 

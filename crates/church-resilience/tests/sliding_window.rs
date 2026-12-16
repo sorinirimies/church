@@ -386,3 +386,44 @@ async fn a_trial_that_is_dropped_frees_its_slot_without_counting() {
     assert_eq!(ok(&b).await, Ok(1), "the slot was given back");
     assert_eq!(b.state(), CircuitState::Closed);
 }
+
+#[tokio::test]
+async fn the_window_counts_as_a_plain_list_of_the_last_outcomes_would_at_every_size() {
+    // sizes round the edges of a word of bits, and outcomes from a small generator; the model is the list itself
+    for size in [1usize, 2, 7, 63, 64, 65, 100, 130] {
+        let (b, _) = window(size, size, 1.0, 1, 1);
+        let mut model = std::collections::VecDeque::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ size as u64;
+        for _ in 0..(size * 5 + 3) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // mostly successes, so a full window of failures (which opens it) stays rare but does happen at small sizes
+            let good = !x.is_multiple_of(4);
+            let _ = if good { ok(&b).await } else { fail(&b).await };
+            model.push_back(good);
+            if model.len() > size {
+                model.pop_front();
+            }
+            if b.state() != CircuitState::Closed {
+                // opened: every call in the window had failed. Closing it again forgets the window.
+                assert!(model.len() == size && model.iter().all(|good| !good));
+                b.reset();
+                model.clear();
+            }
+            let s = b.statistics();
+            let failed = model.iter().filter(|good| !**good).count();
+            assert_eq!(
+                (s.calls_in_window, s.failures_in_window),
+                (model.len(), failed),
+                "size {size}"
+            );
+            let rate = if model.is_empty() {
+                0.0
+            } else {
+                failed as f64 / model.len() as f64
+            };
+            assert!((s.failure_rate - rate).abs() < 1e-12);
+        }
+    }
+}

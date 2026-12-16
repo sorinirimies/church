@@ -267,14 +267,15 @@ where
         let now = self.clock.now_ms();
         let mut events = Vec::new();
         let found = {
-            let mut s = lock(&self.inner);
-            let verdict = s.entries.get(key).map(|e| self.expired(e, now));
-            match verdict {
+            let mut guard = lock(&self.inner);
+            // the fields apart, so the entry is looked up once and the counters beside it can still be written
+            let s = &mut *guard;
+            match s.entries.get_mut(key) {
                 None => {
                     s.misses += 1;
                     None
                 }
-                Some(true) => {
+                Some(e) if self.expired(e, now) => {
                     if let Some(e) = s.take(key) {
                         s.evictions += 1;
                         events.push(Event::Evict(key.clone(), e.value, EvictionReason::Expired));
@@ -282,30 +283,22 @@ where
                     s.misses += 1;
                     None
                 }
-                Some(false) => {
+                Some(e) => {
                     s.hits += 1;
                     s.tick += 1;
-                    let tick = s.tick;
-                    let strategy = self.config.eviction;
-                    let (old_rank, new_rank, value) = {
-                        let e = s.entries.get_mut(key)?;
-                        let old = e.rank;
-                        e.count += 1;
-                        if strategy != EvictionStrategy::Fifo {
-                            e.rank = match strategy {
-                                EvictionStrategy::Lfu => (e.count, tick),
-                                _ => (0, tick),
-                            };
-                        }
-                        (old, e.rank, e.value.clone())
-                    };
-                    if old_rank != new_rank {
-                        let k = s.index.remove(&old_rank);
-                        if let Some(k) = k {
-                            s.index.insert(new_rank, k);
-                        }
+                    let old_rank = e.rank;
+                    e.count += 1;
+                    match self.config.eviction {
+                        EvictionStrategy::Fifo => {}
+                        EvictionStrategy::Lfu => e.rank = (e.count, s.tick),
+                        EvictionStrategy::Lru => e.rank = (0, s.tick),
                     }
-                    Some(value)
+                    if old_rank != e.rank
+                        && let Some(k) = s.index.remove(&old_rank)
+                    {
+                        s.index.insert(e.rank, k);
+                    }
+                    Some(e.value.clone())
                 }
             }
         };
