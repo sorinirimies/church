@@ -99,7 +99,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -1072,6 +1072,7 @@ impl CryptoRng for Rng {}
 
 /// What [`Channel::seal`] made.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[must_use = "the frames must be sent, and `sealed` says whether the message is among them"]
 pub struct Sealing {
     /// What to send to the peer, in this order.
     pub frames: Vec<Vec<u8>>,
@@ -1695,20 +1696,32 @@ impl Channel {
             };
         }
         let (n, mut key) = link.send.step();
-        let header = [&[DATA][..], &link.kid, &n.to_le_bytes()].concat();
-        let header_tag = tag(&link.send_header, &[&header]);
-        let sealed = ChaCha20Poly1305::new(&key.into()).encrypt(
+        // the frame is built once, in the buffer it leaves in: header, header tag, then the message sealed where it lies with its tag after it
+        let mut frame = Vec::with_capacity(HEADER + TAG + message.len() + 16);
+        frame.push(DATA);
+        frame.extend_from_slice(&link.kid);
+        frame.extend_from_slice(&n.to_le_bytes());
+        let header_tag = tag(&link.send_header, &[&frame]);
+        frame.extend_from_slice(&header_tag);
+        frame.extend_from_slice(message);
+        let (head, body) = frame.split_at_mut(HEADER + TAG);
+        let sealed = ChaCha20Poly1305::new(&key.into()).encrypt_in_place_detached(
             &Nonce::default(),
-            Payload {
-                msg: message,
-                aad: &header,
-            },
+            &head[..HEADER],
+            body,
         );
         key.zeroize();
-        let frames = sealed
-            .into_iter()
-            .map(|body| [header.as_slice(), &header_tag, &body].concat())
-            .collect::<Vec<_>>();
+        let frames = match sealed {
+            Ok(body_tag) => {
+                frame.extend_from_slice(&body_tag);
+                vec![frame]
+            }
+            Err(_) => {
+                // what was not sealed must not be left lying in memory as it was
+                frame.zeroize();
+                Vec::new()
+            }
+        };
         Sealing {
             sealed: !frames.is_empty(),
             frames,
