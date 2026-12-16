@@ -2,7 +2,7 @@
 #![cfg(feature = "tokio")]
 
 use church_resilience::{
-    AdaptiveLimiter, AdaptiveLimiterConfig, Clock, ManualClock, Policy, PolicyExt, RateLimiter,
+    AdaptiveLimiter, AdaptiveLimiterConfig, ManualClock, Policy, PolicyExt, RateLimiter,
     RateLimiterConfig, Rejected, Retry, RetryBudget, RetryBudgetConfig, RetryConfig,
 };
 use std::sync::Arc;
@@ -130,18 +130,12 @@ fn a_tiny_rate_saturates_the_requested_wait() {
 #[tokio::test(start_paused = true)]
 async fn a_waiting_limiter_makes_the_call_wait_for_a_token() {
     // the clock follows tokio's paused time so the wait and the refill agree
-    struct TokioClock(tokio::time::Instant);
-    impl Clock for TokioClock {
-        fn now_ms(&self) -> u64 {
-            u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
-        }
-    }
     let rl = RateLimiter::waiting(
         RateLimiterConfig {
             per_second: 10.0,
             burst: 1,
         },
-        Arc::new(TokioClock(tokio::time::Instant::now())),
+        church_resilience::tokio_clock(),
     );
     let start = tokio::time::Instant::now();
     for _ in 0..4 {
@@ -432,18 +426,12 @@ async fn a_config_describes_a_capped_exponential_schedule_and_jitter_stays_in_it
 
 #[tokio::test(start_paused = true)]
 async fn a_call_that_waits_for_its_token_is_one_request_and_never_a_refusal() {
-    struct TokioClock(tokio::time::Instant);
-    impl Clock for TokioClock {
-        fn now_ms(&self) -> u64 {
-            u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
-        }
-    }
     let rl = RateLimiter::waiting(
         RateLimiterConfig {
             per_second: 10.0,
             burst: 1,
         },
-        Arc::new(TokioClock(tokio::time::Instant::now())),
+        church_resilience::tokio_clock(),
     );
     for _ in 0..4 {
         let r: Out<u32> = rl.execute(|| async { Ok(1) }).await;
@@ -452,4 +440,17 @@ async fn a_call_that_waits_for_its_token_is_one_request_and_never_a_refusal() {
     // three of the four waited (and asked again after the wait): still four requests, four accepted, none refused
     let s = rl.statistics();
     assert_eq!((s.total, s.accepted, s.rejected), (4, 4, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tokio_clock_moves_with_tokios_time_and_not_with_the_wall() {
+    use church_resilience::{Clock, TokioClock, tokio_clock};
+    let (clock, shared) = (TokioClock::default(), tokio_clock());
+    assert_eq!((clock.now_ms(), shared.now_ms()), (0, 0));
+    tokio::time::advance(Duration::from_millis(1_500)).await;
+    assert_eq!((clock.now_ms(), shared.now_ms()), (1_500, 1_500));
+    // a copy reads the same clock, and one made later starts at zero
+    let copy = clock;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((copy.now_ms(), TokioClock::new().now_ms()), (2_000, 0));
 }

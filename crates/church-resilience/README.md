@@ -144,7 +144,7 @@ stream ends).
 Retry and repeat use [`church-schedule`](../church-schedule) (`Retry::with_schedule`, jitter on by default).
 
 Only the operation's own failures (and timeouts) count against a breaker, a limiter or a retry; a refusal from another policy in the chain does not (a full bulkhead is not the
-service failing). Time is a `Clock`, so tests move it by hand (`ManualClock`) instead of sleeping. A call dropped mid-way gives back its slot, trial or permit.
+service failing). Time is a `Clock`, so tests move it by hand (`ManualClock`) instead of sleeping; under tokio's paused time use `tokio_clock()`, which moves with tokio's timers (the system clock does not). A call dropped mid-way gives back its slot, trial or permit.
 
 Edges that are decided, and tested:
 

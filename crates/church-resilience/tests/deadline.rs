@@ -14,16 +14,8 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-struct Tokio(Instant);
-
-impl Clock for Tokio {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
 fn clock() -> SharedClock {
-    Arc::new(Tokio(Instant::now()))
+    church_resilience::tokio_clock()
 }
 
 #[tokio::test(start_paused = true)]

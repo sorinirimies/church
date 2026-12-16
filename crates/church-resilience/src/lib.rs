@@ -58,6 +58,8 @@ pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, St
 pub use clock::{Clock, ManualClock, SharedClock, system_clock};
 #[cfg(feature = "std")]
 pub use clock::{EpochClock, SystemClock, epoch_clock};
+#[cfg(feature = "tokio")]
+pub use clock::{TokioClock, tokio_clock};
 #[cfg(feature = "config")]
 pub use config::{
     AdaptiveLimiterSettings, BulkheadSettings, CircuitBreakerSettings, ConfigError, HedgeSettings,

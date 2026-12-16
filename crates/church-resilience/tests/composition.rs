@@ -292,18 +292,12 @@ async fn a_sliding_window_never_lets_more_through_than_its_limit_wherever_the_wi
     assert_eq!(SlidingWindowRateConfig::default().max_requests, 100);
 
     // the waiting kind sleeps until there is a place; nonsense settings are made usable
-    struct TokioClock(tokio::time::Instant);
-    impl church_resilience::Clock for TokioClock {
-        fn now_ms(&self) -> u64 {
-            u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
-        }
-    }
     let patient = SlidingWindowRateLimiter::waiting(
         SlidingWindowRateConfig {
             max_requests: 0,
             window: Duration::from_millis(100),
         },
-        Arc::new(TokioClock(tokio::time::Instant::now())),
+        church_resilience::tokio_clock(),
     );
     let start = tokio::time::Instant::now();
     for _ in 0..3 {

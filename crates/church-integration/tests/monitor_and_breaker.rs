@@ -6,7 +6,6 @@ use church_actor::{
     Actor, Codec, CodecError, Context, FnCodec, MemoryNetwork, MonitorConfig, Node, NodeConfig,
     NodeId, PeerState, RemoteAskError, Reply, spawn,
 };
-use church_clock::Clock;
 use church_resilience::{CircuitBreaker, CircuitBreakerConfig, CircuitState, Policy, Rejected};
 use church_schedule::Schedule;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,16 +35,6 @@ impl Actor for Echo {
     async fn handle(&mut self, (n, reply): Self::Message, _: &Context<Self::Message>) {
         self.0.fetch_add(1, Ordering::SeqCst);
         reply.send(n);
-    }
-}
-
-/// The one clock of the test: tokio's (paused) time since the test began. `system_clock()` is the wall clock and would never move under paused time, so a
-/// breaker built on it would never reach its reset time; the node, the monitor and the breaker all read this one instead.
-struct TokioClock(Instant);
-
-impl Clock for TokioClock {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -125,7 +114,8 @@ async fn traffic_and_probes_agree_a_node_is_gone_and_recover_each_on_its_own_ter
             half_open_success_threshold: 1,
             half_open_max_calls: 1,
         },
-        Arc::new(TokioClock(Instant::now())),
+        // tokio's (paused) time: `system_clock()` would never move under it, and the breaker would never reach its reset time
+        church_resilience::tokio_clock(),
     ));
     let mut monitor = coord.monitor(
         &b,

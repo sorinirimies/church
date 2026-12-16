@@ -74,6 +74,43 @@ impl Clock for ManualClock {
 /// A shared clock handle.
 pub type SharedClock = Arc<dyn Clock>;
 
+/// Milliseconds on **tokio's** clock since this was made. It stops and jumps with tokio's time (`start_paused`, `tokio::time::advance`), which the
+/// system clock does not: a breaker, limiter or cache on [`system_clock`] never reaches its timeout in a test whose time is paused, while its timers
+/// (which are tokio's) fire at once. With this clock the two agree.
+#[cfg(feature = "tokio")]
+#[derive(Debug, Clone, Copy)]
+pub struct TokioClock(tokio::time::Instant);
+
+#[cfg(feature = "tokio")]
+impl TokioClock {
+    /// A clock that reads 0 now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Default for TokioClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Clock for TokioClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// A [`TokioClock`] started now, ready to share.
+#[cfg(feature = "tokio")]
+#[must_use]
+pub fn tokio_clock() -> SharedClock {
+    Arc::new(TokioClock::new())
+}
+
 /// The real clock, ready to share.
 #[cfg(feature = "std")]
 #[must_use]
