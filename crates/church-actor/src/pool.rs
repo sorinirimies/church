@@ -70,13 +70,11 @@ impl<M: Send + 'static> Pool<M> {
         self.members.iter().filter(|m| !m.is_closed()).count()
     }
 
-    /// The members in the order to try for this message: the one chosen first, then the others in turn.
-    fn order(&self) -> Vec<usize> {
+    /// The members in the order to try for this message: the one chosen first, then the others in turn. Nothing is allocated: this runs for every message.
+    fn order(&self) -> impl Iterator<Item = usize> + use<M> {
         let n = self.members.len();
-        if n == 0 {
-            return Vec::new();
-        }
         let start = match self.pick {
+            _ if n == 0 => 0,
             Pick::RoundRobin => self.next.fetch_add(1, Ordering::Relaxed) % n,
             Pick::LeastLoaded => {
                 // the least loaded of the live ones; ties go to the one after the last used, so equal loads still take turns
@@ -88,7 +86,7 @@ impl<M: Send + 'static> Pool<M> {
                     .unwrap_or(turn % n)
             }
         };
-        (0..n).map(|i| (start + i) % n).collect()
+        (0..n).map(move |i| (start + i) % n)
     }
 
     /// Send to the member chosen, **without waiting**: when it is full or closed the next is tried, and so on round the pool. The message comes back when none took it.
@@ -152,11 +150,7 @@ impl<M: Send + 'static> Pool<M> {
     ///
     /// [`AskError::Closed`] when no member is running; [`AskError::NoReply`] when the one asked did not answer.
     pub async fn ask<R>(&self, make: impl FnOnce(Reply<R>) -> M) -> Result<R, AskError> {
-        match self
-            .order()
-            .into_iter()
-            .find(|&i| !self.members[i].is_closed())
-        {
+        match self.order().find(|&i| !self.members[i].is_closed()) {
             Some(i) => self.members[i].ask(make).await,
             None => Err(AskError::Closed),
         }
@@ -206,10 +200,8 @@ impl<T: Transport, Q: 'static, R: 'static> RemotePool<T, Q, R> {
     fn order(&self) -> Vec<usize> {
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        let all: Vec<usize> = (0..n).map(|i| (start + i) % n.max(1)).collect();
-        let up: Vec<usize> = all
-            .iter()
-            .copied()
+        let all = || (0..n).map(move |i| (start + i) % n.max(1));
+        let up: Vec<usize> = all()
             .filter(|&i| {
                 self.members[i]
                     .1
@@ -217,7 +209,7 @@ impl<T: Transport, Q: 'static, R: 'static> RemotePool<T, Q, R> {
                     .is_none_or(|m| m.state() != PeerState::Down)
             })
             .collect();
-        if up.is_empty() { all } else { up }
+        if up.is_empty() { all().collect() } else { up }
     }
 
     /// Ask by `deadline`: the first member chosen gets the question; when it fails in a way another node might not (it is unreachable, did not acknowledge, did not

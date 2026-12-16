@@ -139,18 +139,21 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
             "a message too large for the journal",
         ));
     }
-    Ok(record(
-        &[
-            &[PUT][..],
-            &id.to_le_bytes(),
-            &short(e.peer.as_str())?,
-            e.peer.as_str().as_bytes(),
-            &short(&e.actor)?,
-            e.actor.as_bytes(),
-            &e.payload,
-        ]
-        .concat(),
-    ))
+    // one buffer of the final size: length, body, checksum. This runs for every journaled message.
+    let (peer, actor) = (e.peer.as_str(), e.actor.as_str());
+    let body = 1 + 8 + 2 + peer.len() + 2 + actor.len() + e.payload.len();
+    let mut out = Vec::with_capacity(4 + body + 4);
+    out.extend_from_slice(&u32::try_from(body).unwrap_or(u32::MAX).to_le_bytes());
+    out.push(PUT);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&short(peer)?);
+    out.extend_from_slice(peer.as_bytes());
+    out.extend_from_slice(&short(actor)?);
+    out.extend_from_slice(actor.as_bytes());
+    out.extend_from_slice(&e.payload);
+    let sum = checksum(&out[4..]);
+    out.extend_from_slice(&sum.to_le_bytes());
+    Ok(out)
 }
 
 /// The entries a journal's bytes leave standing. Reading stops at the first record that is not whole.

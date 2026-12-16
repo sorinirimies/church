@@ -62,6 +62,7 @@ fn pair(config: NodeConfig, capacity: usize, hold: Option<Arc<Notify>>) -> Pair 
     let actor = spawn(Sink { out: tx, hold }, capacity);
     b.expose("sink", &actor.addr(), codec());
     let to_b = a.remote(&idb, "sink", codec());
+    assert_eq!((to_b.peer(), to_b.actor()), (&idb, "sink"));
     let hs: Vec<Box<dyn std::any::Any + Send>> =
         vec![Box::new(a.start()), Box::new(b.start()), Box::new(actor)];
     Pair {

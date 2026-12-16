@@ -1095,6 +1095,20 @@ impl<T: Transport, M> std::fmt::Debug for Remote<T, M> {
     }
 }
 
+impl<T: Transport, M> Remote<T, M> {
+    /// The node this sends to.
+    #[must_use]
+    pub fn peer(&self) -> &NodeId {
+        &self.peer
+    }
+
+    /// The name of the actor there.
+    #[must_use]
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+}
+
 impl<T: Transport, M: Send + 'static> Remote<T, M> {
     /// Send `message`: encode it, number it, and keep sending it until the receiver acknowledges it (or the schedule runs out). Returns as soon as it is queued for sending; waits
     /// first if [`NodeConfig::max_outstanding`] messages are already waiting for their acknowledgement.
