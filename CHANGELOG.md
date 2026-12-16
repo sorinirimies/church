@@ -4,6 +4,58 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.12.0](https://github.com/sorinirimies/church/compare/v0.11.2...v0.12.0) — 2026-12-16
+
+### ⚠️ Breaking changes
+
+- **actor:** CoreStats is non_exhaustive; README for ask_by and drain ([`64c6ac1`](https://github.com/sorinirimies/church/commit/64c6ac13886f5fe792a921419ee6284dc7a30df8))
+
+### ✨ Features
+
+- **resilience:** Breakers can count slow calls as failures (slow_calls_fail); Retry::execute_until retries an answer that is not good enough ([`67a1bfc`](https://github.com/sorinirimies/church/commit/67a1bfcfff66ab3358c441cc22b5994afa8964c9))
+- **saga:** FileSagaLog::compact_forgetting and MemoryLog::forget drop finished runs; RecoveryStatus::is_over says which are ([`217bb7e`](https://github.com/sorinirimies/church/commit/217bb7eb62076272a452e1f71f5d58e77deb848a))
+- **actor:** Addr::ask_by (a local question with a deadline the actor can read) and Node::drain (refuse new sends, wait for what was sent to end) ([`381cf1f`](https://github.com/sorinirimies/church/commit/381cf1f498162d3f4321ef9bfdb7c8de64e6c678))
+- **resilience:** TokioClock and tokio_clock(), the clock that moves with tokio's paused time; the tests use it ([`700e8ed`](https://github.com/sorinirimies/church/commit/700e8ed3b18a7d37772cc8d71f0c14de308e7ce5))
+- **saga:** DurableSaga::on_compensation_failure; tests for recorded_runs, compaction and swapped records ([`b882646`](https://github.com/sorinirimies/church/commit/b8826460e34e8fd0d77b2fddea1aa740eaa4a48b))
+
+### 🐛 Bug fixes
+
+- **seal:** Trust refuses a peer name longer than 65 535 bytes (the saved state would cut it); test the eviction of old roots ([`4773588`](https://github.com/sorinirimies/church/commit/477358818446271b9e0f393d94abc9dc93095a10))
+- **actor:** Factory panic gives the actor up and tells the group; failover receive reports the secondary's error; one-segment frames are held to max_frame; a journal out of entry numbers is refused ([`aeec517`](https://github.com/sorinirimies/church/commit/aeec517cc19f748175066368798121d21c9abd9a))
+- **stm:** A rate window as long as the clock no longer overflows ([`839c9be`](https://github.com/sorinirimies/church/commit/839c9be358388a40e0971fd1ecd5d23abadc2935))
+
+### ⚡ Performance
+
+- TMap and TSet are asked with a borrowed key (a route lookup builds no String); the seal key index is updated for one peer, not rebuilt (3000 handshakes on one channel: 1.7 s to 0.9 s) ([`3aacc0a`](https://github.com/sorinirimies/church/commit/3aacc0aa6ef6d3cd92dfa5c9997957db0996726f))
+- **actor:** No allocation to pick a pool member, one buffer for a journal record; Remote::peer and Remote::actor ([`34318db`](https://github.com/sorinirimies/church/commit/34318db3a54c7fd816b837accf37cb9c4488f21f))
+- **seal:** A message is sealed in the frame it leaves in (one allocation instead of three); Sealing is must_use ([`4efe50f`](https://github.com/sorinirimies/church/commit/4efe50fd4fea7ff3daa92d3406815f151c7e3d6b))
+- **resilience:** The sliding window is a ring of bits with a running count (-18% a call); one lookup for a cache hit (-9%) ([`5d62047`](https://github.com/sorinirimies/church/commit/5d62047d40e7f43f4c453967373e59b3c1d7f7ca))
+
+### ♻️ Refactor
+
+- **actor:** CoreStats is non_exhaustive; README for ask_by and drain ([`64c6ac1`](https://github.com/sorinirimies/church/commit/64c6ac13886f5fe792a921419ee6284dc7a30df8))
+- One compensation loop in church-saga; retry_with_sleep is retry_if_with_sleep with every error accepted ([`87c2a17`](https://github.com/sorinirimies/church/commit/87c2a17809f2735dcf5299b6b3dbfa40e6ee3c7e))
+- **schedule:** Powi takes u32; pin the generator's numbers and the sign of jitter ([`cce8476`](https://github.com/sorinirimies/church/commit/cce8476d85bddb1b7e46e033b20389df02dabf21))
+
+### 📚 Documentation
+
+- **saga:** Compact_forgetting in the README; the mutants exclusion no longer names a line ([`307e5f6`](https://github.com/sorinirimies/church/commit/307e5f624c24bd8a569470b4670886bbfc0d5337))
+
+### 🧪 Tests
+
+- Close the seal and stm mutation gaps; reject over-long MQTT names; mutation gate treats timeouts as caught (exit 3) ([`5d5c77c`](https://github.com/sorinirimies/church/commit/5d5c77cc37749d6adf52be0203b367341099827e))
+- **stm:** Wait for the holder to be in flight instead of sleeping (flaky on macOS) ([`445bf84`](https://github.com/sorinirimies/church/commit/445bf84e156cd6a704d744a54a7707c25da259c4))
+- Cache metrics, reloaded rate limiters, scenario faults, link_all bandwidth, seal root lifetime ([`812ef98`](https://github.com/sorinirimies/church/commit/812ef98486f2d86b926535b1a9df1367dcb14111))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-16 ([`122a074`](https://github.com/sorinirimies/church/commit/122a074249bd03dd99188892738cca66bb09bbac))
+
+### 🔄 CI and release
+
+- **mutants:** Install Nushell in the mutants job; a timeout passes only when no mutant survived (exit 3 hides exit 2); Gitea runs the same script ([`f0bd3af`](https://github.com/sorinirimies/church/commit/f0bd3afe19181aa35cb284a3b037fdec36d02fa7))
+- **mutants:** Add church-clock, church-schedule and church-saga to the nightly matrix ([`a8de69f`](https://github.com/sorinirimies/church/commit/a8de69f67b96946c75395b6d8d2917dc55835bcd))
+
 ## [0.11.2](https://github.com/sorinirimies/church/compare/v0.11.1...v0.11.2) — 2026-12-15
 
 ### 📚 Documentation
