@@ -46,6 +46,7 @@ assert_eq!(addr.ask(Msg::Total).await, Ok(5));
 ```
 
 - **Back-pressure:** `send` to a full mailbox waits for room; `try_send` refuses and hands the message back.
+- **Questions:** `ask` waits for the answer as long as it takes; `ask_by(make, deadline)` gives up at the deadline, and the actor reads it from the reply.
 - **Closing:** what is queued is still handled; a message is either queued before the close or handed back, never lost in between.
 - **Supervision:** `spawn_supervised` starts a new actor from a factory after a crash, up to a limit, after a delay. The message being handled is lost, the others stay
   queued. When an actor is given up on, whoever asked it something is told (`AskError::NoReply`) instead of waiting for ever.
@@ -73,6 +74,8 @@ A `Node` runs over a `Transport` (a trait: send a frame to a node, receive the n
 - The receiver acknowledges a message once it is **in the actor's mailbox** and remembers what it has seen, so a message sent twice reaches the actor once.
 - A full mailbox is not acknowledged, so back-pressure crosses the network. `max_outstanding` bounds what a sender keeps in flight.
 - `send_confirmed` tells you how it ended: `Delivered` or `Undelivered`.
+
+**Shutting down.** `node.drain(wait).await` refuses new sends and waits until what was sent is acknowledged or given up on (it returns how many were left); stop the handle after it.
 
 **Questions across nodes.** `node.expose_ask(..)` on one side, `node.remote_ask(..)` and `asker.ask(&question, wait).await` on the other. Question and answer both travel
 with the guarantees above. Each failure has its own error: `Undelivered`, `NoReply`, `TimedOut`, `Undecodable`. An answer is taken only from the node that was asked.

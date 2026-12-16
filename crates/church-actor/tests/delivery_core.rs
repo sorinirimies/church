@@ -466,15 +466,10 @@ fn limits_drop_frames_unread_and_count_them() {
     assert_eq!((b.stats().refused, inbox.got.len()), (3, 2));
     b.on_frame(0, &id("a1"), b"not a frame", &mut inbox);
     assert_eq!(b.stats().bad_frames, 1);
-    assert_eq!(
-        b.stats(),
-        CoreStats {
-            refused: 3,
-            received: 2,
-            bad_frames: 1,
-            ..CoreStats::default()
-        }
-    );
+    // and nothing else was counted
+    let mut want = CoreStats::default();
+    (want.refused, want.received, want.bad_frames) = (3, 2, 1);
+    assert_eq!(b.stats(), want);
 }
 
 #[test]

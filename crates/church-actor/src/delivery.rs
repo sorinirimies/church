@@ -148,8 +148,9 @@ impl Default for CoreConfig {
     }
 }
 
-/// Counters of a [`Core`].
+/// Counters of a [`Core`]. More may be added: build one from [`Default`] and set fields, do not write it out whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct CoreStats {
     /// Messages handed to [`Core::send`].
     pub sent: u64,
