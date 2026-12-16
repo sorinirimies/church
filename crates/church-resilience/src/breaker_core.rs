@@ -114,6 +114,8 @@ pub(crate) struct Machine<R: Rule> {
     gate: Arc<TVar<Gate>>,
     counts: Arc<TVar<R::Counts>>,
     listeners: Listeners,
+    /// A call that took at least this long (ms on the breaker's clock) counts as failed, whatever it returned.
+    slow_ms: Option<u64>,
 }
 
 impl<R: Rule + Clone> Clone for Machine<R> {
@@ -125,6 +127,7 @@ impl<R: Rule + Clone> Clone for Machine<R> {
             gate: Arc::clone(&self.gate),
             counts: Arc::clone(&self.counts),
             listeners: self.listeners.clone(),
+            slow_ms: self.slow_ms,
         }
     }
 }
@@ -139,7 +142,17 @@ impl<R: Rule> Machine<R> {
             gate: Arc::new(TVar::new(Gate::closed(0))),
             counts: Arc::new(TVar::new(R::Counts::default())),
             listeners: Listeners::default(),
+            slow_ms: None,
         }
+    }
+
+    /// Count a call that took at least `threshold` as failed, even when it succeeded.
+    pub(crate) fn slow_calls_fail(&mut self, threshold: Duration) {
+        self.slow_ms = Some(
+            u64::try_from(threshold.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1),
+        );
     }
 
     pub(crate) fn add_listener(&self, listener: StateListener) {
@@ -302,10 +315,15 @@ impl<R: Rule> Machine<R> {
                 _ => None,
             },
         };
+        // the clock is read only by a breaker that was asked to time its calls
+        let began = self.slow_ms.map(|limit| (self.clock.now_ms(), limit));
         let result = op().await;
         let trial = guard.round.take();
+        let in_time =
+            began.is_none_or(|(at, limit)| self.clock.now_ms().saturating_sub(at) < limit);
         match &result {
-            Ok(_) => self.record(admission, true),
+            // an answer that came too late is a failing dependency all the same: the caller still gets the answer
+            Ok(_) => self.record(admission, in_time),
             Err(Rejected::Failed(_) | Rejected::TimedOut) => self.record(admission, false),
             Err(Rejected::Full | Rejected::RateLimited | Rejected::CircuitOpen) => {
                 if let Some(round) = trial {

@@ -205,6 +205,28 @@ impl Retry {
         self.run(op, |e| retry_this(e)).await
     }
 
+    /// Like [`execute`](Policy::execute), but an answer that `accept` says no to is tried again too, as a failure would be: for a call that succeeds with
+    /// something not yet usable (a job still pending, an empty page, a stale read). The schedule, the budget and the hook hold for these retries as for the
+    /// others. When the retries run out on such an answer **it is returned as it is** (`Ok`): the caller gets the last thing there was, and can tell by asking
+    /// `accept` again.
+    ///
+    /// # Errors
+    ///
+    /// The operation's last failure, or a refusal from a policy further in.
+    pub async fn execute_until<T, E, F, Fut>(
+        &self,
+        accept: impl Fn(&T) -> bool + Send + Sync,
+        op: F,
+    ) -> Result<T, Rejected<E>>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, Rejected<E>>> + Send,
+        T: Send,
+        E: Send + Sync,
+    {
+        self.run_by(op, |_| true, accept, None).await
+    }
+
     /// [`execute`](Policy::execute) under a [`Deadline`](church_clock::Deadline): no attempt is started after it, each attempt is dropped when it runs out, and a retry
     /// that would begin only after the deadline is not waited for: the last failure is returned at once (a caller that has given up is not kept waiting for a retry that could
     /// not help). With no time left at all the call is not made ([`Rejected::TimedOut`]).
@@ -224,7 +246,8 @@ impl Retry {
         T: Send,
         E: Send + Sync,
     {
-        self.run_by(op, |_| true, Some((deadline, clock))).await
+        self.run_by(op, |_| true, |_| true, Some((deadline, clock)))
+            .await
     }
 
     async fn run<T, E, F, Fut>(
@@ -238,13 +261,14 @@ impl Retry {
         T: Send,
         E: Send + Sync,
     {
-        self.run_by(op, retry_this, None).await
+        self.run_by(op, retry_this, |_| true, None).await
     }
 
     async fn run_by<T, E, F, Fut>(
         &self,
         op: F,
         retry_this: impl Fn(&E) -> bool + Send + Sync,
+        accept: impl Fn(&T) -> bool + Send + Sync,
         by: Option<(church_clock::Deadline, &crate::clock::SharedClock)>,
     ) -> Result<T, Rejected<E>>
     where
@@ -268,38 +292,38 @@ impl Retry {
                         .unwrap_or(Err(Rejected::TimedOut))
                 }
             };
-            match attempt {
-                Ok(v) => {
+            // what is returned if this attempt was the last: its failure, or the answer that was not good enough (the caller gets what there was)
+            let last = match attempt {
+                Ok(v) if accept(&v) => {
                     if let Some(b) = &self.budget {
                         b.record_success();
                     }
                     return Ok(v);
                 }
                 Err(Rejected::Failed(e)) if !retry_this(&e) => return Err(Rejected::Failed(e)),
-                Err(e @ (Rejected::Failed(_) | Rejected::TimedOut)) => {
-                    let Some(delay) = step(&()) else {
-                        return Err(e);
-                    };
-                    // a retry that would begin after the deadline is not waited for
-                    if let Some((deadline, clock)) = by
-                        && deadline.remaining(&**clock) <= delay
-                    {
-                        return Err(e);
-                    }
-                    if let Some(b) = &self.budget
-                        && !b.try_withdraw()
-                    {
-                        // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
-                        return Err(e);
-                    }
-                    if let Some(hook) = &self.hook {
-                        retries = retries.saturating_add(1);
-                        (hook.0)(retries, delay);
-                    }
-                    self.timer.sleep(delay).await;
-                }
+                last @ (Ok(_) | Err(Rejected::Failed(_) | Rejected::TimedOut)) => last,
                 Err(e) => return Err(e),
+            };
+            let Some(delay) = step(&()) else {
+                return last;
+            };
+            // a retry that would begin after the deadline is not waited for
+            if let Some((deadline, clock)) = by
+                && deadline.remaining(&**clock) <= delay
+            {
+                return last;
             }
+            if let Some(b) = &self.budget
+                && !b.try_withdraw()
+            {
+                // an empty budget ends the retrying and returns the last failure itself, so the cause is not lost
+                return last;
+            }
+            if let Some(hook) = &self.hook {
+                retries = retries.saturating_add(1);
+                (hook.0)(retries, delay);
+            }
+            self.timer.sleep(delay).await;
         }
     }
 }

@@ -427,3 +427,68 @@ async fn the_window_counts_as_a_plain_list_of_the_last_outcomes_would_at_every_s
         }
     }
 }
+
+#[tokio::test]
+async fn a_call_that_answers_too_slowly_counts_as_failed_and_its_answer_is_still_given() {
+    let slow = Duration::from_millis(200);
+    let (b, clock) = window(4, 4, 0.5, 1, 1);
+    let b = b.slow_calls_fail(slow);
+    // a call that takes `ms` on the breaker's clock and succeeds
+    let take = |ms: u64| {
+        let (b, clock) = (b.clone(), clock.clone());
+        async move {
+            b.execute(|| {
+                clock.advance_ms(ms);
+                async { Ok::<_, Rejected<String>>(1) }
+            })
+            .await
+        }
+    };
+    // just under the limit is in time; at the limit is slow
+    assert_eq!(take(199).await, Ok(1));
+    assert_eq!(take(0).await, Ok(1));
+    assert_eq!(
+        take(200).await,
+        Ok(1),
+        "the slow answer is still the answer"
+    );
+    assert_eq!(b.statistics().failures_in_window, 1);
+    assert_eq!(b.state(), CircuitState::Closed);
+    // the second slow call is half of the window: open, though nothing ever failed
+    assert_eq!(take(500).await, Ok(1));
+    assert_eq!(b.state(), CircuitState::Open);
+    assert_eq!(take(0).await, Err(Rejected::CircuitOpen));
+    // a slow trial opens it again; one in time closes it
+    clock.advance_ms(10_000);
+    assert_eq!(take(200).await, Ok(1));
+    assert_eq!(b.state(), CircuitState::Open);
+    clock.advance_ms(10_000);
+    assert_eq!(take(199).await, Ok(1));
+    assert_eq!(b.state(), CircuitState::Closed);
+
+    // the breaker that counts failures in a row times its calls the same way; one that was not asked to does not
+    let config = CircuitBreakerConfig {
+        failure_threshold: 2,
+        ..CircuitBreakerConfig::default()
+    };
+    let clock = ManualClock::new();
+    let (timed, plain) = (
+        CircuitBreaker::new(config, Arc::new(clock.clone())).slow_calls_fail(slow),
+        CircuitBreaker::new(config, Arc::new(clock.clone())),
+    );
+    for breaker in [&timed, &plain] {
+        for _ in 0..2 {
+            let r: R = breaker
+                .execute(|| {
+                    clock.advance_ms(200);
+                    async { Ok(1) }
+                })
+                .await;
+            assert_eq!(r, Ok(1));
+        }
+    }
+    assert_eq!(
+        (timed.state(), plain.state()),
+        (CircuitState::Open, CircuitState::Closed)
+    );
+}

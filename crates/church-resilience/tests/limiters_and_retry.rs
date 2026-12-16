@@ -454,3 +454,53 @@ async fn the_tokio_clock_moves_with_tokios_time_and_not_with_the_wall() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!((copy.now_ms(), TokioClock::new().now_ms()), (2_000, 0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_not_good_enough_is_tried_again_and_the_last_one_is_given_when_retries_run_out()
+ {
+    let delay = Duration::from_millis(10);
+    let retry = Retry::with_schedule(church_schedule::Schedule::constant(delay).take(3));
+    let calls = AtomicU32::new(0);
+    let poll = || async { Ok::<_, Rejected<String>>(calls.fetch_add(1, Ordering::SeqCst) + 1) };
+    // ready on the third call: two retries, two waits
+    let began = tokio::time::Instant::now();
+    assert_eq!(retry.execute_until(|n| *n >= 3, poll).await, Ok(3));
+    assert_eq!(
+        (calls.load(Ordering::SeqCst), began.elapsed()),
+        (3, delay * 2)
+    );
+    // good at once: one call, no wait
+    calls.store(0, Ordering::SeqCst);
+    assert_eq!(retry.execute_until(|_| true, poll).await, Ok(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // never good: the first call and three retries, and the caller gets what the last one said
+    calls.store(0, Ordering::SeqCst);
+    assert_eq!(retry.execute_until(|_| false, poll).await, Ok(4));
+    // failures between the answers are retried as ever, and a refusal from further in is not
+    calls.store(0, Ordering::SeqCst);
+    let flaky = || async {
+        match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(0),
+            1 => Err(Rejected::Failed("down".to_string())),
+            n => Ok(n),
+        }
+    };
+    assert_eq!(retry.execute_until(|n| *n > 0, flaky).await, Ok(2));
+    let refused: Out<u32> = retry
+        .execute_until(|_| false, || async { Err(Rejected::Full) })
+        .await;
+    assert_eq!(refused, Err(Rejected::Full));
+
+    // an answer that is not good enough earns the budget nothing and its retry is paid from it: with one token there is one retry
+    let budget = RetryBudget::new(RetryBudgetConfig {
+        max_tokens: 1.0,
+        token_ratio: 1.0,
+    });
+    let retry = retry.with_budget(budget.clone());
+    calls.store(0, Ordering::SeqCst);
+    assert_eq!(retry.execute_until(|_| false, poll).await, Ok(2));
+    assert!(budget.available() < 1.0);
+    // and one that is good earns it back
+    assert_eq!(retry.execute_until(|_| true, poll).await, Ok(3));
+    assert!(budget.available() >= 1.0);
+}

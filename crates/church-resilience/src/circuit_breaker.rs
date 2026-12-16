@@ -127,6 +127,15 @@ impl CircuitBreaker {
         }
     }
 
+    /// Count a call that took **at least `threshold`** as a failure, even when it succeeded: a dependency that answers, but too slowly, opens the breaker like one
+    /// that fails (and a slow trial call while half open opens it again). The caller still gets the slow call's answer; only the count differs. Time is the
+    /// breaker's clock. This does not cut a call short: for that, put a [`TimeLimiter`](crate::TimeLimiter) inside, whose timeouts count as failures already.
+    #[must_use]
+    pub fn slow_calls_fail(mut self, threshold: Duration) -> Self {
+        self.machine.slow_calls_fail(threshold);
+        self
+    }
+
     /// Call `listener(old, new)` every time the state changes (closed to open, open to half open, and so on), including by [`trip`](Self::trip) and [`reset`](Self::reset).
     pub fn add_listener(
         &self,
