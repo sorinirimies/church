@@ -74,3 +74,23 @@ fn a_transaction_that_never_waits_runs_to_its_end_on_the_spot() {
     }
     assert_eq!(counter.read_atomic(), 1_000);
 }
+
+/// Without threads no transaction runs alone (there is no per-thread flag to mark the one that would): one that has lost many times in a row keeps running as
+/// usual and ends when it stops losing. Claiming the gate here would shut out its own commit, and it would never end.
+#[test]
+fn a_transaction_that_lost_many_times_in_a_row_ends_without_running_alone() {
+    let (var, out) = (TVar::new(0u32), TVar::new(0u32));
+    let mut attempts = 0u32;
+    let seen = church_stm::atomically_now(|tx| {
+        attempts += 1;
+        assert!(attempts < 100, "it never ends: {attempts} attempts");
+        let seen = tx.read(&var)?;
+        // the first 24 attempts (as many as a transaction with threads loses before it runs alone) lose to a write made under them
+        if attempts <= 24 {
+            var.write_atomic(attempts);
+        }
+        tx.write(&out, seen);
+        Ok(seen)
+    });
+    assert_eq!((attempts, seen, out.read_atomic()), (25, 24, 24));
+}

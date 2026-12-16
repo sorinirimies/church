@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod bounds;
+mod persistence;
+
 fn channel(name: &str) -> Channel {
     Channel::new(name, Identity::generate())
 }

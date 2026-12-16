@@ -14,9 +14,17 @@ use ../ci/gitea_release.nu [release_payload]
 use ../ci/auto_merge.nu [decide checks_green sweep_action]
 use ../ci/actions_update.nu [uses major_of bump PINNED]
 
+use ../ci/mutants.nu [passes mutants_args]
 use ../ci/no_std.nu [TARGETS NO_ATOMICS CRATES build_args]
 use ../ci/integration_coverage.nu [uncovered appearances]
 use ../project.nu [PUBLISH]
+
+def "test mutants: survivors and errors fail the night, timeouts do not" [] {
+    assert (passes 0)
+    assert (passes 3) "a mutant that hangs the tests is caught"
+    for code in [1 2 4 70] { assert (not (passes $code)) $"exit ($code)" }
+    assert equal (mutants_args church-stm) [mutants -p church-stm --in-place --no-shuffle]
+}
 
 def "test no_std: every no_std crate is built for 32-bit chips" [] {
     assert equal ($CRATES | get crate) [church-clock church-stm church-schedule church-saga church-seal church-resilience]

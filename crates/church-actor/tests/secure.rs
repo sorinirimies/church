@@ -891,3 +891,130 @@ async fn nodes_that_keep_their_sessions_resume_after_a_restart_with_a_tenth_of_t
     );
     assert_eq!(a.1.state_errors() + b.1.state_errors(), 0);
 }
+
+// ---- the stores of a sealed transport, at their edges ----
+
+/// A store in memory that can be told to fail what it is asked.
+#[derive(Default)]
+struct Cell {
+    bytes: Mutex<Option<Vec<u8>>>,
+    fail_load: std::sync::atomic::AtomicBool,
+    fail_save: std::sync::atomic::AtomicBool,
+}
+
+impl church_actor::StateStore for Cell {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.fail_load.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("unreadable".into());
+        }
+        Ok(self.bytes.lock().expect("cell").clone())
+    }
+    fn save(&self, state: &[u8]) -> Result<(), String> {
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("full".into());
+        }
+        *self.bytes.lock().expect("cell") = Some(state.to_vec());
+        Ok(())
+    }
+}
+
+fn sealed_alone() -> Sealed<MemoryTransport> {
+    let net = MemoryNetwork::new();
+    Sealed::new(
+        net.endpoint(&NodeId::new("a")),
+        &NodeId::new("a"),
+        Identity::generate(),
+    )
+}
+
+#[test]
+fn a_store_that_cannot_be_read_or_holds_damage_is_counted_and_the_node_starts_without_it() {
+    let unreadable = Arc::new(Cell::default());
+    unreadable
+        .fail_load
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        sealed_alone().with_store(unreadable.clone()).state_errors(),
+        1
+    );
+    assert_eq!(
+        sealed_alone().with_session_store(unreadable).state_errors(),
+        1
+    );
+
+    let damaged = Arc::new(Cell::default());
+    *damaged.bytes.lock().expect("cell") = Some(b"not a state".to_vec());
+    assert_eq!(sealed_alone().with_store(damaged.clone()).state_errors(), 1);
+    assert_eq!(sealed_alone().with_session_store(damaged).state_errors(), 1);
+
+    // a store that cannot be written is counted when the first state is saved
+    let full = Arc::new(Cell::default());
+    full.fail_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sealed_alone().with_store(full.clone()).state_errors(), 1);
+    assert_eq!(sealed_alone().with_session_store(full).state_errors(), 1);
+
+    // a good one is not an error
+    assert_eq!(
+        sealed_alone()
+            .with_store(Arc::new(Cell::default()))
+            .state_errors(),
+        0
+    );
+}
+
+#[test]
+fn once_a_checkpoint_store_is_set_the_split_stores_are_ignored_and_a_second_checkpoint_is_refused()
+{
+    let checkpoint = Arc::new(Cell::default());
+    let sealed = sealed_alone()
+        .with_checkpoint_store(checkpoint)
+        .expect("first checkpoint");
+    let split = Arc::new(Cell::default());
+    let sealed = sealed
+        .with_store(split.clone())
+        .with_session_store(split.clone());
+    assert!(
+        split.bytes.lock().expect("cell").is_none(),
+        "nothing was saved in a legacy store"
+    );
+    assert_eq!(sealed.state_errors(), 0);
+    assert!(sealed.checkpoint_now().is_ok());
+    let refused = sealed.with_checkpoint_store(Arc::new(Cell::default()));
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("a channel store is already configured")
+    );
+    // and the other way: a legacy store is there already
+    let legacy = sealed_alone().with_store(Arc::new(Cell::default()));
+    assert!(
+        legacy
+            .with_checkpoint_store(Arc::new(Cell::default()))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_checkpoint_that_cannot_be_read_restored_or_committed_refuses_the_node() {
+    let unreadable = Arc::new(Cell::default());
+    unreadable
+        .fail_load
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        sealed_alone()
+            .with_checkpoint_store(unreadable)
+            .err()
+            .as_deref(),
+        Some("unreadable")
+    );
+    let damaged = Arc::new(Cell::default());
+    *damaged.bytes.lock().expect("cell") = Some(b"not a checkpoint".to_vec());
+    assert!(sealed_alone().with_checkpoint_store(damaged).is_err());
+    let full = Arc::new(Cell::default());
+    full.fail_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        sealed_alone().with_checkpoint_store(full).err().as_deref(),
+        Some("full")
+    );
+}

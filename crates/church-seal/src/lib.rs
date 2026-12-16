@@ -275,12 +275,10 @@ impl Identity {
     /// The identity these 96 secret bytes stand for (as given by [`secret_bytes`](Self::secret_bytes)): the same bytes, the same identity.
     #[must_use]
     pub fn from_secret_bytes(seed: &[u8; 96]) -> Self {
-        let part = |i: usize| -> [u8; 32] {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&seed[i * 32..(i + 1) * 32]);
-            out
-        };
-        let x = StaticSecret::from(part(0));
+        let mut x_seed = [0u8; 32];
+        x_seed.copy_from_slice(&seed[..32]);
+        let x = StaticSecret::from(x_seed);
+        x_seed.zeroize();
         let mut kem_seed = Zeroizing::new(Seed::default());
         kem_seed.copy_from_slice(&seed[32..]);
         let dk = Dk::from_seed(*kem_seed);

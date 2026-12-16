@@ -41,15 +41,17 @@ fn topic(node: &str) -> String {
 /// Frames received and not yet taken by the node. When it is full the connection is not read, so a flood waits at the broker instead of growing this process.
 const INBOX: usize = 1024;
 
-/// What goes in an MQTT payload: the sender's name (length-prefixed) and the frame.
-fn wrap(from: &NodeId, frame: &[u8]) -> Vec<u8> {
+/// What goes in an MQTT payload: the sender's name (length-prefixed) and the frame. A name that does not fit the 2-byte length is refused: cutting it would make the
+/// receiver see another name, mid-character perhaps.
+fn wrap(from: &NodeId, frame: &[u8]) -> Result<Vec<u8>, MqttError> {
     let name = from.as_str().as_bytes();
-    let name = &name[..name.len().min(usize::from(u16::MAX))];
+    let len = u16::try_from(name.len())
+        .map_err(|_| MqttError("the node name is longer than 65 535 bytes".into()))?;
     let mut out = Vec::with_capacity(2 + name.len() + frame.len());
-    out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(name);
     out.extend_from_slice(frame);
-    out
+    Ok(out)
 }
 
 /// The sender and the frame of an MQTT payload; `None` for a payload that is not one of ours.
@@ -155,13 +157,9 @@ impl Transport for MqttTransport {
     type Error = MqttError;
 
     async fn send(&self, to: &NodeId, frame: Vec<u8>) -> Result<(), MqttError> {
+        let payload = wrap(&self.me, &frame)?;
         self.client
-            .publish(
-                topic(to.as_str()),
-                wrap(&self.me, &frame),
-                QoS::AtMostOnce,
-                false,
-            )
+            .publish(topic(to.as_str()), payload, QoS::AtMostOnce, false)
             .await
             .map_err(|e| MqttError(e.to_string()))
     }
@@ -177,14 +175,31 @@ mod tests {
 
     #[test]
     fn the_payload_carries_the_sender_and_the_frame() {
-        let w = wrap(&NodeId::new("edge-1"), &[9, 8, 7]);
+        let w = wrap(&NodeId::new("edge-1"), &[9, 8, 7]).expect("a short name");
         assert_eq!(
             unwrap_payload(&w),
             Some((NodeId::new("edge-1"), vec![9, 8, 7]))
         );
         assert_eq!(
-            unwrap_payload(&wrap(&NodeId::new(""), &[])),
+            unwrap_payload(&wrap(&NodeId::new(""), &[]).expect("an empty name")),
             Some((NodeId::new(""), vec![]))
+        );
+    }
+
+    #[test]
+    fn a_name_that_does_not_fit_the_two_byte_length_is_refused_not_cut() {
+        let longest = "é".repeat(32_767) + "a";
+        assert_eq!(longest.len(), 65_535);
+        let w = wrap(&NodeId::new(&longest), &[1]).expect("the longest name that fits");
+        assert_eq!(unwrap_payload(&w), Some((NodeId::new(&longest), vec![1])));
+        // one byte more, and the cut would fall inside a character
+        let too_long = "é".repeat(32_768);
+        assert_eq!(too_long.len(), 65_536);
+        assert_eq!(
+            wrap(&NodeId::new(&too_long), &[1]),
+            Err(MqttError(
+                "the node name is longer than 65 535 bytes".into()
+            ))
         );
     }
 

@@ -35,6 +35,8 @@ exclude_re = [
   "replace pause with \\(\\)",
   # which side goes first in the key derivation: both sides flip together (and equal names are refused at trust), so the keys agree either way
   "replace < with (>|<=) in make_link",
+  # the same for a resumption: equal names are refused at trust, so < and <= pick the same side
+  "replace < with <= in resumed_link",
   # a floor equal to the old floor changes nothing: the block it guards is then a no-op (the receiver's run only ever moves up)
   "replace > with >= in Seen::finished_below",
   # the equal-session case is the arm before it, so `>=` and `>` pick the same frames
@@ -52,4 +54,32 @@ exclude_re = [
   # as for DurableMap: an error from File::open that is not NotFound still fails at the create that follows; a cut to the length the file has is a no-op
   "replace match guard e.kind\\(\\) == std::io::ErrorKind::NotFound with true in FileSagaLog::open",
   "replace < with <= in FileSagaLog::open",
+  # church-stm. What follows changes how fast a transaction gets through, or is checked a level down; no result of a transaction can differ.
+  # (TOML literal strings: a backslash is a backslash)
+  # the backoff between lost attempts: how long a transaction spins before it runs again
+  'church-stm/src/run.rs:\d+:\d+: replace (>|<<) with \S+ in <impl Future for Run<F, T>>::poll',
+  'church-stm/src/run.rs:\d+:\d+: replace << with >> in atomically_now',
+  # how long a commit spins on a lock another commit holds before it gives up and runs the transaction again
+  'replace .* in commit_one$',
+  # which stripe of the gate a thread counts on: a claim sums every stripe whichever one a thread used
+  'replace my_stripe -> usize with 1',
+  # the size at which the read log gets an index: the log answers the same with or without one
+  'replace .* in Reads::push',
+  # draining an empty list writes an empty list over an empty list: the same queue, one more write
+  'replace > with >= in TQueue<T>::drain',
+  # a minimum or maximum equal to the value is written again as itself
+  'replace (<|>) with \S+ in Gauge::set',
+  # when the bucket table of a TMap doubles, and which insert asks for it: the map holds the same keys at any size
+  'replace \S+ with \S+ in TMap<K, V, S>::grow_if_crowded',
+  'replace \+ with \S+ in TMap<K, V, S>::insert',
+  # the defensive check that a write holds its variable's type: a typed TVar's writes always do, so it cannot fail through the API
+  'accepts_value -> bool with true',
+  # with std, a thread that runs alone has set the flag itself: the claim answers None either way (without std, where it differs, tests/without_std.rs fails it)
+  'replace \|\| with && in Alone::claim',
+  # church-stm: equivalent. A variable read twice in one transaction cannot show two versions: a commit that installed in between drew its version after this
+  # transaction began, so the check against the read version just above refuses it first.
+  'replace match guard seen.version != version with false in Tx::read',
+  # the one-variable fast path of a commit: without it the general path locks, checks and installs the same write
+  'delete match arm \[\] in Tx::commit',
+  'replace match guard r.id == \*id with false in Tx::commit',
 ]
