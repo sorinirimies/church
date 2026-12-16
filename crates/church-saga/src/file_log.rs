@@ -1,7 +1,7 @@
 //! Logs for [`DurableSaga`](crate::DurableSaga) in memory and in a file (with the `std` feature).
 
 use crate::durable::{LogEvent, SagaLog};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,20 @@ impl MemoryLog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forget `runs`, with all their events; how many of them were there to forget. See [`FileSagaLog::compact_forgetting`] for which runs are safe to forget.
+    pub fn forget<R: AsRef<str>>(&self, runs: impl IntoIterator<Item = R>) -> usize {
+        let mut held = self.runs();
+        runs.into_iter()
+            .filter(|run| held.remove(run.as_ref()).is_some())
+            .count()
+    }
+
+    /// The names of the runs held, in order.
+    #[must_use]
+    pub fn recorded_runs(&self) -> Vec<String> {
+        self.runs().keys().cloned().collect()
     }
 
     fn runs(&self) -> MutexGuard<'_, BTreeMap<String, Vec<LogEvent>>> {
@@ -315,6 +329,27 @@ impl FileSagaLog {
     /// # Errors
     /// An unconfirmed prior write requires reopen; damaged records and filesystem failures are reported.
     pub fn compact(&self) -> std::io::Result<u64> {
+        self.compact_forgetting::<&str>([])
+    }
+
+    /// [`compact`](Self::compact), and **forget `runs`**: their events are not written to the new file. This is how a log is kept from growing for ever: without it
+    /// every run ever made stays. The file is replaced in one step, so a crash leaves either the old log or the new one, never a run half forgotten. A name the log
+    /// does not hold is passed over. Returns bytes reclaimed.
+    ///
+    /// Forget only runs that are over: a run whose saga completed, or failed and was undone to the end
+    /// ([`DurableSaga::recovery_status`](crate::DurableSaga::recovery_status) says which, without running anything: [`RecoveryStatus::is_over`](crate::RecoveryStatus::is_over)).
+    /// A forgotten run is unknown again: a saga run under its name starts from the first step, so forgetting one that was interrupted repeats steps that had been done
+    /// and never undoes them. The names are given beforehand, not chosen by a closure: the log is locked while it is rewritten, and a closure that asked a saga for its
+    /// status in there would wait for itself.
+    ///
+    /// # Errors
+    /// As [`compact`](Self::compact); on an error no run is forgotten.
+    pub fn compact_forgetting<R: AsRef<str>>(
+        &self,
+        runs: impl IntoIterator<Item = R>,
+    ) -> std::io::Result<u64> {
+        let runs: Vec<R> = runs.into_iter().collect();
+        let forget: BTreeSet<&str> = runs.iter().map(AsRef::as_ref).collect();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         if log.needs_reopen {
@@ -330,7 +365,7 @@ impl FileSagaLog {
             .read(true)
             .append(true)
             .open(&tmp)?;
-        let result = self.rewrite(&mut log, replacement, &tmp);
+        let result = self.rewrite(&mut log, replacement, &tmp, &forget);
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -342,11 +377,13 @@ impl FileSagaLog {
         log: &mut IndexedLog,
         mut replacement: File,
         tmp: &Path,
+        forget: &BTreeSet<&str>,
     ) -> std::io::Result<u64> {
         use std::io::Error;
         let mut records: Vec<_> = log
             .by_run
             .iter()
+            .filter(|(run, _)| !forget.contains(run.as_str()))
             .flat_map(|(run, records)| {
                 records
                     .iter()

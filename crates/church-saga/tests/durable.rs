@@ -1208,3 +1208,85 @@ fn a_record_that_changed_places_under_an_open_log_is_refused_by_reading_and_comp
         "a refused compaction leaves the file alone"
     );
 }
+
+#[tokio::test]
+async fn compacting_can_forget_the_runs_that_are_over_and_keeps_the_ones_that_are_not() {
+    let file = temp("retained");
+    let opened = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
+    let log: Arc<dyn SagaLog> = opened.clone();
+    let p = plan(None);
+    saga("done", Arc::clone(&log), &p)
+        .run(1)
+        .await
+        .expect("runs");
+    let p = plan(Some("ship"));
+    saga("undone", Arc::clone(&log), &p)
+        .run(1)
+        .await
+        .expect("runs");
+    // a run that was interrupted after its first step
+    let first = log.read("done").expect("read").remove(0);
+    log.append("open", &first).expect("written");
+    let size = std::fs::metadata(&file.0).expect("there").len();
+
+    // over: completed, or failed with nothing left to undo. Asked of the saga itself, which runs nothing to answer.
+    let p = plan(None);
+    let over = |run: &str| {
+        saga(run, Arc::clone(&log), &p)
+            .recovery_status()
+            .expect("readable")
+            .is_over()
+    };
+    assert_eq!(
+        ["done", "undone", "open", "never"].map(over),
+        [true, true, false, false]
+    );
+    // the names are chosen first (asking reads the log), then forgotten in one step; a name the log does not hold is passed over
+    let finished: Vec<String> = opened
+        .recorded_runs()
+        .expect("listed")
+        .into_iter()
+        .filter(|run| over(run))
+        .collect();
+    assert_eq!(finished, ["done", "undone"]);
+    let reclaimed = opened
+        .compact_forgetting(finished.iter().map(String::as_str).chain(["never"]))
+        .expect("compacted");
+    assert_eq!(opened.recorded_runs().expect("listed"), ["open"]);
+    assert_eq!(
+        std::fs::metadata(&file.0).expect("there").len(),
+        size - reclaimed
+    );
+    assert!(reclaimed > 0);
+    assert_eq!(log.read("open").expect("read"), [first.clone()]);
+    assert!(log.read("done").expect("read").is_empty());
+    assert!(seen(&p).is_empty(), "asking ran nothing");
+    drop((log, opened));
+
+    // the file itself forgot them: a new life sees the same, and a forgotten run starts from its first step
+    let opened = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
+    assert_eq!(opened.recorded_runs().expect("listed"), ["open"]);
+    let log: Arc<dyn SagaLog> = opened.clone();
+    let p = plan(None);
+    saga("done", Arc::clone(&log), &p)
+        .run(1)
+        .await
+        .expect("runs");
+    assert_eq!(seen(&p), ["reserve", "charge", "ship"]);
+    // and the interrupted one goes on where it was
+    let p = plan(None);
+    saga("open", log, &p).run(1).await.expect("runs");
+    assert_eq!(seen(&p), ["charge", "ship"]);
+    // a plain compaction forgets nothing
+    opened.compact().expect("compacted");
+    assert_eq!(opened.recorded_runs().expect("listed"), ["done", "open"]);
+
+    // the log in memory forgets the same way
+    let memory = MemoryLog::new();
+    for run in ["a", "b", "c"] {
+        memory.append(run, &first).expect("written");
+    }
+    assert_eq!(memory.forget(["b", "never"]), 1);
+    assert_eq!(memory.recorded_runs(), ["a", "c"]);
+    assert!(memory.read("b").expect("read").is_empty());
+}

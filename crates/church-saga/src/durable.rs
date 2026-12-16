@@ -283,6 +283,19 @@ pub enum RecoveryStatus {
     },
 }
 
+impl RecoveryStatus {
+    /// Whether the run is over: it completed, or it failed and every compensation it owed is confirmed. Such a run has nothing left to do or undo, and is the kind
+    /// a log may forget ([`FileSagaLog::compact_forgetting`](crate::FileSagaLog::compact_forgetting)).
+    #[must_use]
+    pub fn is_over(&self) -> bool {
+        match self {
+            Self::Completed => true,
+            Self::Failed { pending, .. } => pending.is_empty(),
+            Self::NotRecorded | Self::Forward { .. } => false,
+        }
+    }
+}
+
 struct Ctx {
     run: String,
     log: Arc<dyn SagaLog>,
