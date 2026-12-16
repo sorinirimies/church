@@ -10,7 +10,7 @@ exclude_re = [
   # church-saga's file log. The flag bits are disjoint from the kinds 1 to 3, so `|` and `^` set and clear the same bits
   "replace \\| with \\^ in (encode|replay)",
   # a record of the indexed length that does not read back as itself is both "not whole" and "not one event": the two tests are true together or not at all
-  "file_log.rs:365:36: replace \\|\\| with &&", "replace \\|\\| with && in <impl SagaLog for FileSagaLog>::read",
+  "file_log.rs:\\d+:36: replace \\|\\| with && in FileSagaLog::rewrite", "replace \\|\\| with && in <impl SagaLog for FileSagaLog>::read",
   # a packed record of the same size as the plain one: either is kept, the file is as large and reads the same
   "replace < with <= in FileSagaLog::rewrite",
   # syncing the directory after a rename: what it changes can only be seen by cutting the power

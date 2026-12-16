@@ -1258,7 +1258,10 @@ async fn compacting_can_forget_the_runs_that_are_over_and_keeps_the_ones_that_ar
         size - reclaimed
     );
     assert!(reclaimed > 0);
-    assert_eq!(log.read("open").expect("read"), [first.clone()]);
+    assert_eq!(
+        log.read("open").expect("read"),
+        std::slice::from_ref(&first)
+    );
     assert!(log.read("done").expect("read").is_empty());
     assert!(seen(&p).is_empty(), "asking ran nothing");
     drop((log, opened));
