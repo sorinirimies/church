@@ -159,7 +159,7 @@ version = "1.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.backon]]
-version = "1.7.0"
+version = "1.7.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.basic-toml]]
@@ -220,27 +220,27 @@ criteria = "safe-to-deploy"
 notes = "The AEAD of church-seal (RustCrypto). Not reviewed here."
 
 [[exemptions.church-actor]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-resilience]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-saga]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-schedule]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-seal]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-stm]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap]]
@@ -509,7 +509,7 @@ version = "1.0.19"
 criteria = "safe-to-deploy"
 
 [[exemptions.keccak]]
-version = "0.2.3"
+version = "0.2.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.kem]]
@@ -689,7 +689,7 @@ version = "0.17.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustc-hash]]
-version = "2.1.4"
+version = "2.1.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusticata-macros]]
@@ -945,7 +945,7 @@ version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing]]
-version = "0.1.44"
+version = "0.1.45"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-attributes]]
@@ -957,7 +957,7 @@ version = "0.1.37"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-subscriber]]
-version = "0.3.23"
+version = "0.3.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.tungstenite]]
