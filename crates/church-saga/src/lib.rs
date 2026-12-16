@@ -467,13 +467,14 @@ impl<'a, In: Send + 'a, Out: Send + 'a, E: Send + 'a> Saga<'a, In, Out, E> {
     }
 }
 
-/// Run `undos` newest first.
-async fn compensate<'a, E>(
-    mut undos: Vec<Undo<'a, E>>,
+/// Run the compensations `next` gives, one after the other, until it has none left or one fails under [`OnCompensationFailure::Stop`]: which steps were
+/// undone, and which compensations failed. The one loop behind every rollback.
+async fn compensate_each<'a, E>(
+    mut next: impl FnMut() -> Option<Undo<'a, E>>,
     policy: OnCompensationFailure,
 ) -> (Vec<&'static str>, Vec<CompensationFailure<E>>) {
     let (mut compensated, mut failures) = (Vec::new(), Vec::new());
-    while let Some(undo) = undos.pop() {
+    while let Some(undo) = next() {
         match (undo.run)().await {
             Ok(()) => compensated.push(undo.step),
             Err(error) => {
@@ -490,33 +491,27 @@ async fn compensate<'a, E>(
     (compensated, failures)
 }
 
-/// Compensate from the journal, leaving all not-yet-started undos available to the drop guard.
+/// Run `undos` newest first.
+async fn compensate<'a, E>(
+    mut undos: Vec<Undo<'a, E>>,
+    policy: OnCompensationFailure,
+) -> (Vec<&'static str>, Vec<CompensationFailure<E>>) {
+    compensate_each(|| undos.pop(), policy).await
+}
+
+/// Compensate from the journal, leaving all not-yet-started undos available to the drop guard: each is taken out only when its turn comes.
 #[cfg(feature = "std")]
 async fn compensate_guarded<'a, E>(
     shared: &std::sync::Mutex<Vec<Undo<'a, E>>>,
     policy: OnCompensationFailure,
 ) -> (Vec<&'static str>, Vec<CompensationFailure<E>>) {
-    let (mut compensated, mut failures) = (Vec::new(), Vec::new());
-    loop {
-        let undo = shared
+    let next = || {
+        shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
-        let Some(undo) = undo else { break };
-        match (undo.run)().await {
-            Ok(()) => compensated.push(undo.step),
-            Err(error) => {
-                failures.push(CompensationFailure {
-                    step: undo.step,
-                    error,
-                });
-                if policy == OnCompensationFailure::Stop {
-                    break;
-                }
-            }
-        }
-    }
-    (compensated, failures)
+            .pop()
+    };
+    compensate_each(next, policy).await
 }
 
 /// The compensations of the steps of a saga that had succeeded when its future was dropped ([`Saga::run_guarded`]), ready to run.

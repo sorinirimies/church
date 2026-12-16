@@ -12,8 +12,8 @@ use core::time::Duration;
 /// Returns the last operation error when the schedule stops.
 pub async fn retry_with_sleep<T, E, F, Fut, S, Sleep>(
     schedule: &Schedule<E>,
-    mut op: F,
-    mut sleep: S,
+    op: F,
+    sleep: S,
 ) -> Result<T, E>
 where
     E: 'static,
@@ -22,16 +22,8 @@ where
     S: FnMut(Duration) -> Sleep,
     Sleep: Future<Output = ()>,
 {
-    let mut step = schedule.start();
-    loop {
-        match op().await {
-            Ok(value) => return Ok(value),
-            Err(error) => match step(&error) {
-                Some(delay) => sleep(delay).await,
-                None => return Err(error),
-            },
-        }
-    }
+    // every error is one to retry: the loop is the one of `retry_if_with_sleep`
+    retry_if_with_sleep(schedule, |_| true, op, sleep).await
 }
 
 /// Retry only errors accepted by `should_retry`, using the supplied sleep.
