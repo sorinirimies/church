@@ -358,3 +358,87 @@ async fn a_mailbox_says_whether_it_is_empty_and_how_many_wait() {
     assert_eq!(a.ask(Msg::Get).await, Ok(2));
     assert!(a.is_empty());
 }
+
+/// Answers how much time the asker gave it, in ms, after working for as long as the message says.
+struct Slow;
+
+impl Actor for Slow {
+    type Message = (u64, Reply<Option<u64>>);
+
+    async fn handle(&mut self, (work_ms, reply): Self::Message, _: &Context<Self::Message>) {
+        let left = reply
+            .remaining()
+            .map(|d| u64::try_from(d.as_millis()).expect("small"));
+        tokio::time::sleep(Duration::from_millis(work_ms)).await;
+        reply.send(left);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_asked_by_a_deadline_is_given_up_at_it_and_the_actor_can_read_it() {
+    use church_actor::AskByError;
+    let at = |ms: u64| tokio::time::Instant::now() + Duration::from_millis(ms);
+    let h = spawn(Slow, 1);
+    let a = h.addr();
+    // answered in time: the actor saw how long it had; a plain ask carries no deadline
+    assert_eq!(a.ask_by(|r| (10, r), at(100)).await, Ok(Some(100)));
+    assert_eq!(a.ask(|r| (0, r)).await, Ok(None));
+    // too slow: given up at the deadline, not when the answer comes
+    let asked = tokio::time::Instant::now();
+    assert_eq!(
+        a.ask_by(|r| (500, r), at(100)).await,
+        Err(AskByError::TimedOut)
+    );
+    assert_eq!(asked.elapsed(), Duration::from_millis(100));
+    // the actor is still on that question and its mailbox holds one: the next cannot even be queued in time
+    let queued = tokio::spawn({
+        let a = a.clone();
+        async move { a.ask(|r| (0, r)).await }
+    });
+    while a.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let asked = tokio::time::Instant::now();
+    assert_eq!(
+        a.ask_by(|r| (0, r), at(50)).await,
+        Err(AskByError::TimedOut)
+    );
+    assert_eq!(asked.elapsed(), Duration::from_millis(50));
+    assert_eq!(queued.await.expect("ran"), Ok(None));
+    // a deadline already past: nothing is sent
+    let made = AtomicU32::new(0);
+    let late = a
+        .ask_by(
+            |r| {
+                made.fetch_add(1, Ordering::SeqCst);
+                (0, r)
+            },
+            tokio::time::Instant::now(),
+        )
+        .await;
+    assert_eq!(
+        (late, made.load(Ordering::SeqCst)),
+        (Err(AskByError::TimedOut), 0)
+    );
+    // the other endings are the ones of a plain ask
+    a.close();
+    assert_eq!(a.ask_by(|r| (0, r), at(100)).await, Err(AskByError::Closed));
+    let h = spawn(Counter::default(), 8);
+    assert_eq!(
+        h.addr().ask_by(Msg::Drop, at(100)).await,
+        Err(AskByError::NoReply)
+    );
+    assert_eq!(
+        [
+            AskByError::Closed,
+            AskByError::NoReply,
+            AskByError::TimedOut
+        ]
+        .map(|e| e.to_string()),
+        [
+            "the actor is not running",
+            "the actor did not answer",
+            "the actor did not answer in time"
+        ]
+    );
+}

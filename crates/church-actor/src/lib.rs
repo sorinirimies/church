@@ -44,9 +44,9 @@ mod udp;
 mod wire;
 
 pub use actor::{
-    Actor, ActorHandle, Addr, AskError, Context, Crash, CrashHook, DeadLetter, Exit, Group, Guard,
-    Reply, RestartPolicy, SendError, Strategy, Supervision, Timer, spawn, spawn_guarded,
-    spawn_supervised, spawn_with_policy,
+    Actor, ActorHandle, Addr, AskByError, AskError, Context, Crash, CrashHook, DeadLetter, Exit,
+    Group, Guard, Reply, RestartPolicy, SendError, Strategy, Supervision, Timer, spawn,
+    spawn_guarded, spawn_supervised, spawn_with_policy,
 };
 #[cfg(feature = "auth")]
 pub use auth::Authenticated;

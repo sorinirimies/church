@@ -23,7 +23,7 @@ use crate::wire::{Codec, CodecError, NodeId};
 use church_schedule::Schedule;
 use church_stm::{TMap, atomically_blocking};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
@@ -42,7 +42,7 @@ pub struct Undelivered {
 /// Why a send failed before anything was sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteError {
-    /// The node is shutting down (its limit on outstanding messages was closed).
+    /// The node is shutting down ([`Node::drain`]).
     Closed,
     /// The message could not be written to the journal, and so was not sent.
     Journal(String),
@@ -297,6 +297,10 @@ struct Inner<T> {
     asks: TMap<u64, (NodeId, Arc<watch::Sender<Answered>>)>,
     next_ask: AtomicU64,
     counters: Counters,
+    /// Set by [`Node::drain`]: no new message or question is taken from this node's own callers.
+    draining: AtomicBool,
+    /// Told each time a message ends, for whoever waits for the last one.
+    ended: Notify,
 }
 
 fn locked<X>(m: &Mutex<X>) -> MutexGuard<'_, X> {
@@ -402,6 +406,8 @@ impl<T: Transport> Node<T> {
                 asks: TMap::new(),
                 next_ask: AtomicU64::new(1),
                 counters,
+                draining: AtomicBool::new(false),
+                ended: Notify::new(),
             }),
         }
     }
@@ -442,6 +448,35 @@ impl<T: Transport> Node<T> {
     #[must_use]
     pub fn outstanding(&self) -> usize {
         locked(&self.inner.shared).core.outstanding()
+    }
+
+    /// Shut down in good order. From now on [`Remote::send`] and [`Asker::ask`] of this node are refused ([`RemoteError::Closed`], [`RemoteAskError::Closed`]), and this
+    /// waits until every message already sent is acknowledged or given up on, or until `wait` has passed: **how many were still outstanding** then (0 when all ended).
+    /// The node goes on receiving meanwhile (keep its [`NodeHandle`] until this returns): acknowledgements must still come in, messages from others are still delivered,
+    /// and questions already taken are still answered. Without this, stopping the handle leaves what was sent and not yet acknowledged to its fate: with a journal it is
+    /// sent again by the next life, without one it is lost if the first send was.
+    pub async fn drain(&self, wait: Duration) -> usize {
+        self.inner.draining.store(true, Ordering::Release);
+        let all_ended = async {
+            loop {
+                // listening before looking: a message that ends between the look and the wait is not missed
+                let ended = self.inner.ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                if self.outstanding() == 0 {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, all_ended).await;
+        self.outstanding()
+    }
+
+    /// Whether [`drain`](Self::drain) was called: the node takes no new sends.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.inner.draining.load(Ordering::Acquire)
     }
 
     /// Make `addr` reachable from other nodes as `name`, decoding what arrives with `codec`. Replaces what was exposed under that name.
@@ -816,6 +851,7 @@ impl<T: Transport> Node<T> {
             bump(&inner.counters.journal_errors);
         }
         pending.status.send_replace(status);
+        inner.ended.notify_waiters();
         if let (Some(hook), Some(undelivered)) = (&inner.config.on_undelivered, gave_up) {
             hook(&undelivered);
         }
@@ -1140,6 +1176,9 @@ impl<T: Transport, M: Send + 'static> Remote<T, M> {
     }
 
     async fn send_inner(&self, message: &M) -> Result<watch::Receiver<Status>, RemoteError> {
+        if self.node.is_draining() {
+            return Err(RemoteError::Closed);
+        }
         self.node
             .post(
                 &self.peer,
@@ -1269,6 +1308,9 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
     }
 
     async fn ask_inner(&self, question: &Q, wait: Duration, by: bool) -> Result<R, RemoteAskError> {
+        if self.node.is_draining() {
+            return Err(RemoteAskError::Closed);
+        }
         let inner = &self.node.inner;
         let id = inner.next_ask.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, mut answer_rx) = watch::channel(Answered::Waiting);

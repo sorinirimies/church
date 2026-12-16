@@ -709,3 +709,68 @@ async fn a_late_frame_of_a_senders_earlier_life_neither_arrives_nor_wipes_what_i
     assert_eq!((s.received, s.stale, s.duplicates), (3, 1, 2));
     assert_eq!(drain(&mut p.out).await, [1, 2, 3]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn draining_refuses_new_sends_and_waits_for_what_was_sent_to_end() {
+    use church_actor::{RemoteAskError, RemoteError};
+    // nothing outstanding: done at once, and the node says it is draining
+    let mut p = pair(quick(), 8, None);
+    assert!(!p.a.is_draining());
+    p.to_b.send(&1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let asked = tokio::time::Instant::now();
+    assert_eq!(p.a.drain(Duration::from_secs(5)).await, 0);
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    assert!(p.a.is_draining());
+    assert_eq!(p.to_b.send(&2).await, Err(RemoteError::Closed));
+    let ask =
+        p.a.remote_ask::<u32, u32>(p.b.id(), "nobody", codec(), codec());
+    assert_eq!(
+        ask.ask(&1, Duration::from_secs(1)).await,
+        Err(RemoteAskError::Closed)
+    );
+    assert_eq!(drain(&mut p.out).await, [1]);
+
+    // messages held back by a partition that heals during the wait: the drain ends when the last is acknowledged, not at its limit
+    let mut p = pair(quick(), 8, None);
+    p.net.partition(p.a.id(), p.b.id());
+    for n in 1..=3u32 {
+        p.to_b.send(&n).await.unwrap();
+    }
+    let net = p.net.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        net.heal();
+    });
+    let asked = tokio::time::Instant::now();
+    assert_eq!(p.a.drain(Duration::from_secs(5)).await, 0);
+    assert!(asked.elapsed() >= Duration::from_millis(200));
+    assert!(
+        asked.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        asked.elapsed()
+    );
+    let mut got = drain(&mut p.out).await;
+    got.sort_unstable();
+    assert_eq!(got, [1, 2, 3]);
+    // the node being drained still takes what others send it
+    let back = p.b.remote(p.a.id(), "nobody", codec());
+    back.send(&9).await.unwrap();
+
+    // a partition that does not heal in time: the wait ends at its limit and says how many are left
+    let p = pair(
+        NodeConfig {
+            resend: Schedule::constant(Duration::from_millis(20)).take(10_000),
+            ..NodeConfig::default()
+        },
+        8,
+        None,
+    );
+    p.net.partition(p.a.id(), p.b.id());
+    for n in 1..=2u32 {
+        p.to_b.send(&n).await.unwrap();
+    }
+    let asked = tokio::time::Instant::now();
+    assert_eq!(p.a.drain(Duration::from_millis(500)).await, 2);
+    assert_eq!(asked.elapsed(), Duration::from_millis(500));
+}

@@ -201,6 +201,30 @@ impl std::fmt::Display for AskError {
 
 impl std::error::Error for AskError {}
 
+/// Why an [`Addr::ask_by`] got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AskByError {
+    /// The mailbox was closed, or the actor ended before it answered.
+    Closed,
+    /// The actor took the question and dropped the [`Reply`] without answering.
+    NoReply,
+    /// The deadline came first. The question may still reach the actor; its answer is dropped.
+    TimedOut,
+}
+
+impl std::fmt::Display for AskByError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => AskError::Closed.fmt(f),
+            Self::NoReply => AskError::NoReply.fmt(f),
+            Self::TimedOut => write!(f, "the actor did not answer in time"),
+        }
+    }
+}
+
+impl std::error::Error for AskByError {}
+
 /// The way to answer an [`Addr::ask`]: put one in the message and call [`send`](Reply::send).
 #[derive(Debug)]
 pub struct Reply<R> {
@@ -331,6 +355,33 @@ impl<M: Send + 'static> Addr<M> {
         let (reply, rx) = Reply::channel();
         self.send(make(reply)).await.map_err(|_| AskError::Closed)?;
         rx.await.map_err(|_| AskError::NoReply)
+    }
+
+    /// [`ask`](Self::ask), but give up at `deadline`: on a full mailbox that does not take the question in time, and on an answer that does not come. The actor reads
+    /// the deadline from the reply ([`Reply::deadline`]) and can ask others **by the same time**, as with a question from another node
+    /// ([`Asker::ask_by`](crate::Asker::ask_by)). A question still in the mailbox at the deadline stays there: the actor gets it, and its answer is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`AskByError::TimedOut`] at the deadline (also when it has already passed: then nothing is sent); otherwise as [`ask`](Self::ask).
+    pub async fn ask_by<R>(
+        &self,
+        make: impl FnOnce(Reply<R>) -> M,
+        deadline: tokio::time::Instant,
+    ) -> Result<R, AskByError> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(AskByError::TimedOut);
+        }
+        let (reply, rx) = Reply::channel_by(Some(deadline));
+        let asked = async {
+            self.send(make(reply))
+                .await
+                .map_err(|_| AskByError::Closed)?;
+            rx.await.map_err(|_| AskByError::NoReply)
+        };
+        tokio::time::timeout_at(deadline, asked)
+            .await
+            .unwrap_or(Err(AskByError::TimedOut))
     }
 
     /// Stop accepting messages. The ones already queued are still handled, then the actor stops.
