@@ -675,12 +675,15 @@ mod gate_tests {
     fn a_transaction_that_runs_alone_waits_for_a_commit_in_flight_on_another_thread_and_shuts_the_gate()
      {
         let _t = turn();
-        let held = std::thread::spawn(|| {
+        // Wait until the holder really is in flight: a fixed sleep is flaky on slow CI runners.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let held = std::thread::spawn(move || {
             let guard = InFlight::enter().expect("open");
+            entered_tx.send(()).expect("signal");
             std::thread::sleep(std::time::Duration::from_millis(100));
             drop(guard);
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        entered_rx.recv().expect("holder entered");
         let started = std::time::Instant::now();
         let alone = Alone::claim().expect("claimed");
         assert!(
