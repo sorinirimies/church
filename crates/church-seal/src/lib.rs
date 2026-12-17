@@ -2,7 +2,12 @@
 //! back, or a handshake reply to send. It does no input or output, reads no clock (see *Time*) and draws its random numbers from a generator you can give it, so it
 //! works over anything that moves bytes (MQTT, UDP, a socket, a file) and in a simulation.
 //!
+//! **Security status:** the protocol and implementation have not had an independent cryptographic review or formal verification. The `ml-kem` implementation is
+//! unaudited, and there is no independently verified second implementation. Test vectors are not a security proof.
+//!
 //! ```
+//! # #[cfg(feature = "std")]
+//! # {
 //! use church_seal::{Channel, Identity};
 //!
 //! // each side has an identity, and is told the other's public half (out of band: a configuration file, not the network it protects)
@@ -32,6 +37,7 @@
 //! let sealed = alice.seal("bob", b"hello bob");
 //! assert!(sealed.sealed);
 //! assert_eq!(carry(&mut alice, "alice", &mut bob, "bob", sealed.frames), [b"hello bob".to_vec()]);
+//! # }
 //! ```
 //!
 //! # What it gives
@@ -57,8 +63,8 @@
 //! Every `now_ms` this crate takes is **monotonic milliseconds since any fixed start** (what `church_resilience::Clock::now_ms` gives, or
 //! `Instant::elapsed`), never the wall clock. It is only subtracted from an earlier one given to the same channel: for the spacing of answers, the age
 //! of keys and the window of the hello budget. The one wall-clock reading is internal and only with `std`: [`Channel::with`] numbers its first hello from
-//! the microseconds since 1970, so that a restarted peer numbers above its earlier life (without `std` give a start with
-//! [`Channel::numbering_hellos_from`]).
+//! the microseconds since 1970. A wall clock can move backwards or advance by less than the numbers issued; persist and restore channel state across restarts
+//! to preserve the numbering (without `std`, alternatively provide a persistent start with [`Channel::numbering_hellos_from`]).
 //!
 //! # On the open network
 //!
@@ -99,7 +105,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -483,7 +489,8 @@ fn generate_kem(rng: &mut impl CryptoRngCore) -> Dk {
 
 /// HMAC-SHA256 over the parts, under `key`.
 fn mac(key: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     for part in parts {
         mac.update(part);
     }
@@ -1168,9 +1175,10 @@ pub struct Channel {
     peers: BTreeMap<String, Peer>,
     /// Which peer each set of keys belongs to, for [`identify`](Self::identify).
     by_key: BTreeMap<[u8; KEY_ID], String>,
-    /// The number of the last hello made. Starts from the wall clock (microseconds since 1970), so a channel made after a restart numbers its hellos
-    /// above every one the earlier life sent.
+    /// The number of the last hello made. Starts from the wall clock (microseconds since 1970); persisted state is needed when that clock goes backwards.
     hello_n: u64,
+    // Initial value can be replaced until a number is issued or state is imported.
+    hello_start: Option<u64>,
     rejected: u64,
     /// Hellos refused for want of budget, and the window being counted.
     shed: u64,
@@ -1228,6 +1236,7 @@ impl Channel {
         settings: Settings,
         rng: impl CryptoRngCore + Send + 'static,
     ) -> Self {
+        let hello_n = wall_clock_micros();
         Self {
             me: me.to_string(),
             identity,
@@ -1235,7 +1244,8 @@ impl Channel {
             rng: Rng(Box::new(rng)),
             peers: BTreeMap::new(),
             by_key: BTreeMap::new(),
-            hello_n: wall_clock_micros(),
+            hello_n,
+            hello_start: Some(hello_n),
             rejected: 0,
             shed: 0,
             budget_from_ms: 0,
@@ -1250,11 +1260,18 @@ impl Channel {
         }
     }
 
-    /// Number this channel's hellos from `n` on (the next one is `n + 1`). They start from the wall clock, so that a peer that restarts numbers its
-    /// hellos above those of its earlier life; a fixed start makes a seeded run send the same bytes every time.
+    /// Number this channel's hellos from `n` on (the next one is `n + 1`). With `std` they start from the wall clock, which does not guarantee a higher number
+    /// after a restart; persist state or supply a persistent counter. A fixed start makes a seeded run send the same bytes every time. Once a hello or resumption request has been issued,
+    /// or state has been imported, this can only increase the counter, never lower it.
     #[must_use]
     pub fn numbering_hellos_from(mut self, n: u64) -> Self {
-        self.hello_n = n;
+        if self.hello_start == Some(self.hello_n) {
+            self.hello_n = n;
+            self.hello_start = Some(n);
+        } else {
+            self.hello_n = self.hello_n.max(n);
+            self.hello_start = None;
+        }
         self
     }
 
@@ -1304,14 +1321,16 @@ impl Channel {
     }
 
     /// Take back state from [`export_state`](Self::export_state) after a restart: hello numbers from each peer are refused up to what was saved (for a peer not
-    /// trusted yet, as soon as it is), and this channel's own hello numbering starts well above the saved one (it may have made more hellos after the last save).
-    /// Never lowers anything. What is applied is the highest of what the channel has and what was saved.
+    /// trusted yet, as soon as it is), and this channel's own hello numbering starts above the saved one with a finite safety margin. That margin is not a substitute
+    /// for persisting state before dependent output: it cannot cover an unbounded number of unsaved hellos or rollback of the saved state. Never lowers anything.
+    /// What is applied is the highest of what the channel has and what was saved.
     ///
     /// # Errors
     ///
     /// The bytes are not state of this version, or are damaged. Nothing is changed then.
     pub fn import_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
         let saved = state::decode(bytes)?;
+        self.hello_start = None;
         self.hello_n = self
             .hello_n
             .max(saved.hello_n.saturating_add(state::HELLO_HEADROOM));
@@ -1706,10 +1725,10 @@ impl Channel {
         frame.extend_from_slice(&header_tag);
         frame.extend_from_slice(message);
         let (head, body) = frame.split_at_mut(HEADER + TAG);
-        let sealed = ChaCha20Poly1305::new(&key.into()).encrypt_in_place_detached(
+        let sealed = ChaCha20Poly1305::new(&key.into()).encrypt_inout_detached(
             &Nonce::default(),
             &head[..HEADER],
-            body,
+            body.into(),
         );
         key.zeroize();
         let frames = finish_seal(frame, sealed);
@@ -2113,6 +2132,7 @@ fn finish_seal(
 #[cfg(test)]
 mod finish_seal_tests {
     use super::finish_seal;
+    use alloc::vec;
 
     /// The cipher refusing a message is not reachable through the API (the message limit is far below what it can seal), so this tests the step that
     /// handles the refusal.

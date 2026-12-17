@@ -264,6 +264,7 @@ impl StateStore for FileStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn long_names_are_cut_at_a_character_boundary_through_the_count_seam() {

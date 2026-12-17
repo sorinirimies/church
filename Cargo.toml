@@ -27,16 +27,16 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 # The author's own MQTT client and broker: the MQTT transport of church-actor, and an in-process broker for its tests.
 stem-mqtt-client = "0.10"
 stem-mqtt-broker = "0.10"
-hmac = { version = "0.12", default-features = false }
+hmac = { version = "0.13", default-features = false }
 # church-seal: hybrid key agreement (X25519 and ML-KEM-768, FIPS 203) and an AEAD.
 ml-kem = { version = "0.3.8", default-features = false, features = ["hazmat", "zeroize"] }
 rand_core = { version = "0.6", default-features = false }
 zeroize = { version = "1", default-features = false }
 subtle = { version = "2", default-features = false }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-hkdf = { version = "0.12", default-features = false }
-sha2 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # Runtime-neutral async locks (smol's): the bulkhead's semaphore and the cache's single flight, on any executor and without std.
 async-lock = { version = "3", default-features = false }
 spin = { version = "0.12", default-features = false, features = ["once", "spin_mutex"] }
@@ -83,7 +83,7 @@ too_many_lines = "warn"
 
 [workspace.lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ["cfg(loom)"]
+check-cfg = ["cfg(loom)", "cfg(kani)"]
 
 # The cryptography is compiled optimised in debug builds too: ML-KEM key generation is about 50 times slower unoptimised, which made the tests that make hundreds of
 # hellos (the flood tests of church-integration, church-seal's rekey tests) take seconds and depend on how long they took.

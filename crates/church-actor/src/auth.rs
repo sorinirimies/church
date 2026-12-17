@@ -10,7 +10,7 @@
 
 use crate::transport::Transport;
 use crate::wire::NodeId;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,7 +43,8 @@ impl<T> Authenticated<T> {
             inner,
             me: me.clone(),
             // HMAC takes a key of any length
-            mac: <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length"),
+            mac: <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+                .expect("HMAC accepts any key length"),
             rejected: AtomicU64::new(0),
         }
     }

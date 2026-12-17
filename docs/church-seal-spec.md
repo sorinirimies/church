@@ -1,6 +1,6 @@
 # church-seal wire protocol, version 2
 
-**Status: a description of what the code does, with test vectors.** It says what the implementation does, so that a second implementation (Kotlin, Swift, firmware) can be checked against it.
+**Status: a description of what the code does, with test vectors.** It says what the implementation does, so that a second implementation (Kotlin, Swift, firmware) can be checked against it. Neither the protocol nor its implementation has been independently reviewed or formally verified; `ml-kem` is unaudited and there is no independently verified second implementation.
 
 The reference is `crates/church-seal`. Where this document and the code disagree, the code is what runs and this document is wrong: that is a bug in the document, to report. `crates/church-seal/tests/vectors.json` holds a whole session as bytes, and `tests/vectors.rs` fails when the code stops producing them, so the vectors cannot drift from the code unseen.
 
@@ -51,7 +51,7 @@ For a pair, `agreed` is the X25519 agreement of the two static keys (the same on
 
 ## 4. Frames
 
-Three kinds, told by the first byte.
+Five kinds, told by the first byte: hello, data and confirmation below, plus the resumption request and answer in section 6A.
 
 ### 4.1 Data (kind 2)
 
@@ -88,7 +88,7 @@ A hello carries an **offer** and, when the sender has received one, an **answer*
    16          1        1 088 (or 0)                      16
 ```
 
-- `number`: `u64le`. Every hello a peer makes has a number **higher than the last** it made, and a restarted peer MUST number above its earlier life (the reference starts from microseconds since 1970 when it has a clock; a device without one keeps a counter in flash). A receiver refuses a hello numbered **no higher than the highest it has taken** from that peer, **before doing any work** on it: that is what makes a recorded hello worthless to replay.
+- `number`: `u64le`. Every hello a peer makes has a number **higher than the last** it made, and a restarted peer MUST number above its earlier life. The reference starts from microseconds since 1970 with `std`, but the wall clock can move backwards or advance by less than the numbers issued; persist and restore state to protect across restarts. Persist before dependent output and use trusted freshness: the finite import headroom cannot cover an unbounded number of unsaved hellos or rollback. A receiver refuses a hello numbered **no higher than the highest it has taken** from that peer after checking its name and tag, before key agreement (see 6.3).
 - `offer` (2 304 bytes) = `ct_id || once_x || once_ek`:
   - `ct_id` (1 088): an ML-KEM-768 encapsulation **to the receiver's identity** key; the secret inside is `s_id` (32 bytes).
   - `once_x` (32): a fresh one-time X25519 public key.

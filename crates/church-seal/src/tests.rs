@@ -73,6 +73,7 @@ fn stolen(c: &Channel) -> Channel {
         settings: c.settings,
         rng: Rng(Box::new(OsRng)),
         hello_n: c.hello_n,
+        hello_start: c.hello_start,
         rejected: 0,
         shed: 0,
         budget_from_ms: 0,
@@ -1703,7 +1704,7 @@ fn a_data_frame_is_what_the_spec_says_computed_from_the_keys_of_the_session() {
         let header = &frame[..17];
         // the header tag
         let spec_tag = {
-            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&header_key).expect("a key");
+            let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&header_key).expect("a key");
             m.update(header);
             m.finalize().into_bytes()
         };
@@ -1714,13 +1715,13 @@ fn a_data_frame_is_what_the_spec_says_computed_from_the_keys_of_the_session() {
         );
         // the message key and the chain, from the chain key before this message
         let spec_message_key = {
-            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&chain.0).expect("a key");
+            let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&chain.0).expect("a key");
             m.update(b"message");
             let k: [u8; 32] = m.finalize().into_bytes().into();
             k
         };
         let spec_next_chain = {
-            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&chain.0).expect("a key");
+            let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&chain.0).expect("a key");
             m.update(b"chain");
             let k: [u8; 32] = m.finalize().into_bytes().into();
             k

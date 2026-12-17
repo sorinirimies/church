@@ -6,12 +6,14 @@ A secure channel between named peers, with no input or output of its own: bytes 
 cargo add church-seal
 ```
 
-Rust 1.90 or newer. No async runtime, no network code, no clock, and random numbers from a generator you can give it. `unsafe` is forbidden.
+Rust 1.90 or newer. No async runtime or network code; time and random numbers can be supplied by the caller. With `std`, the initial hello number uses the wall clock. `unsafe` is forbidden.
+
+**Security status:** this protocol and implementation have not had an independent cryptographic review or formal verification. The `ml-kem` implementation is unaudited, and there is no independently verified second implementation. Test vectors are not a security proof. See the [verification plan](../../docs/church-seal-v3.md) before relying on it.
 
 **On a microcontroller:** `default-features = false` makes it `no_std` (with `alloc`), on any chip, ESP32-C3 included. Without the standard library there
 are no system random numbers and no clock: create channels with `Channel::with(me, identity, settings, rng)` from a hardware random source, and
 number hellos from a counter you keep in flash with `.numbering_hellos_from(n)` (above every number used before, so a restart is not taken for a
-replay).
+replay). Set that starting number before sending; after a hello or state import the method cannot lower the counter.
 
 ## What it is for
 
@@ -34,6 +36,8 @@ actors: use it for the payloads of your own protocol.
 ## How it is used
 
 ```rust
+# #[cfg(feature = "std")]
+# {
 use church_seal::{Channel, Identity};
 
 // 1. Each peer has an identity. The 96 secret bytes go where you keep secrets; the public half goes to the peers
@@ -67,6 +71,7 @@ deliver(&mut bob, &mut alice, "bob", "alice", first.frames);
 let sealed = alice.seal("bob", b"hello bob");
 assert!(sealed.sealed);
 assert_eq!(deliver(&mut bob, &mut alice, "bob", "alice", sealed.frames), [b"hello bob".to_vec()]);
+# }
 ```
 
 Three calls carry everything:
@@ -129,8 +134,8 @@ A peer that restarts forgets which hellos it has seen and which keys it held. Tw
 - **Post-quantum hellos without a pre-shared key.** A hello's tag is keyed from the X25519 agreement of the two identities. Someone who breaks X25519 can
   forge hellos: not read or forge messages (the keys need the ML-KEM secrets too), but make a peer do a handshake for nothing. `trust_with_psk` closes
   that as well.
-- **Refusing the first replay after a restart, by itself.** Hellos are numbered (from the wall clock, rising) and a hello numbered no higher than one
-  already taken from that peer is refused unread, however often it is played. A peer that restarts has forgotten the numbers, so it answers the first
+- **Refusing the first replay after a restart, by itself.** Hellos are numbered and a hello numbered no higher than one
+  already taken from that peer is refused, however often it is played. The initial wall-clock number is not guaranteed to advance across restarts; persist and restore channel state. A peer that restarts without it has forgotten the numbers, so it answers the first
   replay of a recording once (no keys come of it), unless you store `hellos_seen_from(peer)` and give it back with `remember_hellos_from` after the
   restart.
 - **Delivery.** A message that could not be sealed yet, or a frame that was refused, is yours to send again. (`church-actor` does that.)
@@ -167,12 +172,12 @@ Per message it is one AEAD and three HMACs (the two steps of the key chain and t
 1. **Hellos.** Each peer sends the other a secret encapsulated to its ML-KEM identity, plus a one-time X25519 key and a one-time ML-KEM key; each
    answers with a secret encapsulated to the other's one-time key. A hello carries a tag made from the X25519 agreement of the two identities, so
    only they can make one.
-2. **Keys.** HKDF-SHA256 over five secrets (the agreement of the identities, the two secrets to the identities, the agreement of the one-time keys,
-   the two secrets to the one-time keys), bound to both names, both identities and everything exchanged. One chain of keys per direction.
+2. **Keys.** HKDF-SHA256 over six shared secrets (the agreement of the identities, the two secrets to the identities, the agreement of the one-time keys,
+   and the two secrets to the one-time keys) and the pre-shared key (zero when absent), bound to both names, both identities and everything exchanged. One chain of keys per direction.
 3. **Messages.** Each takes the next key of its chain (HMAC-SHA256 steps: the key before cannot be worked out from the key after) and carries its
    number. The header (which keys, which number) has a tag of its own, checked before anything is derived for it. A message is sealed only under keys
    the peer is known to have (it confirmed them, or sent under them), so it never arrives twice during a change of keys.
-4. **Forgetting.** A message key is dropped when used, and every secret is overwritten when it goes (`zeroize`). When the first message under new keys
+4. **Forgetting.** Retained message and session keys are overwritten when discarded (`zeroize`), but this does not guarantee removal of every temporary or compiler-created copy. When the first message under new keys
    opens, the one-time secrets behind them are replaced; the keys they replace are kept for receiving only, until newer ones again are proven.
 
 ## Key lifetime and silence recovery

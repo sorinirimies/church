@@ -156,7 +156,7 @@ mod tests {
             whole.len(),
             4 + 4 + (2 + 1 + 32 + 1 + 64) + (2 + 2 + 32 + 1 + 32) + 8
         );
-        let empty = encode_sessions(past_u32, std::iter::empty());
+        let empty = encode_sessions(past_u32, core::iter::empty());
         assert_eq!(count_at(&empty), 0);
         assert_eq!(empty.len(), 4 + 4 + 8);
     }
@@ -396,6 +396,7 @@ impl Channel {
     }
 
     /// Take back roots from [`export_sessions`](Self::export_sessions) (for a peer not trusted yet, when it is). Does nothing unless [`Settings::resume`](crate::Settings::resume) is on.
+    /// This does not restore hello numbers: restore replay state as well, or use an atomic checkpoint with trusted freshness. A checksum does not prevent rollback.
     ///
     /// # Errors
     ///
