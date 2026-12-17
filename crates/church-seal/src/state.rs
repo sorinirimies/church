@@ -48,15 +48,25 @@ pub(crate) struct Saved {
 }
 
 pub(crate) fn encode(hello_n: u64, seen: &[(&str, u64)]) -> Vec<u8> {
+    encode_counted(hello_n, seen.len(), seen)
+}
+
+/// [`encode`] with the count it claims given. The header counts the entries it writes: at most `count` of them, and never more than the format's `u32`, so
+/// the count and the entries always agree.
+fn encode_counted(hello_n: u64, count: usize, seen: &[(&str, u64)]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&hello_n.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(seen.len()).unwrap_or(u32::MAX).to_le_bytes());
-    for (name, n) in seen {
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let mut written: u32 = 0;
+    for (name, n) in seen.iter().take(count.min(u32::MAX as usize)) {
+        written += 1;
         let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
         out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         out.extend_from_slice(name);
         out.extend_from_slice(&n.to_le_bytes());
     }
+    out[at..at + 4].copy_from_slice(&written.to_le_bytes());
     let sum = Sha256::digest(&out);
     out.extend_from_slice(&sum[..SUM]);
     out
@@ -238,5 +248,30 @@ impl StateStore for FileStateStore {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The header counts the entries it writes, whatever count the caller claims. A count past `u32::MAX` (a state of 4 billion peers) is tested with
+    /// two entries, since that many would take far too much memory.
+    #[test]
+    fn the_header_counts_the_entries_it_writes() {
+        let seen = [("a", 1), ("bb", 2)];
+        // magic (4) and hello number (8), then the count
+        let count_at = |bytes: &[u8]| u32::from_le_bytes(bytes[12..16].try_into().expect("header"));
+        assert_eq!(count_at(&encode_counted(7, 1, &seen)), 1);
+        assert_eq!(count_at(&encode_counted(7, usize::MAX, &seen)), 2);
+        let past_u32 = (u32::MAX as usize).saturating_add(1);
+        let whole = encode_counted(7, past_u32, &seen);
+        assert_eq!(count_at(&whole), 2);
+        let back = decode(&whole).expect("what was written reads back");
+        assert_eq!(back.hello_n, 7);
+        assert_eq!(back.seen, [("a".to_string(), 1), ("bb".to_string(), 2)]);
+        let empty = encode_counted(7, past_u32, &[]);
+        assert_eq!(count_at(&empty), 0);
+        assert_eq!(empty.len(), 12 + 4 + SUM);
     }
 }

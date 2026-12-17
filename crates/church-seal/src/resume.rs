@@ -72,6 +72,61 @@ fn resume_key(root: &[u8; 32]) -> [u8; 32] {
     derive(root, b"resume tag")
 }
 
+/// The bytes of [`Channel::export_sessions`](super::Channel::export_sessions). The header counts the peers it writes: at most `count` of `kept`, and never
+/// more than the format's `u32`, so the count and the entries always agree. A peer keeps at most `u8::MAX` roots (in practice [`MAX_ROOTS`]).
+fn encode_sessions<'a>(
+    count: usize,
+    kept: impl IntoIterator<Item = (&'a str, [u8; 32], &'a [[u8; 32]])>,
+) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let mut written: u32 = 0;
+    for (name, binding, roots) in kept.into_iter().take(count.min(u32::MAX as usize)) {
+        written += 1;
+        let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
+        let roots = &roots[..roots.len().min(usize::from(u8::MAX))];
+        out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&binding);
+        out.push(u8::try_from(roots.len()).unwrap_or(u8::MAX));
+        for root in roots {
+            out.extend_from_slice(root);
+        }
+    }
+    out[at..at + 4].copy_from_slice(&written.to_le_bytes());
+    let sum = Sha256::digest(&out);
+    out.extend_from_slice(&sum[..SUM]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_sessions;
+
+    /// The header counts the peers it writes, whatever count the caller claims (a count past `u32::MAX` is tested with two peers: that many would take
+    /// far too much memory).
+    #[test]
+    fn the_session_header_counts_the_peers_it_writes() {
+        let roots = [[1u8; 32], [2; 32]];
+        let peers = [("a", [9u8; 32], &roots[..]), ("bb", [8; 32], &roots[..1])];
+        // magic (4), then the count
+        let count_at = |bytes: &[u8]| u32::from_le_bytes(bytes[4..8].try_into().expect("header"));
+        assert_eq!(count_at(&encode_sessions(1, peers)), 1);
+        let past_u32 = (u32::MAX as usize).saturating_add(1);
+        let whole = encode_sessions(past_u32, peers);
+        assert_eq!(count_at(&whole), 2);
+        // magic, count, then per peer: name (2 + len), binding (32), root count (1), roots (32 each), then the checksum (8)
+        assert_eq!(
+            whole.len(),
+            4 + 4 + (2 + 1 + 32 + 1 + 64) + (2 + 2 + 32 + 1 + 32) + 8
+        );
+        let empty = encode_sessions(past_u32, std::iter::empty());
+        assert_eq!(count_at(&empty), 0);
+        assert_eq!(empty.len(), 4 + 4 + 8);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Pending {
     n: u64,
@@ -272,7 +327,6 @@ impl Channel {
     /// The roots kept for resuming, as bytes. **Secret**: store them where secrets are stored (see the specification, section 6A).
     #[must_use]
     pub fn export_sessions(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
         let kept: Vec<_> = self
             .peers
             .iter()
@@ -290,20 +344,7 @@ impl Channel {
                     .map(|(name, saved)| (name.as_str(), saved.binding, saved.roots.as_slice())),
             )
             .collect();
-        out.extend_from_slice(&u32::try_from(kept.len()).unwrap_or(u32::MAX).to_le_bytes());
-        for (name, binding, roots) in kept {
-            let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
-            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
-            out.extend_from_slice(name);
-            out.extend_from_slice(&binding);
-            out.push(u8::try_from(roots.len()).unwrap_or(u8::MAX));
-            for root in roots {
-                out.extend_from_slice(root);
-            }
-        }
-        let sum = Sha256::digest(&out);
-        out.extend_from_slice(&sum[..SUM]);
-        out
+        encode_sessions(kept.len(), kept)
     }
 
     /// [`export_sessions`](Self::export_sessions), only when it differs from the last time this was called. Save what it gives **before** sending the frame that the
