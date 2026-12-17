@@ -90,6 +90,7 @@ impl Journal {
 
 /// The records a journal's durable bytes hold, from the start, and whether reading stopped at a damaged frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Recovered {
     /// The payloads of the records read, in order.
     pub records: Vec<Vec<u8>>,
@@ -99,6 +100,7 @@ pub struct Recovered {
 
 /// A write or sync that failed, and the scenario step that made it fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StorageFailure {
     /// The step of the scenario.
     pub step: usize,

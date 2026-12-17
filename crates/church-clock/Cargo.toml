@@ -7,7 +7,7 @@ keywords = ["clock", "time", "monotonic", "no-std", "testing"]
 categories = ["date-and-time", "no-std"]
 version.workspace = true
 edition.workspace = true
-# Lower than the workspace: only church-resilience needs 1.93. Checked by the MSRV job.
+# Lower than the workspace: only church-resilience is lower still (1.90). Checked by the MSRV job.
 rust-version = "1.90"
 license.workspace = true
 authors.workspace = true
