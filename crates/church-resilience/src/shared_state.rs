@@ -174,7 +174,7 @@ impl<S: SharedStateStore> DistributedRateLimiter<S> {
         Self::with_clock(store, key, max_requests, window, epoch_clock())
     }
 
-    /// [`new`](Self::new) with a clock of your own (a [`ManualClock`](crate::ManualClock) in tests).
+    /// Like `new` (available with `std`), with a clock of your own (a [`ManualClock`](crate::ManualClock) in tests).
     #[must_use]
     pub fn with_clock(
         store: Arc<S>,
@@ -354,7 +354,7 @@ impl<S: SharedStateStore> DistributedCircuitBreaker<S> {
         Self::with_clock(store, key, config, epoch_clock())
     }
 
-    /// [`new`](Self::new) with a clock of your own.
+    /// Like `new` (available with `std`), with a clock of your own.
     #[must_use]
     pub fn with_clock(
         store: Arc<S>,

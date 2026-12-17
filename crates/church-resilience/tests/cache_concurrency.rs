@@ -416,6 +416,50 @@ impl church_resilience::CacheListener<u64, u64> for PausingListener {
     }
 }
 
+/// An immediately expiring value can force every follower to lead a replacement flight.
+#[test]
+fn joined_callers_reload_in_turn_when_each_value_expires() {
+    use std::future::{Future, poll_fn};
+    use std::task::{Context, Poll};
+
+    let clock = ManualClock::new();
+    let cache = Cache::new(
+        CacheConfig {
+            ttl: Some(Duration::ZERO),
+            ..CacheConfig::default()
+        },
+        Arc::new(clock.clone()),
+    );
+    let ready = AtomicBool::new(false);
+    let loads = AtomicUsize::new(0);
+    let mut leader = std::pin::pin!(cache.get_or_load(7, || poll_fn(|_| {
+        if ready.load(Ordering::SeqCst) {
+            Poll::Ready(Ok::<_, ()>(0))
+        } else {
+            Poll::Pending
+        }
+    })));
+    let mut first = std::pin::pin!(cache.get_or_load(7, || async {
+        loads.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, ()>(1)
+    }));
+    let mut second = std::pin::pin!(cache.get_or_load(7, || async {
+        loads.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, ()>(2)
+    }));
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    assert!(leader.as_mut().poll(&mut cx).is_pending());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    ready.store(true, Ordering::SeqCst);
+    assert_eq!(leader.as_mut().poll(&mut cx), Poll::Ready(Ok(0)));
+    clock.advance_ms(1); // zero TTL is normalized to 1 ms
+    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+    clock.advance_ms(1);
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+}
+
 /// Two callers joining a removed load must share their replacement load as well.
 #[test]
 fn joined_callers_share_the_reload_after_removal() {

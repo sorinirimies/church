@@ -1,5 +1,5 @@
 //! A cache with a time to live, a size limit with LRU, LFU or FIFO eviction, listeners, statistics and a **single-flight** loader: when many callers miss the same key at once,
-//! one runs the loader and the others wait for its answer. Ported from the Kotlin `Cache` and `LoadingCache`.
+//! one runs the loader and the others wait for its answer when the value remains cached. Ported from the Kotlin `Cache` and `LoadingCache`.
 //!
 //! The state is one structure behind a short `Mutex` that is never held across an `.await` (STM would copy the whole map on every read, and a cache needs neither multi-variable
 //! atomicity nor waiting). Every operation but loading is therefore a plain synchronous call.
@@ -475,8 +475,11 @@ where
     }
 
     /// The cached value, or else load it. **Single flight:** if several callers miss the same key together, one runs its `loader` and the others wait for that answer, so
-    /// the source is asked once. A failed load is not cached and does not stop a waiting caller from trying its own loader. A caller that is dropped
+    /// the source is asked once if the value remains cached. A failed load is not cached and does not stop a waiting caller from trying its own loader. A caller that is dropped
     /// while it loads hands the load to the next one waiting, and leaves nothing behind when no one is.
+    ///
+    /// If a joined value has expired or been removed before a follower checks it, the follower joins a replacement flight. If each replacement also
+    /// disappears immediately, every follower can load in turn. TTL zero is clamped to 1 ms; choose a TTL long enough for followers to observe the value.
     ///
     /// # Errors
     ///

@@ -51,6 +51,7 @@ tower = ["std", "dep:tower-layer", "dep:tower-service"]
 redis = ["tokio", "dep:redis"]
 
 [dev-dependencies]
+toml = { workspace = true, features = ["display"] }
 tower = { workspace = true }
 criterion = { workspace = true }
 futures-util = { workspace = true }

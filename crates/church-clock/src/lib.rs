@@ -7,15 +7,23 @@
 //! (`church_resilience::EpochClock`).
 //!
 //! ```
+//! # #[cfg(feature = "std")]
+//! # {
 //! use church_clock::{Clock, ManualClock};
 //!
 //! let clock = ManualClock::new();
 //! let started = clock.now_ms();
 //! clock.advance_ms(250); // a test moves time by hand, nothing sleeps
 //! assert_eq!(clock.now_ms() - started, 250);
+//! # }
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
+
+/// The README examples are compiled with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// A source of milliseconds since some fixed moment. **Monotonic: it never goes back**, and it is not the wall clock (it says nothing about the date).
 pub trait Clock: Send + Sync {
@@ -47,6 +55,8 @@ impl<C: Clock + ?Sized> Clock for Box<C> {
 /// share one budget instead of each adding a timeout of its own. A value, no clock inside: pass the clock to ask how much is left.
 ///
 /// ```
+/// # #[cfg(feature = "std")]
+/// # {
 /// use church_clock::{Clock, Deadline, ManualClock};
 /// use core::time::Duration;
 ///
@@ -56,6 +66,7 @@ impl<C: Clock + ?Sized> Clock for Box<C> {
 /// assert_eq!(deadline.remaining(&clock), Duration::from_millis(300));
 /// clock.advance_ms(300);
 /// assert!(deadline.is_expired(&clock));
+/// # }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Deadline(u64);

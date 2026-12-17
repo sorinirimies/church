@@ -1,9 +1,11 @@
 //! Composable schedules and the retry and repeat runners built on them.
 //!
-//! A [`Schedule`] says how long to wait between rounds and when to stop; [`retry`] and [`repeat`] run an async operation under one. Because schedules combine
+//! A [`Schedule`] says how long to wait between rounds and when to stop; the `retry` and `repeat` runners use one for an async operation. Because schedules combine
 //! (`exponential(..).jittered(0.1).and(recurs(5))`), the many named variants of retrying (constant, Fibonacci, capped, jittered, conditional) are one idea.
 //!
 //! ```
+//! # #[cfg(feature = "runners")]
+//! # {
 //! use church_schedule::{Schedule, retry};
 //! use std::time::Duration;
 //!
@@ -19,6 +21,7 @@
 //! })
 //! .await;
 //! assert_eq!(result, Ok(3));
+//! # }
 //! # }
 //! ```
 

@@ -9,6 +9,10 @@ use tokio::time::{Instant, sleep};
 /// Run `op`; when it fails, wait as the schedule says and run it again, until it succeeds or the schedule stops, and then return the last error.
 ///
 /// A schedule of `n` rounds means `n` retries: `n + 1` attempts in all.
+///
+/// # Errors
+///
+/// The last operation error when the schedule is exhausted.
 pub async fn retry<T, E, F, Fut>(schedule: &Schedule<E>, op: F) -> Result<T, E>
 where
     E: 'static,
@@ -19,6 +23,10 @@ where
 }
 
 /// Like [`retry`], but only an error that `should_retry` accepts is retried; any other is returned at once (and does not use up a round).
+///
+/// # Errors
+///
+/// The last operation error when the schedule is exhausted or the predicate refuses it.
 pub async fn retry_if<T, E, F, Fut>(
     schedule: &Schedule<E>,
     should_retry: impl Fn(&E) -> bool,
@@ -214,6 +222,10 @@ impl<E: 'static> Retrier<E> {
     }
 
     /// Run `op` under the schedule and the hooks.
+    ///
+    /// # Errors
+    ///
+    /// The last operation error, or one refused by the retry hook.
     pub async fn run<T, F, Fut>(&self, op: F) -> Result<T, E>
     where
         F: FnMut() -> Fut,

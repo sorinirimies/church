@@ -1,5 +1,6 @@
 //! The clocks: the manual one moves only by hand and its clones share time; the real one starts near zero and never goes back; the trait works through
 //! references, boxes and shared handles.
+#![cfg(feature = "std")]
 
 use church_clock::{Clock, ManualClock, SystemClock};
 use std::sync::Arc;

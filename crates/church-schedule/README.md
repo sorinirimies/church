@@ -9,6 +9,8 @@ schedules combine, the many named variants of retrying (constant, Fibonacci, cap
 retry and repeat functions of [arrow-resilience-kit](https://github.com/sorinirimies/arrow-resilience-kit), which are in turn wrappers over Arrow's `Schedule`.
 
 ```rust
+# #[cfg(feature = "runners")]
+# {
 use church_schedule::{Schedule, retry};
 use std::time::Duration;
 
@@ -22,6 +24,7 @@ let schedule = Schedule::exponential(Duration::from_millis(200), 2.0)
 let reply = retry(&schedule, || async { fetch().await }).await;
 # }
 # async fn fetch() -> Result<String, std::io::Error> { Ok(String::new()) }
+# }
 ```
 
 `cargo run -p church-schedule --example backoff` prints what each schedule says.

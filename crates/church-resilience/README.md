@@ -51,7 +51,7 @@ A policy's own refusals are [`Rejected`] variants (`Full`, `RateLimited`, `Circu
 | `breaker.slow_calls_fail(limit)` | on either breaker: a call that took `limit` or longer counts as a failure even when it succeeded |
 | `Hedge` | a second identical call after a delay; the first success wins (for idempotent reads) |
 | `Failover` / `FailoverRegistry` | ordered providers, each behind its own breaker; open ones are skipped, a background probe heals back to the preferred one |
-| `Cache` / `LoadingCache` | TTL, LRU/LFU/FIFO eviction, listeners, statistics, and single-flight loading (concurrent misses of one key run the loader once) |
+| `Cache` / `LoadingCache` | TTL, LRU/LFU/FIFO eviction, listeners, statistics, and single-flight loading (concurrent misses share a load while the value remains cached) |
 | `Chaos` | injects latency and failures (seedable), to test everything above |
 | `DistributedRateLimiter`, `DistributedCircuitBreaker` over a `SharedStateStore` | one budget and one breaker for every instance of a service; `RedisSharedStateStore` (feature `redis`) or your own store in four methods |
 
@@ -117,27 +117,47 @@ base = "100ms"
 delay = "80ms"
 ```
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "config")]
+# fn demo() -> Result<(), Box<dyn std::error::Error>> {
+# use church_resilience::{PolicyExt, ResilienceConfig};
 let patterns = ResilienceConfig::from_file("resilience.toml")?.build();
 let policy = patterns.retry("payments")?.clone().then(patterns.circuit_breaker("payments")?.clone());
+# Ok(())
+# }
 ```
 
 **`tower`**: `PolicyLayer` puts any policy, or a chain of them, into a `tower` stack (`axum`, `tonic`, `hyper`). The service's error `E` becomes `Rejected<E>`; the
 service and the request must be `Clone`, because a retry or a hedge calls again.
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "tower")]
+# {
+# use church_resilience::{Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, PolicyExt, PolicyLayer, Retry, RetryConfig, system_clock};
+# use tower::{ServiceBuilder, service_fn};
+# let retry = Retry::new(RetryConfig::default());
+# let breaker = CircuitBreaker::new(CircuitBreakerConfig::default(), system_clock());
+# let bulkhead = Bulkhead::new(BulkheadConfig::default());
+# let client = service_fn(|request: String| async move { Ok::<_, String>(request) });
 let service = ServiceBuilder::new()
     .layer(PolicyLayer::new(retry.then(breaker).then(bulkhead)))
     .service(client);
+# }
 ```
 
 **`redis`**: `RedisSharedStateStore`, a `SharedStateStore` on a Redis server, so `DistributedRateLimiter` and `DistributedCircuitBreaker` share one budget and one
 breaker across every instance. The same key prefix (`arrow-resilience:`), values and compare-and-set script as the Kotlin kit, so a Rust and a Kotlin service can share
 one Redis. `with_ttl` lets unused keys expire. Tested against a real server with `just test-redis`.
 
-```rust,ignore
+```rust,no_run
+# #[cfg(feature = "redis")]
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+# use church_resilience::{DistributedRateLimiter, RedisSharedStateStore};
+# use std::{sync::Arc, time::Duration};
 let store = Arc::new(RedisSharedStateStore::connect("redis://127.0.0.1/").await?);
 let limiter = DistributedRateLimiter::new(store, "search", 100, Duration::from_secs(1));   // 100 a second for the whole fleet
+# Ok(())
+# }
 ```
 
 **`stream`**: `through_policy` runs a whole stream under a policy (a breaker admits the subscription and counts an error as a failure; a bulkhead holds its slot until the
@@ -155,7 +175,7 @@ Edges that are decided, and tested:
   nothing and frees no slot. A call through a closed, healthy breaker only reads its state, so such calls do not contend with each other.
 - **Rate limiter:** a call that waits for its token is one request in the statistics, and not a refusal.
 - **Hedge:** the next attempt starts one `delay` after the previous one started; an attempt failing in between does not push it back (if none is left running it starts at once).
-- **Cache:** a load that is dropped hands over to the next caller waiting on the same key and leaves nothing behind when there is none; finding an expired entry is a look
+- **Cache:** a load that is dropped hands over to the next caller waiting on the same key and leaves nothing behind when there is none. If a joined value expires or is removed before a follower checks it, the follower joins a replacement flight; if every replacement disappears immediately, followers can each load in turn. TTL zero is clamped to 1 ms; choose a TTL long enough for followers to observe the value. Finding an expired entry is a look
   at the oldest one, not a walk over the cache. An abstract loom model checks the clock/lock ordering and age index (not the production cache or loader):
   `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 cargo test -p church-resilience --release --test loom_cache`.
 - **Adaptive limiter:** only what the dependency did moves the limit; a call turned away by a breaker or a bulkhead further in gives its slot back and leaves the limit alone.

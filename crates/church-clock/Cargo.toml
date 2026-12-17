@@ -21,7 +21,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["std"]
-# `SystemClock` (the real one) and `ManualClock` (for tests). Without it (`default-features = false`) the crate is the `Clock` trait alone, `no_std`,
+# `SystemClock` (the real one) and `ManualClock` (for tests). Without it (`default-features = false`) the crate provides `Clock` and `Deadline`, `no_std`,
 # for a chip that brings its own timer.
 std = []
 
