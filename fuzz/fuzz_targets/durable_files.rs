@@ -133,7 +133,7 @@ fuzz_target!(|data: &[u8]| {
 
     let p = path("journal");
     // A checksum-valid unknown kind is always the first record. Recovery must report it even if the suffix is torn.
-    let body = [0xFF; 9];
+    let body = [0x7F; 9]; // no CRC flag on the kind: the earlier format, checked with FNV-1a
     let sum = body.iter().fold(0x811c_9dc5u32, |hash, b| {
         (hash ^ u32::from(*b)).wrapping_mul(0x0100_0193)
     });
