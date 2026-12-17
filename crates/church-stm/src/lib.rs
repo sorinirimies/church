@@ -4,6 +4,8 @@
 //! never sees a state that did not exist. No locks to order, no deadlocks, and operations compose: two transactions can be glued into one.
 //!
 //! ```
+//! # #[cfg(feature = "std")]
+//! # {
 //! use church_stm::{atomically_blocking, check, TVar};
 //!
 //! let from = TVar::new(100);
@@ -16,6 +18,7 @@
 //!     Ok(())
 //! });
 //! assert_eq!((from.read_atomic(), to.read_atomic()), (70, 30));
+//! # }
 //! ```
 //!
 //! # Waiting
@@ -37,7 +40,8 @@
 //! variables run in parallel, and a commit never waits for a lock (it runs again instead), so commits cannot deadlock. That is simple and correct, and
 //! fast enough for the control state of a program (counters, queues, admission, state machines); it is not a replacement for a lock-free data structure
 //! on a hot path. A transaction that stops waiting (woken, finished or dropped) takes its waker back from every variable it read. A transaction that
-//! keeps losing to others (a long read under a stream of writes) runs its next attempt alone, with no commit beside it, so every transaction ends.
+//! keeps losing to others (a long read under a stream of writes) runs its next attempt alone with `std`, with no commit beside it. This does not bound a transaction
+//! waiting in `retry` or a closure that does not finish; the run-alone path is not available without `std`.
 //!
 //! Do not start a transaction inside a transaction's closure: the inner one commits on its own, whatever becomes of the outer attempt.
 

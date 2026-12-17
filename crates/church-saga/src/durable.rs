@@ -2,6 +2,8 @@
 //! were done are not run again, and what was half undone is undone to the end.
 //!
 //! ```
+//! # #[cfg(feature = "std")]
+//! # {
 //! use church_saga::{DurableSaga, MemoryLog};
 //! use std::sync::Arc;
 //!
@@ -18,6 +20,7 @@
 //! let again = saga().run(1).await.unwrap();
 //! assert_eq!(again.result, Ok(20));
 //! # });
+//! # }
 //! ```
 //!
 //! # What is promised

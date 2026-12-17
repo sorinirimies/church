@@ -268,6 +268,10 @@ where
 
 /// [`atomically_try`] for plain threads.
 ///
+/// # Errors
+///
+/// Returns the error produced by the transaction and discards its writes.
+///
 /// ```
 /// # use church_stm::{atomically_try_blocking, TVar};
 /// let balance = TVar::new(10);

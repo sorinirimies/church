@@ -32,6 +32,10 @@ retry = ["dep:church-schedule"]
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "rt", "test-util"] }
 
+[[example]]
+name = "recover"
+required-features = ["std"]
+
 [package.metadata.docs.rs]
 all-features = true
 

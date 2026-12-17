@@ -39,6 +39,10 @@ proptest = { workspace = true }
 criterion = { workspace = true }
 async-stm = { workspace = true }
 
+[[example]]
+name = "basic"
+required-features = ["std"]
+
 [[bench]]
 name = "contention"
 harness = false

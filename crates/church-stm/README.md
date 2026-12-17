@@ -7,6 +7,8 @@ cargo add church-stm
 Software transactional memory for Rust: `TVar`, `atomically`, `retry` and `or_else`, for plain threads and for async code.
 
 ```rust
+# #[cfg(feature = "std")]
+# {
 use church_stm::{atomically_blocking, check, TVar};
 
 let from = TVar::new(100);
@@ -18,6 +20,7 @@ atomically_blocking(|tx| {
     tx.modify(&to, |b| b + 30)?;   // both change together, or neither does
     Ok(())
 });
+# }
 ```
 
 A transaction takes effect all at once or not at all, and never sees a state that did not exist. `retry` (and `check`) waits until a variable the transaction read changes;
@@ -29,13 +32,15 @@ transaction. They are ports of the Kotlin helpers in [arrow-resilience-kit](http
 **Rules:** the closure may run several times and must have no effects of its own (no printing, no sending): do those after `atomically` returns.
 **Cost:** a commit locks only the variables it writes, checks its reads and installs the writes (the scheme of TL2), so reads run in parallel and so do commits to different
 variables; a commit never waits for a lock, so commits cannot deadlock. A transaction costs 8 to 25 times a short `Mutex` section: fine for control state, not for a hot loop.
-**Every transaction ends:** a long read under a steady stream of writes would lose for ever (each write makes something it read too new: a scan of 10,000 keys
-against four writers never finished). After 24 lost attempts a transaction runs its next attempt alone, with no commit beside it; that scan now takes 3 ms. Ordinary
+**Starvation protection with `std`:** a long read under a steady stream of writes would lose for ever (each write makes something it read too new: a scan of 10,000 keys
+against four writers never finished). After 24 lost attempts a transaction runs its next attempt alone, with no commit beside it; that scan now takes 3 ms. This does not bound a transaction that waits in `retry` or whose closure does not finish. Ordinary
 contention never gets there, and the benchmark numbers did not move.
 **Message passing:** `TQueue` and `TBQueue` are mailboxes, `TChan` broadcasts. A receive is a transaction step, which a lock-free queue cannot give: take a message
 *and* record that it was handled in one step, or wait on two mailboxes at once with `or_else`:
 
 ```rust
+# #[cfg(feature = "std")]
+# {
 use church_stm::{TChan, TQueue, TVar, atomically_blocking};
 
 let (orders, urgent) = (TChan::<u32>::new(), TQueue::<u32>::new());
@@ -50,6 +55,7 @@ let next = atomically_blocking(|tx| {
     Ok(message)
 });
 assert_eq!(next, 99);
+# }
 ```
 
 **Waiting:** a transaction asleep in a `retry` is woken by the commit that changes a variable it read; when it wakes, finishes or is dropped (a cancelled task) it takes its
@@ -68,7 +74,7 @@ cheap however big the map gets); adding or removing a key copies its bucket's li
 Cortex-M3 and up). `atomically` and `atomically_try` are futures for an executor such as Embassy; the containers, the helpers and the one-variable
 shorthands (`write_atomic` and the like) all work. Not available: `atomically_blocking` (there are no threads to park); for a transaction that never waits, `atomically_now` runs it to its end on the
 spot, with or without the standard library. Variables are guarded by spin
-locks, and a transaction that keeps losing does not run alone (on one core an attempt is never interrupted by another, so it cannot starve).
+locks, and a transaction that keeps losing does not run alone: contention can starve it. Do not start a transaction in an interrupt that can preempt code holding an STM spin lock.
 
 ## License
 
