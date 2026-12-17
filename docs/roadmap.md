@@ -82,7 +82,8 @@ Church [0.11.1](https://github.com/sorinirimies/church/releases/tag/v0.11.1) shi
 - Done: `IncrementalDedupeStore` syncs only the changed sender and compacts superseded records. The `throughput` benchmark compares incremental and full saves with 128 senders.
 - Done: explicit saga log compaction compresses records without forgetting any run or event. It syncs a replacement before installing it; older binaries cannot read compressed records. Resend allocation and copy measurements remain performance work.
 - Done: opt-in ACK coalescing for peers explicitly configured as compatible, without a flush delay. Single-variable STM commits drain their existing waiter list without rebuilding it. Multi-variable STM locking and global clock changes still need a memory-ordering argument, model checks, and contention measurements. Profile policy allocation, hedge polling, cache contention and bulkhead counters before changing public semantics or optimizing layout.
-- Other open work: cache modeling for LRU/LFU and concurrency, and a backward-reading checksum upgrade for actor logs if stronger corruption detection is required. `TimeLimiter` already supplies timeout behavior.
+- Done: LRU, LFU and FIFO eviction and expiry are checked against a list model, over seeded random operations in `cargo test` and in the `cache_lru_lfu_model` fuzz target.
+- Other open work: cache concurrency, and a backward-reading checksum upgrade for actor logs if stronger corruption detection is required. `TimeLimiter` already supplies timeout behavior.
 
 ## Future features and possible crates
 
@@ -94,7 +95,7 @@ Church has eight released building blocks today. New features and crates are wel
 | **Shared journal and snapshot primitives** | Reuse record framing, torn-tail recovery, and atomic checkpoint replacement across actor and saga, with backward readers for existing logs. | Consider `church-journal` once both consumers agree on the durability contract. Leave dedupe and saga replay policy with their owners. |
 | **Embedded reliable delivery** | Drive the delivery core over a bounded datagram transport without Tokio or sockets; test with a simulator and one real embedded target. | Consider `church-delivery` if an embedded or custom-transport consumer can use it independently. Keep the Tokio `Node` wrapper in actor. |
 | **Workflow recovery controls** | `FileSagaLog::recorded_runs` and `DurableSaga::recovery_status` expose recorded state without executing steps. After reconciliation, rebuild the same plan and use `run` to resume. | Next: wire the controls into an operator workflow. An unrecorded result does not prove its side effect did not happen. |
-| **Replayable fault scenarios** | `church_sim::Scenario` replays a seed and a bounded in-memory script for loss, partitions, restart, and virtual time. | Next: add a persisted fixture format and storage-failure adapters when a test consumer needs them. |
+| **Replayable fault scenarios** | `church_sim::Scenario` replays a seed and a bounded in-memory script for loss, partitions, restart, and virtual time. | Done: a versioned text fixture (`Scenario::to_fixture` / `Scenario::from_fixture`). Next: storage-failure adapters when a test consumer needs them. |
 | **Seal transport policy hooks** | `Channel::peer_lifecycle` reports time-aware traffic readiness, root availability, and recovery backoff without mutating the channel. | Callers can compare snapshots at each transition. Never use these diagnostics as authorization. Keep cryptographic claims on the separate [verification track](church-seal-v3.md). |
 
 ## Released in 0.11
