@@ -551,4 +551,81 @@ mod tests {
         assert_eq!(framed.len(), 4 + 3 + 4);
         assert_eq!(framed[..4], 3u32.to_le_bytes());
     }
+
+    #[cfg(target_os = "linux")]
+    mod unconfirmed {
+        use super::super::{FileSagaLog, LogEvent, OpenOptions, PoisonError, SagaLog};
+
+        /// A log file for one test, removed when the test ends.
+        struct Temp(std::path::PathBuf);
+
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        fn temp(name: &str) -> Temp {
+            let path = std::env::temp_dir().join(format!(
+                "church-saga-unconfirmed-{}-{name}.log",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Temp(path)
+        }
+
+        fn done(step: &str) -> LogEvent {
+            LogEvent::Done {
+                step: step.into(),
+                output: vec![1],
+            }
+        }
+
+        /// A log whose first event is written and whose next write is refused: the file is swapped for `/dev/full`, which takes no bytes (Linux only).
+        #[cfg(target_os = "linux")]
+        fn log_with_a_refused_write(file: &Temp) -> FileSagaLog {
+            let log = FileSagaLog::open(&file.0, false).expect("opened");
+            log.append("run", &done("first"))
+                .expect("the first write is confirmed");
+            log.log.lock().unwrap_or_else(PoisonError::into_inner).file = OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .expect("/dev/full");
+            let err = log
+                .append("run", &done("refused"))
+                .expect_err("the refused write is reported");
+            assert!(
+                !err.contains("reopen"),
+                "the first failure is the write itself: {err}"
+            );
+            log
+        }
+
+        /// After an unconfirmed write, every later use of the log says to reopen it: an append, a read, the run list and compaction. Reopening the file
+        /// recovers the log: what was confirmed is there, what was refused is not, and the log takes writes again.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_unconfirmed_write_makes_the_log_refuse_until_it_is_reopened() {
+            let file = temp("reopen");
+            let log = log_with_a_refused_write(&file);
+            let reopen = |e: String| e.contains("reopen");
+            assert!(reopen(
+                log.append("run", &done("later")).expect_err("refused")
+            ));
+            assert!(reopen(log.read("run").expect_err("refused")));
+            assert!(reopen(log.recorded_runs().expect_err("refused")));
+            let compact = log.compact().expect_err("refused");
+            assert!(compact.to_string().contains("reopen"), "{compact}");
+            let forget = log.compact_forgetting(["run"]).expect_err("refused");
+            assert!(forget.to_string().contains("reopen"), "{forget}");
+            drop(log);
+
+            let log = FileSagaLog::open(&file.0, false).expect("reopened");
+            assert_eq!(log.recorded_runs(), Ok(vec!["run".to_string()]));
+            assert_eq!(log.read("run"), Ok(vec![done("first")]));
+            log.append("run", &done("after")).expect("writes again");
+            assert_eq!(log.read("run"), Ok(vec![done("first"), done("after")]));
+            assert!(log.compact().is_ok(), "compacts after the reopening");
+        }
+    }
 }

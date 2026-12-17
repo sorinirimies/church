@@ -1712,17 +1712,7 @@ impl Channel {
             body,
         );
         key.zeroize();
-        let frames = match sealed {
-            Ok(body_tag) => {
-                frame.extend_from_slice(&body_tag);
-                vec![frame]
-            }
-            Err(_) => {
-                // what was not sealed must not be left lying in memory as it was
-                frame.zeroize();
-                Vec::new()
-            }
-        };
+        let frames = finish_seal(frame, sealed);
         Sealing {
             sealed: !frames.is_empty(),
             frames,
@@ -2099,6 +2089,41 @@ impl Channel {
             message: Some(message),
             ..Opened::default()
         }
+    }
+}
+
+/// The end of a seal: the message's frame with its tag after it, or, when the cipher refused the message, no frame at all. What was not sealed is wiped,
+/// so it is not left in memory as it was.
+fn finish_seal(
+    mut frame: Vec<u8>,
+    sealed: Result<chacha20poly1305::Tag, chacha20poly1305::aead::Error>,
+) -> Vec<Vec<u8>> {
+    match sealed {
+        Ok(body_tag) => {
+            frame.extend_from_slice(&body_tag);
+            vec![frame]
+        }
+        Err(_) => {
+            frame.zeroize();
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod finish_seal_tests {
+    use super::finish_seal;
+
+    /// The cipher refusing a message is not reachable through the API (the message limit is far below what it can seal), so this tests the step that
+    /// handles the refusal.
+    #[test]
+    fn a_message_the_cipher_refused_is_not_sent_and_a_sealed_one_gets_its_tag() {
+        let refused = finish_seal(vec![2, 9, 9], Err(chacha20poly1305::aead::Error));
+        assert!(refused.is_empty(), "nothing is sent for a refused message");
+        let sent = finish_seal(vec![2, 9], Ok(chacha20poly1305::Tag::from([7u8; 16])));
+        let mut want = vec![2, 9];
+        want.extend_from_slice(&[7u8; 16]);
+        assert_eq!(sent, vec![want]);
     }
 }
 
