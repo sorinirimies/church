@@ -96,3 +96,21 @@ The roadmap's premise (the signature must change) is wrong for 1.90: the signatu
 * Dependencies may raise their MSRV above 1.90 on a future update; the lockfile and `--locked` CI check pin today's.
 * `1.91` was installed on this machine as a side effect of the measurement (rustup auto-install); nothing in the repository depends on it.
 * The scratch experiments touched copies only; the repository's source was not changed. Numbers from the busy host are indicative, the 1.90 compile and test results are not.
+
+## 8. Bench sample (one short run, busy host)
+
+`cargo bench -p church-resilience --bench overhead -- --warm-up-time 1 --measurement-time 2`, at HEAD (`aba1744`, so `Then` already boxes both calls), on rustc 1.100.1 (stable here, not 1.93). The host was busy: load average 15.6 before the run and 20.3 after it, and criterion reported 3 high outliers in 100 measurements. Middle estimates of the criterion interval:
+
+| Pattern | ns per call |
+|---|---|
+| no policy | 103.5 |
+| bulkhead | 126.6 |
+| retry | 242.5 |
+| time limiter | 247.0 |
+| rate limiter | 211.5 |
+| circuit breaker | 265.5 |
+| adaptive limiter | 308.0 |
+| sliding-window breaker | 361.3 |
+| retry + breaker + rate limiter + bulkhead (chain of four) | 636.2 |
+
+This run does not decide the step 5 acceptance (chain of four within +5%). It is one run with a shortened measurement window, on a busy host and a different compiler, so its numbers are not comparable with the 534-645 ns figures in section 2. A decision needs 3 runs before and after the change on a quiet host, with the default measurement time.
