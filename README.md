@@ -84,7 +84,7 @@ cargo add church-saga          # no dependencies
 
 </details>
 
-**Rust:** 1.90 or newer for every crate but one: `church-clock`, `church-stm`, `church-schedule`, `church-saga`, `church-seal`, `church-actor` and `church-sim`. `church-resilience` needs 1.93 (a compiler limit in its generic async policies, measured in `docs/roadmap.md`).
+**Rust:** 1.90 or newer for every published crate: `church-clock`, `church-stm`, `church-schedule`, `church-saga`, `church-seal`, `church-actor`, `church-sim` and `church-resilience` (its generic async policies are boxed where they are awaited, see `docs/design/resilience-msrv-190.md`). The unpublished `church-integration` tests keep the workspace's 1.93.
 
 ### Three ways to build
 
@@ -277,7 +277,7 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 | **Fuzzing** | four targets, run nightly: STM transaction scripts, `church-seal` fed arbitrary and altered frames, the actor wire decoder, and the resilience TOML configuration |
 | **Mutation testing** | `cargo mutants` runs nightly on `church-seal` and `church-stm`, and on every new module before it ships: a mutant that survives is a missing test, or an equivalent change written down with its reason |
 | **Specification** | `docs/church-seal-spec.md` and a file of test vectors: a whole seal session, byte for byte, which a test checks, and the formulas of the document recomputed in tests from a real session's keys |
-| **Minimum Rust** | Every crate but `church-resilience` is checked on 1.90 in CI (`church-resilience` needs 1.93); Windows runs the whole suite |
+| **Minimum Rust** | Every published crate is checked on 1.90 in CI; Windows runs the whole suite |
 | **Bad networks** | The actor tests lose, repeat and split frames. The MQTT transport runs against a real broker, a broker restart included. The Redis store runs against a real Redis in CI |
 | **Safeguards switched off** | De-duplication, session checks, tag checks, each half of the hybrid key, the key chain, forgetting the handshake secrets: each, removed on purpose, makes a test fail |
 | **Regressions** | Every race or lost message that was found has a test that fails on the code before the fix |

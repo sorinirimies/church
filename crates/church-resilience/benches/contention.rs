@@ -2,10 +2,12 @@
 //! This is where the STM's price shows: every caller reads and writes the same variable. `tokio::sync::Semaphore` is the yardstick for the bulkhead.
 
 use church_resilience::{
-    Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Policy, PolicyExt, RateLimiter,
-    RateLimiterConfig, Rejected, SlidingWindowCircuitBreaker, SlidingWindowConfig, system_clock,
+    BoxFuture, Bulkhead, BulkheadConfig, CircuitBreaker, CircuitBreakerConfig, Policy, PolicyExt,
+    RateLimiter, RateLimiterConfig, Rejected, SlidingWindowCircuitBreaker, SlidingWindowConfig,
+    system_clock,
 };
 use criterion::Criterion;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -21,6 +23,19 @@ async fn op(n: usize, fail_every: usize) -> Result<usize, Rejected<()>> {
     }
 }
 
+/// `policy.execute(op)`, boxed. Awaiting it directly in a generic `async` block does not compile on Rust 1.90 or 1.91 (rust-lang/rust#100013);
+/// the same workaround as the crate's own generic call sites.
+fn execute_boxed<'a, P, T, E, F, Fut>(policy: &'a P, op: F) -> BoxFuture<'a, Result<T, Rejected<E>>>
+where
+    P: Policy,
+    F: Fn() -> Fut + Send + Sync + 'a,
+    Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+    T: Send + 'a,
+    E: Send + Sync + 'a,
+{
+    Box::pin(policy.execute(op))
+}
+
 /// Every task makes its calls through `policy`; returns when all are done.
 fn hammer<P: Policy + Clone + 'static>(
     rt: &tokio::runtime::Runtime,
@@ -33,7 +48,7 @@ fn hammer<P: Policy + Clone + 'static>(
                 let policy = policy.clone();
                 tokio::spawn(async move {
                     for n in 1..=CALLS {
-                        let _ = policy.execute(|| op(n, fail_every)).await;
+                        let _ = execute_boxed(&policy, || op(n, fail_every)).await;
                     }
                 })
             })

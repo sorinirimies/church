@@ -199,8 +199,9 @@ Not ported: `DispatcherBulkhead` (it bounds a JVM thread pool, which Rust has no
 
 Sagas are in [`church-saga`](../church-saga).
 
-**Rust version:** 1.93 or newer. A policy is generic over the closure it runs and returns `impl Future + Send`, which older compilers cannot check when policies are composed
-(rust-lang/rust#100013); 1.92 and below fail on it, 1.93 to 1.95 were each tested.
+**Rust version:** 1.90 or newer. A policy is generic over the closure it runs and returns `impl Future + Send`; rustc 1.90 and 1.91 cannot check an `async` block that awaits
+such a future in a generic function (rust-lang/rust#100013). So `Then`, `Observed`, `execute_or_fallback`, `through_policy` and `PolicyLayer` box the inner policy's future: each
+such call allocates once, and the futures stay `Send`. Tested on 1.90 (default, `--all-features` and `--no-default-features`); `--locked` checks pass there too.
 
 ## License
 

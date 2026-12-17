@@ -36,27 +36,26 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<T, Rejected<E>>>(1);
     let task = tokio::spawn(async move {
         let sender = tx.clone();
-        let outcome = policy
-            .execute(|| {
-                let sender = sender.clone();
-                let upstream = make();
-                async move {
-                    let mut upstream = Box::pin(upstream);
-                    while let Some(item) = upstream.next().await {
-                        match item {
-                            Ok(v) => {
-                                if sender.send(Ok(v)).await.is_err() {
-                                    // the consumer is gone: stop quietly
-                                    return Ok(());
-                                }
+        let outcome = crate::policy::boxed_execute(&policy, || {
+            let sender = sender.clone();
+            let upstream = make();
+            async move {
+                let mut upstream = Box::pin(upstream);
+                while let Some(item) = upstream.next().await {
+                    match item {
+                        Ok(v) => {
+                            if sender.send(Ok(v)).await.is_err() {
+                                // the consumer is gone: stop quietly
+                                return Ok(());
                             }
-                            Err(e) => return Err(Rejected::Failed(e)),
                         }
+                        Err(e) => return Err(Rejected::Failed(e)),
                     }
-                    Ok(())
                 }
-            })
-            .await;
+                Ok(())
+            }
+        })
+        .await;
         if let Err(r) = outcome {
             let _ = tx.send(Err(r)).await;
         }

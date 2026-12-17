@@ -7,7 +7,8 @@ keywords = ["resilience", "circuit-breaker", "bulkhead", "rate-limiter", "async"
 categories = ["concurrency", "asynchronous"]
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Lower than the workspace (1.93): generic async policies are boxed where they are awaited, see docs/design/resilience-msrv-190.md
+rust-version = "1.90"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

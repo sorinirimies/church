@@ -102,20 +102,19 @@ where
         // what every attempt starts from; behind a lock only so that the closure is `Sync` without asking that of the service and the request
         let template = Mutex::new((self.inner.clone(), request));
         Box::pin(async move {
-            policy
-                .execute(|| {
-                    let (mut service, request) = template
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    async move {
-                        std::future::poll_fn(|cx| service.poll_ready(cx))
-                            .await
-                            .map_err(Rejected::Failed)?;
-                        service.call(request).await.map_err(Rejected::Failed)
-                    }
-                })
-                .await
+            crate::policy::boxed_execute(&*policy, || {
+                let (mut service, request) = template
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                async move {
+                    std::future::poll_fn(|cx| service.poll_ready(cx))
+                        .await
+                        .map_err(Rejected::Failed)?;
+                    service.call(request).await.map_err(Rejected::Failed)
+                }
+            })
+            .await
         })
     }
 }

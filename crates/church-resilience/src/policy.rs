@@ -12,6 +12,22 @@ use core::pin::Pin;
 /// A boxed future, so a policy can be used through a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// `policy.execute(op)`, boxed. Rust 1.90 and 1.91 reject an `async` block of a generic function that awaits `P::execute` directly (its `impl Future` return
+/// type is not proven to outlive the block; rust-lang/rust#100013). The box is the workaround at those sites; rustc 1.92 accepts the direct form. Costs one allocation per call.
+pub(crate) fn boxed_execute<'a, P, T, E, F, Fut>(
+    policy: &'a P,
+    op: F,
+) -> BoxFuture<'a, Result<T, Rejected<E>>>
+where
+    P: Policy,
+    F: Fn() -> Fut + Send + Sync + 'a,
+    Fut: Future<Output = Result<T, Rejected<E>>> + Send + 'a,
+    T: Send + 'a,
+    E: Send + Sync + 'a,
+{
+    Box::pin(policy.execute(op))
+}
+
 /// Why a policy did not return the operation's own result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejected<E> {
@@ -136,7 +152,7 @@ pub trait PolicyExt: Policy + Sized {
         E: Send + Sync + 'a,
     {
         async move {
-            match self.execute(op).await {
+            match boxed_execute(self, op).await {
                 Err(
                     r @ (Rejected::Full
                     | Rejected::RateLimited
@@ -165,7 +181,7 @@ impl<A: Policy, B: Policy> Policy for Then<A, B> {
         // the outer policy runs "the inner policy running the operation"; it may do that more than once (a retry)
         async move {
             let op = &op;
-            self.outer.execute(|| self.inner.execute(op)).await
+            boxed_execute(&self.outer, || self.inner.execute(op)).await
         }
     }
 }
@@ -267,7 +283,7 @@ where
     {
         async move {
             let started = self.timer.get().now();
-            let result = self.policy.execute(op).await;
+            let result = boxed_execute(&self.policy, op).await;
             let (outcome, took) = (
                 Outcome::of(&result),
                 self.timer.get().now().saturating_sub(started),
