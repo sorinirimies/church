@@ -74,22 +74,27 @@ fn checksum(bytes: &[u8]) -> u32 {
 }
 
 fn record(kind: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
-    let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "a record too large");
     let mut body = vec![kind];
-    body.extend_from_slice(
-        &u32::try_from(key.len())
-            .map_err(|_| too_large())?
-            .to_le_bytes(),
-    );
+    body.extend_from_slice(&frame_len(key.len())?);
     body.extend_from_slice(key);
     body.extend_from_slice(value);
-    let mut out = u32::try_from(body.len())
-        .map_err(|_| too_large())?
-        .to_le_bytes()
-        .to_vec();
+    let mut out = frame_len(body.len())?.to_vec();
     out.extend_from_slice(&body);
     out.extend_from_slice(&checksum(&body).to_le_bytes());
     Ok(out)
+}
+
+/// A length as the four bytes the format stores. A length past `u32::MAX` is refused before anything is written.
+fn frame_len(len: usize) -> io::Result<[u8; 4]> {
+    u32::try_from(len).map(u32::to_le_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a record too large: {len} bytes, at most {} are stored",
+                u32::MAX
+            ),
+        )
+    })
 }
 
 /// What the whole records of `bytes` say, and how many bytes they take (the rest is a torn or damaged end).
@@ -489,7 +494,7 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::checksum;
+    use super::{checksum, frame_len};
 
     /// The checksum is part of the file format: a value that changes makes every file written before unreadable.
     #[test]
@@ -498,5 +503,19 @@ mod tests {
         assert_eq!(checksum(b"a"), 0xe40c_292c);
         assert_eq!(checksum(b"foobar"), 0xbf9c_f968);
         assert_ne!(checksum(b"ab"), checksum(b"ba"));
+    }
+
+    /// A record past 4 GiB cannot be framed: `record` fails before it builds any bytes, so nothing reaches the file. Tested on the length alone,
+    /// since a real record of that size would take 4 GiB of memory.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_length_past_u32_is_a_clear_error_and_the_largest_still_fits() {
+        let err = frame_len(u32::MAX as usize + 1).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().starts_with("a record too large"), "{err}");
+        assert_eq!(
+            frame_len(u32::MAX as usize).expect("fits"),
+            u32::MAX.to_le_bytes()
+        );
     }
 }

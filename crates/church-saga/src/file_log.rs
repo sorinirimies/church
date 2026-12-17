@@ -114,12 +114,21 @@ fn encode(run: &str, event: &LogEvent) -> Result<Vec<u8>, String> {
 }
 
 fn wrap_record(body: &[u8]) -> Result<Vec<u8>, String> {
-    let len =
-        u32::try_from(body.len()).map_err(|_| "an event too large for the log".to_string())?;
-    let mut out = len.to_le_bytes().to_vec();
+    let len = record_len(body.len())?;
+    let mut out = len.to_vec();
     out.extend_from_slice(body);
     out.extend_from_slice(&crc32c(body).to_le_bytes());
     Ok(out)
+}
+
+/// The length of a record as the four bytes the log stores. Past `u32::MAX` it is refused before anything is written.
+fn record_len(len: usize) -> Result<[u8; 4], String> {
+    u32::try_from(len).map(u32::to_le_bytes).map_err(|_| {
+        format!(
+            "an event too large for the log: {len} bytes, at most {} are stored",
+            u32::MAX
+        )
+    })
 }
 
 fn field(bytes: &[u8]) -> Option<(&str, &[u8])> {
@@ -517,5 +526,29 @@ impl SagaLog for FileSagaLog {
             events.push(event);
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{record_len, wrap_record};
+
+    /// An event past 4 GiB cannot be framed: `encode` fails before the log is touched. Tested on the length, since a real event of that size would take 4 GiB.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_length_past_u32_is_a_clear_error_and_the_largest_still_fits() {
+        let err = record_len(u32::MAX as usize + 1).expect_err("refused");
+        assert!(err.starts_with("an event too large for the log"), "{err}");
+        assert_eq!(
+            record_len(u32::MAX as usize).expect("fits"),
+            u32::MAX.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn a_small_record_is_framed_with_its_length_and_checksum() {
+        let framed = wrap_record(b"abc").expect("framed");
+        assert_eq!(framed.len(), 4 + 3 + 4);
+        assert_eq!(framed[..4], 3u32.to_le_bytes());
     }
 }
