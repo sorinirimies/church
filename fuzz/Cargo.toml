@@ -127,6 +127,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cache_lru_lfu_model"
+path = "fuzz_targets/cache_lru_lfu_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sim_scenario"
 path = "fuzz_targets/sim_scenario.rs"
 test = false
