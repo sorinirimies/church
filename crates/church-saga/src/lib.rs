@@ -30,6 +30,8 @@ mod retry;
 mod durable;
 #[cfg(feature = "std")]
 mod file_log;
+#[cfg(feature = "std")]
+mod recover;
 
 #[cfg(target_has_atomic = "ptr")]
 pub use durable::{
@@ -37,6 +39,8 @@ pub use durable::{
 };
 #[cfg(feature = "std")]
 pub use file_log::{FileSagaLog, MemoryLog};
+#[cfg(feature = "std")]
+pub use recover::{RunReport, describe_runs};
 #[cfg(feature = "retry")]
 pub use retry::retried;
 pub use retry::{Bounded, bounded};

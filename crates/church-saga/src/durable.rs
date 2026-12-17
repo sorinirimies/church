@@ -432,6 +432,17 @@ where
         })
     }
 
+    /// The steps whose outcome is recorded, in order. Like [`recovery_status`](Self::recovery_status), this checks the log against the plan and runs nothing.
+    ///
+    /// # Errors
+    /// The recorded history does not match the current plan.
+    pub fn recorded_steps(&self) -> Result<Vec<&'static str>, ResumeError> {
+        let plan = self.plan();
+        let p = &self.ctx.progress;
+        p.check(&plan)?;
+        Ok(plan[..p.order.len()].iter().map(|step| step.name).collect())
+    }
+
     /// The planned steps, without executing them.
     #[must_use]
     pub fn plan(&self) -> Vec<PlannedStep> {

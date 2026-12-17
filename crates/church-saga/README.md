@@ -61,3 +61,5 @@ MIT OR Apache-2.0, at your option.
 ## Recovery and compaction
 
 `FileSagaLog::recorded_runs` lists recorded runs and `DurableSaga::recovery_status` reports the next forward step or the compensations still pending, without executing anything. Reconcile uncertain side effects first, then rebuild the same plan and call `run`.
+
+`describe_runs(&log, saga_for_run)` (std) does this for every run in a log at once: each `RunReport` gives the steps whose outcome is recorded (`DurableSaga::recorded_steps`), the status, and `needs_reconciliation()`. A run that is not over (its next step may have run without an outcome, or compensations are owed) and a log that does not fit its plan both need a person first. `cargo run -p church-saga --example recover -- <log-file>` prints the same report and exits 1 when a run needs reconciliation, 2 on a usage error or a file that is not there. The example has the checkout's plan: copy it and give it your steps, because a run is only described against the plan that wrote it. Opening a log may cut a torn end and move damaged bytes aside, as `FileSagaLog::open` always does: copy the file first when it matters.
