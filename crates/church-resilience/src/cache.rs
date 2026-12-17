@@ -204,9 +204,9 @@ where
 
     /// The live value for `key`, without counting a lookup or renewing the entry.
     fn peek(&self, key: &K) -> Option<V> {
+        let s = lock(&self.inner);
         let now = self.clock.now_ms();
-        lock(&self.inner)
-            .entries
+        s.entries
             .get(key)
             .filter(|e| !self.expired(e, now))
             .map(|e| e.value.clone())
@@ -264,10 +264,11 @@ where
     /// The value for `key` if it is there and has not expired; counts a hit or a miss. A hit renews the entry for LRU and counts for LFU.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
-        let now = self.clock.now_ms();
         let mut events = Vec::new();
         let found = {
             let mut guard = lock(&self.inner);
+            // the clock is read under the lock: the times the entries were put at then follow the order of the expiry index
+            let now = self.clock.now_ms();
             // the fields apart, so the entry is looked up once and the counters beside it can still be written
             let s = &mut *guard;
             match s.entries.get_mut(key) {
@@ -308,10 +309,11 @@ where
 
     /// Put `value` under `key`, replacing what was there. When the cache is full an expired entry goes first, else the one the eviction strategy picks.
     pub fn put(&self, key: K, value: V) {
-        let now = self.clock.now_ms();
         let mut events = Vec::new();
         {
             let mut s = lock(&self.inner);
+            // read under the lock, as in `get`: an entry put later never carries an earlier time than one before it in the expiry order
+            let now = self.clock.now_ms();
             // replacing a key removes the old entry from the index first
             if s.take(&key).is_none() && s.entries.len() >= self.config.max_size {
                 let (victim, reason) = match self.oldest_if_expired(&s, now) {
@@ -428,10 +430,10 @@ where
 
     /// Remove every expired entry now; how many went. (Expired entries are otherwise removed when looked at or when room is needed.)
     pub fn clean_up(&self) -> usize {
-        let now = self.clock.now_ms();
         let mut events = Vec::new();
         {
             let mut s = lock(&self.inner);
+            let now = self.clock.now_ms();
             // oldest first, stopping at the first entry that is still alive
             while let Some(k) = self.oldest_if_expired(&s, now) {
                 if let Some(e) = s.take(&k) {
@@ -499,21 +501,44 @@ where
                     .or_insert_with(|| Arc::new(OnceCell::new())),
             )),
         };
-        let outcome = flight
-            .cell()
-            .get_or_try_init(|| async {
-                // another flight may have landed between the miss above and joining this one: its answer is in the cache
+        // the loader is taken by whichever caller runs the flight's load; `led` records that this caller ran it
+        let mut pending = Some(loader);
+        let mut led = false;
+        let outcome = {
+            let (led_slot, pending_slot, key_ref) = (&mut led, &mut pending, &key);
+            flight
+                .cell()
+                .get_or_try_init(move || async move {
+                    *led_slot = true;
+                    // another flight may have landed between the miss above and joining this one: its answer is in the cache
+                    if let Some(v) = self.peek(key_ref) {
+                        return Ok(v);
+                    }
+                    let load = pending_slot.take().expect("the leader holds the loader");
+                    let v = load().await?;
+                    self.put(key_ref.clone(), v.clone());
+                    Ok(v)
+                })
+                .await
+                .cloned()
+        };
+        drop(flight);
+        match outcome {
+            // a load this caller joined answered: its value counts only while it is still cached, else it was removed after the answer and
+            // this caller loads for itself (the flight is over, so its cell is gone)
+            Ok(_) if !led => {
                 if let Some(v) = self.peek(&key) {
                     return Ok(v);
                 }
-                let v = loader().await?;
+                let load = pending
+                    .take()
+                    .expect("a caller that did not lead still holds its loader");
+                let v = load().await?;
                 self.put(key.clone(), v.clone());
                 Ok(v)
-            })
-            .await
-            .cloned();
-        drop(flight);
-        outcome
+            }
+            outcome => outcome,
+        }
     }
 }
 
