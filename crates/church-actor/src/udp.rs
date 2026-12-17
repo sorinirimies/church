@@ -263,13 +263,14 @@ impl<T: Transport> Segmented<T> {
         if count == 0 || index >= count || body.len() > self.chunk() {
             return None;
         }
-        // a frame that would be larger than allowed is never started
-        if count.saturating_sub(1) * self.chunk() >= self.max_frame {
-            return None;
-        }
         if count == 1 {
-            // one segment is the whole frame: the limit holds for it too (a segment can be larger than a small limit)
+            // One segment is the whole frame, including an empty frame at a zero limit.
             return (body.len() <= self.max_frame).then(|| body.to_vec());
+        }
+        // A frame that would be larger than allowed is never started. The configured
+        // MTU may be very large, so a stranger's segment count must not overflow.
+        if (count - 1).saturating_mul(self.chunk()) >= self.max_frame {
+            return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (from.clone(), id);

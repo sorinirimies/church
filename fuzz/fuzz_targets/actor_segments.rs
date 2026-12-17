@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mtu = 13 + usize::from(*mtu % 64);
-    let max_frame = (1 + usize::from(*frame_limit)) * 8;
+    let max_frame = usize::from(*frame_limit) * 8;
     let make = || {
         Segmented::new(Wire::default(), mtu)
             .max_frame(max_frame)
@@ -76,7 +76,10 @@ fuzz_target!(|data: &[u8]| {
     let to = NodeId::new("b");
     now(sender.send(&to, frame.to_vec())).expect("a frame within the limit is sent");
     let mut segments = std::mem::take(&mut *sender.inner().sent.lock().expect("a wire"));
-    assert!(segments.iter().all(|s| s.len() <= mtu), "a segment over the mtu");
+    assert!(
+        segments.iter().all(|s| s.len() <= mtu),
+        "a segment over the mtu"
+    );
     segments.reverse();
     segments.push(segments[0].clone());
     let receiver = make();

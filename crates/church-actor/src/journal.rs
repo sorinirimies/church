@@ -332,7 +332,24 @@ impl FileJournal {
 
 impl Journal for FileJournal {
     fn append(&self, entry: &Entry) -> io::Result<u64> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        // MAX cannot be written: reopening a journal containing it cannot choose a next id.
+        // Do not wrap to zero and risk reusing an existing id either.
+        let mut id = self.next.load(Ordering::Relaxed);
+        loop {
+            let next = id.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal entry numbers exhausted",
+                )
+            })?;
+            match self
+                .next
+                .compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => id = actual,
+            }
+        }
         self.write(&put(id, entry)?)?;
         Ok(id)
     }

@@ -425,6 +425,21 @@ fn a_journal_whose_numbers_are_used_up_is_refused_and_left_as_it_was() {
     std::fs::write(&path, raw_record(&near)).unwrap();
     let journal = FileJournal::open(&path, false).unwrap();
     assert_eq!(journal.pending().unwrap().len(), 1);
+    let before = std::fs::read(&path).unwrap();
+    let err = journal
+        .append(&entry("b", b"new"))
+        .expect_err("no restart-safe number remains");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(journal);
+    assert_eq!(
+        FileJournal::open(&path, false)
+            .unwrap()
+            .pending()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -508,6 +523,44 @@ fn crc32c(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Each record chooses its checksum independently, including deletes in both formats.
+#[test]
+fn a_journal_replays_interleaved_legacy_and_crc_records() {
+    let dir = temp("mixed-checksums");
+    let path = dir.journal();
+    let make = |kind: u8, id: u64, payload: Option<&[u8]>| {
+        let mut body = vec![kind];
+        body.extend_from_slice(&id.to_le_bytes());
+        if let Some(payload) = payload {
+            body.extend_from_slice(&[1, 0, b'b', 4, 0]);
+            body.extend_from_slice(b"sink");
+            body.extend_from_slice(payload);
+        }
+        let sum = if kind & 0x80 == 0 {
+            fnv(&body)
+        } else {
+            crc32c(&body)
+        };
+        let mut record = (body.len() as u32).to_le_bytes().to_vec();
+        record.extend_from_slice(&body);
+        record.extend_from_slice(&sum.to_le_bytes());
+        record
+    };
+    let mut bytes = make(1, 7, Some(b"old"));
+    bytes.extend(make(0x81, 8, Some(b"new")));
+    bytes.extend(make(2, 7, None));
+    bytes.extend(make(1, 9, Some(b"legacy")));
+    bytes.extend(make(0x82, 8, None));
+    bytes.extend(make(0x81, 10, Some(b"crc")));
+    std::fs::write(&path, bytes).unwrap();
+    let journal = FileJournal::open(&path, false).unwrap();
+    assert_eq!(journal.skipped_on_open(), 0);
+    assert_eq!(
+        journal.pending().unwrap(),
+        [(9, entry("b", b"legacy")), (10, entry("b", b"crc"))]
+    );
 }
 
 /// A journal written before the flag (kind 1, FNV-1a) is read, and opening it writes what it keeps again in the current format: every record carries the

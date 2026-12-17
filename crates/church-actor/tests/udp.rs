@@ -225,6 +225,34 @@ async fn a_frame_of_one_segment_is_held_to_the_limit_too() {
 }
 
 #[tokio::test]
+async fn a_zero_frame_limit_still_allows_an_empty_frame() {
+    let (a, b, _) = memory_pair(32);
+    let (a, b) = (a.max_frame(0), b.max_frame(0));
+    a.send(&id("b"), vec![]).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(100), b.receive())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some((id("a"), vec![]))
+    );
+    assert!(matches!(
+        a.send(&id("b"), vec![1]).await,
+        Err(SegmentError::TooLarge)
+    ));
+}
+
+#[tokio::test]
+async fn a_hostile_segment_cannot_overflow_the_configured_mtu() {
+    let net = MemoryNetwork::new();
+    let b = Segmented::new(net.endpoint(&id("b")), usize::MAX);
+    let raw = net.endpoint(&id("evil"));
+    raw.send(&id("b"), segment(1, 0, 3, b"")).await.unwrap();
+    raw.send(&id("b"), segment(2, 0, 1, b"")).await.unwrap();
+    assert_eq!(recv(&b).await, Some((id("evil"), vec![])));
+}
+
+#[tokio::test]
 async fn a_frame_over_the_limit_is_refused_when_sent() {
     let (a, _b, _) = memory_pair(13);
     let a = a.max_frame(100);

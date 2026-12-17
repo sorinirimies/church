@@ -562,8 +562,8 @@ mod tests {
         assert_eq!(sum, crc32c(body));
     }
 
-    /// A record past 4 GiB cannot be framed: `record` fails before it builds any bytes, so nothing reaches the file. Tested on the length alone,
-    /// since a real record of that size would take 4 GiB of memory.
+    /// A record past 4 GiB cannot be framed, so nothing reaches the file. Tested on the length alone, since a real record of that size would
+    /// take 4 GiB of memory. `record` currently builds the body before checking its total length.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_length_past_u32_is_a_clear_error_and_the_largest_still_fits() {
