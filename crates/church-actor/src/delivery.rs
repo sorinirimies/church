@@ -40,6 +40,9 @@ impl std::fmt::Display for DedupeError {
 
 impl std::error::Error for DedupeError {}
 
+/// The most entries one count in a saved snapshot can hold (a `u32`).
+const MAX_COUNT: usize = u32::MAX as usize;
+
 /// FNV-1a: tells whole bytes from cut ones (not a defence against someone who can write the file).
 pub(crate) fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
@@ -545,22 +548,28 @@ impl Core {
         records: impl IntoIterator<Item = (&'a NodeId, &'a Seen)>,
     ) -> Vec<u8> {
         let mut out = b"CDD1".to_vec();
-        out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
-        for (name, seen) in records {
+        // Each count is written after the entries it counts, as the number actually written: a count past u32::MAX keeps the first u32::MAX entries,
+        // so the header and the entries always agree.
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let mut written: u32 = 0;
+        for (name, seen) in records.into_iter().take(count.min(MAX_COUNT)) {
+            written += 1;
             let name = &name.as_str().as_bytes()[..name.as_str().len().min(usize::from(u16::MAX))];
             out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
             out.extend_from_slice(name);
             out.extend_from_slice(&seen.session.to_le_bytes());
             out.extend_from_slice(&seen.floor.to_le_bytes());
-            out.extend_from_slice(
-                &u32::try_from(seen.above.len())
-                    .unwrap_or(u32::MAX)
-                    .to_le_bytes(),
-            );
-            for n in &seen.above {
+            let above_at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let mut above_written: u32 = 0;
+            for n in seen.above.iter().take(MAX_COUNT) {
+                above_written += 1;
                 out.extend_from_slice(&n.to_le_bytes());
             }
+            out[above_at..above_at + 4].copy_from_slice(&above_written.to_le_bytes());
         }
+        out[at..at + 4].copy_from_slice(&written.to_le_bytes());
         let sum = checksum(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
@@ -1052,5 +1061,28 @@ mod tests {
         out.done.mark(5);
         out.done.mark(4);
         assert_eq!((out.low(), out.done.above.len()), (6, 0));
+    }
+
+    /// The header of a snapshot counts the entries after it, whatever count the caller gives: a count past what the format holds keeps the first
+    /// `u32::MAX` entries, and never claims more than it writes. (Tested with small counts: 4 billion senders would take far too much memory.)
+    #[test]
+    fn the_dedupe_snapshot_counts_the_entries_it_writes() {
+        use super::{Core, NodeId, Seen};
+        let (a, b) = (NodeId::new("a"), NodeId::new("b"));
+        let mut seen_a = Seen::new(3);
+        seen_a.above.extend([5, 7]);
+        let seen_b = Seen::new(4);
+        let count_at = |bytes: &[u8]| u32::from_le_bytes(bytes[4..8].try_into().expect("header"));
+        // a count smaller than the records: only that many are written
+        let one = Core::encode_dedupe(1, [(&a, &seen_a), (&b, &seen_b)]);
+        assert_eq!(count_at(&one), 1);
+        // 4 magic + 4 count + (2 + 1 name) + 8 session + 8 floor + 4 above count + 2 * 8 above + 4 checksum
+        assert_eq!(one.len(), 4 + 4 + 3 + 8 + 8 + 4 + 16 + 4);
+        // a count larger than the records: the header says how many there are, not what was asked
+        let two = Core::encode_dedupe(usize::MAX, [(&a, &seen_a), (&b, &seen_b)]);
+        assert_eq!(count_at(&two), 2);
+        let empty = Core::encode_dedupe(0, std::iter::empty());
+        assert_eq!(count_at(&empty), 0);
+        assert_eq!(empty.len(), 4 + 4 + 4);
     }
 }
