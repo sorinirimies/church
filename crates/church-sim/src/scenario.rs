@@ -147,7 +147,7 @@ impl Scenario {
     }
 
     /// Read a fixture written by [`Scenario::to_fixture`]. Anything that is not exactly a fixture of this version is rejected, never guessed at: no
-    /// blank lines, no extra spaces, no signs on numbers, no `\r`, no escape that is not the canonical one, and nothing after `end`.
+    /// blank lines, no extra spaces, no signs or leading zeros on numbers, no `\r`, no escape that is not the canonical one, and nothing after `end`.
     ///
     /// Fixtures written before the storage faults existed read unchanged. A reader that predates them rejects a line such as `append` as a
     /// [`FixtureError::Syntax`] rather than skipping it.
@@ -223,7 +223,10 @@ impl std::fmt::Display for FixtureError {
                 f,
                 "the fixture is cut short: it must end with `end` and a newline"
             ),
-            Self::Syntax { line } => write!(f, "line {line} is not the seed or a fault"),
+            Self::Syntax { line } => write!(
+                f,
+                "line {line} is not the seed or a fault, or has invalid arguments (decimal numbers must not have leading zeros)"
+            ),
             Self::TrailingContent { line } => write!(f, "line {line} comes after `end`"),
             Self::TooManyFaults => write!(f, "more than {} faults", Scenario::MAX_FAULTS),
             Self::Name(name) => write!(f, "node name {name:?} is empty"),
@@ -334,9 +337,12 @@ fn unhex(word: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// A plain run of ASCII digits: no sign, no space, no separator.
+/// A canonical run of ASCII digits: no sign, space, separator or leading zeros.
 fn decimal(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.is_empty()
+        || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     text.parse().ok()

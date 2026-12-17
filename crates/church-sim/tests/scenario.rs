@@ -247,6 +247,25 @@ fn a_fixture_from_before_the_storage_faults_still_loads() {
 }
 
 #[test]
+fn decimal_numbers_must_be_canonical() {
+    for (text, line) in [
+        ("church-sim scenario 1\nseed 007\nend\n", 2),
+        ("church-sim scenario 1\nseed 00\nend\n", 2),
+        ("church-sim scenario 1\nseed 7\nadvance 01\nend\n", 3),
+        ("church-sim scenario 1\nseed 7\nloss a b 001\nend\n", 3),
+        ("church-sim scenario 1\nseed 7\ntorn-append 00 01\nend\n", 3),
+    ] {
+        let error = Scenario::from_fixture(text).expect_err("leading zeros rejected");
+        assert_eq!(error, FixtureError::Syntax { line });
+        assert!(error.to_string().contains("leading zeros"));
+    }
+    let canonical =
+        "church-sim scenario 1\nseed 0\nadvance 0\nloss 007 b 0\ntorn-append 0 00\nend\n";
+    let scenario = Scenario::from_fixture(canonical).expect("canonical numbers and numeric name");
+    assert_eq!(scenario.to_fixture().expect("written"), canonical);
+}
+
+#[test]
 fn malformed_fixtures_are_rejected_at_the_line_that_is_wrong() {
     use FixtureError::{Header, Syntax, TrailingContent, Truncated};
     const V: &str = "church-sim scenario 1\n";
