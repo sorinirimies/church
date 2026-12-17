@@ -22,8 +22,10 @@
 //! milliseconds from 0; everything is a method on [`Sim`].
 
 mod scenario;
+mod storage;
 
 pub use scenario::{Fault, FixtureError, Scenario};
+pub use storage::{Journal, Recovered, StorageError, StorageFailure};
 
 use church_actor::NodeId;
 use church_actor::delivery::{Core, CoreConfig, Event, Inbox, Verdict};

@@ -1,5 +1,5 @@
 //! Reproduce a fault sequence with the same topology and seed.
-use church_sim::{Fault, FixtureError, Scenario, Sim};
+use church_sim::{Fault, FixtureError, Journal, Scenario, Sim, StorageError};
 use proptest::prelude::*;
 
 #[test]
@@ -177,14 +177,6 @@ fn a_scenario_that_cannot_be_written_says_why() {
         Err(FixtureError::Name(String::new()))
     );
     assert_eq!(
-        written(vec![Fault::Crash("two words".into())]),
-        Err(FixtureError::Name("two words".into()))
-    );
-    assert_eq!(
-        written(vec![Fault::Partition("a".into(), "b\nc".into())]),
-        Err(FixtureError::Name("b\nc".into()))
-    );
-    assert_eq!(
         written(vec![Fault::Loss {
             from: "a".into(),
             to: "b".into(),
@@ -199,6 +191,58 @@ fn a_scenario_that_cannot_be_written_says_why() {
             percent: 100,
         }])
         .is_ok()
+    );
+}
+
+#[test]
+fn node_names_with_whitespace_are_escaped_and_read_back() {
+    let names = [
+        "two words",
+        "b\nc",
+        "tab\there",
+        "back\\slash",
+        "\u{0}nul",
+        "é ü",
+    ];
+    let scenario = Scenario::new(
+        3,
+        names
+            .iter()
+            .map(|name| Fault::Crash((*name).to_owned()))
+            .collect(),
+    )
+    .expect("bounded scenario");
+    let text = scenario.to_fixture().expect("escaped, not refused");
+    assert_eq!(
+        text,
+        "church-sim scenario 1\nseed 3\ncrash two\\u{20}words\ncrash b\\u{a}c\ncrash tab\\u{9}here\ncrash back\\\\slash\ncrash \\u{0}nul\ncrash é\\u{20}ü\nend\n"
+    );
+    assert_eq!(Scenario::from_fixture(&text), Ok(scenario));
+
+    let empty = Scenario::new(3, vec![Fault::Restart(String::new())]).expect("bounded");
+    assert_eq!(empty.to_fixture(), Err(FixtureError::Name(String::new())));
+}
+
+/// The fixtures written before storage faults existed, as they were written: they still read.
+#[test]
+fn a_fixture_from_before_the_storage_faults_still_loads() {
+    let text = "church-sim scenario 1\nseed 7\npartition a b\nadvance 75\nloss a b 30\nheal\nend\n";
+    assert_eq!(
+        Scenario::from_fixture(text),
+        Ok(Scenario::new(
+            7,
+            vec![
+                Fault::Partition("a".into(), "b".into()),
+                Fault::Advance(75),
+                Fault::Loss {
+                    from: "a".into(),
+                    to: "b".into(),
+                    percent: 30,
+                },
+                Fault::Heal,
+            ],
+        )
+        .expect("bounded"))
     );
 }
 
@@ -310,6 +354,276 @@ fn a_fixture_with_too_many_faults_is_rejected_and_one_at_the_limit_is_not() {
     );
 }
 
+/// A script that uses every storage fault: a successful write, a failed write, a torn write, a sync, and a sync that loses its bytes.
+fn storage_script() -> Scenario {
+    Scenario::new(
+        9,
+        vec![
+            Fault::Append(vec![1, 2, 3]),
+            Fault::Append(vec![4]),
+            Fault::Sync,
+            Fault::FailAppend(vec![5]),
+            Fault::Append(vec![6]),
+            Fault::TornAppend {
+                record: vec![7, 8],
+                kept: 5,
+            },
+            Fault::Sync,
+            Fault::Append(vec![9]),
+            Fault::FailSync,
+            Fault::Advance(10),
+            Fault::Append(vec![10]),
+            Fault::Sync,
+        ],
+    )
+    .expect("bounded scenario")
+}
+
+/// The network under the storage script: every step sends, so the simulation and the journal both move.
+fn run_storage(scenario: &Scenario) -> (Sim, Journal) {
+    scenario.replay_with_journal(
+        |sim| {
+            sim.add_node("node-a");
+            sim.add_node("node-b").expose("sink");
+            sim.link_all().loss_percent(10).delay_ms(1, 20);
+        },
+        |step, sim| {
+            sim.send(
+                "node-a",
+                "node-b",
+                "sink",
+                vec![u8::try_from(step).unwrap_or(u8::MAX)],
+            );
+        },
+    )
+}
+
+#[test]
+fn a_storage_replay_is_identical_for_one_seed() {
+    let scenario = storage_script();
+    let (sim_a, journal_a) = run_storage(&scenario);
+    let (sim_b, journal_b) = run_storage(&scenario);
+    assert_same_run(&sim_a, &sim_b);
+    assert_eq!(journal_a, journal_b);
+    assert!(sim_a.wire_counts().0 > 0, "the scenario sends");
+    // replay drops the journal and keeps the same simulation
+    assert_same_run(
+        &scenario.replay(
+            |sim| {
+                sim.add_node("node-a");
+                sim.add_node("node-b").expose("sink");
+                sim.link_all().loss_percent(10).delay_ms(1, 20);
+            },
+            |step, sim| {
+                sim.send(
+                    "node-a",
+                    "node-b",
+                    "sink",
+                    vec![u8::try_from(step).unwrap_or(u8::MAX)],
+                );
+            },
+        ),
+        &sim_a,
+    );
+}
+
+#[test]
+fn a_failed_write_writes_nothing_and_a_torn_one_leaves_its_prefix() {
+    let (_, journal) = run_storage(&storage_script());
+    let failures: Vec<(usize, StorageError)> = journal
+        .failures()
+        .iter()
+        .map(|f| (f.step, f.error))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            (3, StorageError::Write),
+            (5, StorageError::Write),
+            (8, StorageError::Sync),
+        ]
+    );
+    // the bytes after the first sync: the record of 6, then 5 bytes of the torn record of 7 and 8 (a frame of 10)
+    // then the sync at step 6 made them durable; the failed sync at step 8 lost the record of 9
+    let frame = |record: &[u8]| {
+        let mut out = u32::try_from(record.len())
+            .expect("short")
+            .to_le_bytes()
+            .to_vec();
+        out.extend_from_slice(record);
+        let sum = record.iter().fold(0x811c_9dc5_u32, |h, &b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    };
+    let mut durable = frame(&[1, 2, 3]);
+    durable.extend(frame(&[4]));
+    durable.extend(frame(&[6]));
+    durable.extend(&frame(&[7, 8])[..5]);
+    durable.extend(frame(&[10]));
+    assert_eq!(journal.durable(), durable.as_slice());
+    assert!(
+        journal.pending().is_empty(),
+        "the last sync made the rest durable"
+    );
+}
+
+#[test]
+fn recovery_reads_the_records_before_a_torn_write_and_says_so() {
+    let (_, journal) = run_storage(&storage_script());
+    let recovered = journal.recover();
+    assert_eq!(recovered.records, vec![vec![1, 2, 3], vec![4], vec![6]]);
+    assert!(
+        recovered.damaged_tail,
+        "the torn record is not read, and nothing after it is"
+    );
+
+    // no torn write: every record reads and the tail is clean
+    let clean = Scenario::new(
+        1,
+        vec![
+            Fault::Append(vec![1]),
+            Fault::Append(vec![2, 2]),
+            Fault::Sync,
+            Fault::Append(vec![3]),
+            Fault::FailSync,
+            Fault::Append(vec![4]),
+            Fault::Sync,
+        ],
+    )
+    .expect("bounded");
+    let (_, journal) = clean.replay_with_journal(|_| {}, |_, _| {});
+    let recovered = journal.recover();
+    assert_eq!(recovered.records, vec![vec![1], vec![2, 2], vec![4]]);
+    assert!(!recovered.damaged_tail);
+    assert_eq!(journal.failures().len(), 1, "only the failed sync");
+    assert_eq!(journal.failures()[0].step, 4);
+}
+
+#[test]
+fn a_storage_script_roundtrips_through_the_fixture() {
+    let scenario = storage_script();
+    let text = scenario.to_fixture().expect("writable");
+    assert_eq!(
+        text,
+        "church-sim scenario 1\nseed 9\nappend 010203\nappend 04\nsync\nfail-append 05\nappend 06\ntorn-append 5 0708\nsync\nappend 09\nfail-sync\nadvance 10\nappend 0a\nsync\nend\n"
+    );
+    assert_eq!(Scenario::from_fixture(&text), Ok(scenario.clone()));
+    let (original, original_journal) = run_storage(&scenario);
+    let restored = Scenario::from_fixture(&text).expect("readable");
+    let (replayed, replayed_journal) = run_storage(&restored);
+    assert_same_run(&original, &replayed);
+    assert_eq!(original_journal, replayed_journal);
+}
+
+#[test]
+fn malformed_storage_lines_are_rejected() {
+    use FixtureError::Syntax;
+    const V: &str = "church-sim scenario 1\nseed 7\n";
+    let too_long = "00".repeat(Scenario::MAX_RECORD + 1);
+    let longest = "00".repeat(Scenario::MAX_RECORD);
+    let cases: Vec<(String, FixtureError)> = vec![
+        (format!("{V}append\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append \nend\n"), Syntax { line: 3 }),
+        (format!("{V}append 0\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append 0G\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append AB\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append -1\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append 00 00\nend\n"), Syntax { line: 3 }),
+        (format!("{V}append {too_long}\nend\n"), Syntax { line: 3 }),
+        (format!("{V}fail-append\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append 00\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append 9 00\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append 10 00\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append -1 00\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append 1 0\nend\n"), Syntax { line: 3 }),
+        (format!("{V}torn-append 1\nend\n"), Syntax { line: 3 }),
+        (format!("{V}sync now\nend\n"), Syntax { line: 3 }),
+        (format!("{V}fail-sync 1\nend\n"), Syntax { line: 3 }),
+        (format!("{V}sync\r\nend\n"), Syntax { line: 3 }),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(Scenario::from_fixture(&text), Err(expected), "{text:?}");
+    }
+    // the longest record, and the longest torn write (one byte short of its frame), are read
+    let torn_max = format!(
+        "{V}torn-append {} {longest}\nend\n",
+        Scenario::MAX_RECORD + 7
+    );
+    assert!(Scenario::from_fixture(&torn_max).is_ok());
+    assert!(Scenario::from_fixture(&format!("{V}append {longest}\nend\n")).is_ok());
+    assert!(Scenario::from_fixture(&format!("{V}torn-append 8 00\nend\n")).is_ok());
+}
+
+#[test]
+fn a_node_name_must_have_one_spelling() {
+    use FixtureError::Syntax;
+    const V: &str = "church-sim scenario 1\nseed 7\n";
+    let cases = [
+        // not the spelling the writer gives: a letter does not need an escape
+        "crash \\u{61}",
+        "crash \\u{09}",
+        "crash \\u{+9}",
+        // unknown escapes, and an escape cut short
+        "crash \\x",
+        "crash \\u61",
+        "crash \\u{",
+        "crash a\\",
+        "crash \\u{d800}",
+        // raw whitespace, which an escape must stand in for
+        "crash a\tb",
+        "crash \u{a0}",
+    ];
+    for line in cases {
+        let text = format!("{V}{line}\nend\n");
+        assert_eq!(
+            Scenario::from_fixture(&text),
+            Err(Syntax { line: 3 }),
+            "{line:?}"
+        );
+    }
+    // the canonical spellings are read
+    let text = format!("{V}crash \\u{{9}}\\\\x\nend\n");
+    let name = "\t\\x".to_owned();
+    assert_eq!(
+        Scenario::from_fixture(&text),
+        Ok(Scenario::new(7, vec![Fault::Crash(name)]).expect("bounded"))
+    );
+}
+
+#[test]
+fn a_storage_fault_that_cannot_be_recorded_is_refused_at_construction() {
+    assert!(Scenario::new(1, vec![Fault::Append(Vec::new())]).is_none());
+    assert!(
+        Scenario::new(
+            1,
+            vec![Fault::FailAppend(vec![0; Scenario::MAX_RECORD + 1])]
+        )
+        .is_none()
+    );
+    assert!(
+        Scenario::new(
+            1,
+            vec![Fault::TornAppend {
+                record: vec![1],
+                kept: 9,
+            }],
+        )
+        .is_none()
+    );
+    assert!(
+        Scenario::new(
+            1,
+            vec![Fault::TornAppend {
+                record: vec![1],
+                kept: 8,
+            }],
+        )
+        .is_some()
+    );
+}
+
 fn assert_fixture_is_stable(text: &str) {
     if let Ok(scenario) = Scenario::from_fixture(text) {
         let written = scenario
@@ -332,6 +646,8 @@ proptest! {
                 "church-sim scenario 1", "seed 7", "seed 99999999999999999999999", "heal",
                 "advance 5", "advance x", "end", "loss a b 100", "loss a b 101",
                 "partition a b", "partition a", "crash ", " ", "x\ty", "\r", "é",
+                "append 00", "append 0", "fail-append 0102", "torn-append 3 0102", "torn-append 9 01", "sync", "fail-sync",
+                "crash \\u{20}", "crash \\\\", "crash \\u{",
             ]),
             0..40,
         ),
