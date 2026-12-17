@@ -59,8 +59,9 @@ exclude_re = [
   # the backoff between lost attempts: how long a transaction spins before it runs again
   'church-stm/src/run.rs:\d+:\d+: replace (>|<<) with \S+ in <impl Future for Run<F, T>>::poll',
   'church-stm/src/run.rs:\d+:\d+: replace << with >> in atomically_now',
-  # how long a commit spins on a lock another commit holds before it gives up and runs the transaction again
-  'replace .* in commit_one$',
+  # how long a commit spins on a lock another commit holds before it gives up and runs the transaction again (tx.rs commit_one): the spin count and its step. A lost
+  # attempt runs again whatever the count, so only the time it takes changes. The other mutants of commit_one (the install itself) are not excluded.
+  'church-stm/src/tx\.rs:\d+:\d+: replace (match guard spins < SPINS with (true|false)|< with (==|>|<=)|\+= with (-=|\*=)) in commit_one$',
   # which stripe of the gate a thread counts on: a claim sums every stripe whichever one a thread used
   'replace my_stripe -> usize with 1',
   # the size at which the read log gets an index: the log answers the same with or without one
