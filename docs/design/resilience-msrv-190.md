@@ -1,6 +1,6 @@
 # church-resilience on Rust 1.90
 
-Status: design, with the failure reproduced and four workarounds tried in throw-away copies of the tree (`/tmp`, not committed). No source in the repository was changed. Roadmap item: "MSRV 1.90 for church-resilience and church-actor" (`church-actor` and `church-sim` are done).
+Status: implemented in aba1744 (option E3: `boxed_execute` at the five generic call sites, `rust-version` 1.90; guard: `crates/church-resilience/tests/generic_composition.rs`). The text below is the design record as it was written, before that commit: "no source changed" was true only then. Roadmap item: "MSRV 1.90 for church-resilience and church-actor" (`church-actor` and `church-sim` are done).
 
 ## 1. Problem
 

@@ -4,6 +4,12 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## Unreleased
+
+### 🐛 Bug fixes
+
+- **resilience:** church-resilience builds on Rust 1.90 (rust-version 1.90). The futures returned by `Then`, `Observed` and `execute_or_fallback` box the generic policy call, and `through_policy` and `PolicyLayer` do too: they allocate once per call and stay `Send`. The traits and public signatures are unchanged ([`aba1744`](https://github.com/sorinirimies/church/commit/aba1744b983d219aecaa94ec44613526f5160b99))
+
 ## [0.12.0](https://github.com/sorinirimies/church/compare/v0.11.2...v0.12.0) — 2026-12-16
 
 ### ⚠️ Breaking changes
