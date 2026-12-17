@@ -23,7 +23,7 @@
 
 mod scenario;
 
-pub use scenario::{Fault, Scenario};
+pub use scenario::{Fault, FixtureError, Scenario};
 
 use church_actor::NodeId;
 use church_actor::delivery::{Core, CoreConfig, Event, Inbox, Verdict};

@@ -26,3 +26,5 @@ It tests the delivery core (numbering, acknowledgements, resends, de-duplication
 ## Replayable fault scenarios
 
 `Scenario::new(seed, faults)` builds a bounded script of partitions, loss, crashes, restarts and virtual-time advances. `replay` runs it against a fresh simulator, so the same scenario gives the same deliveries; a failing trace from a fuzz run can be pasted into a test.
+
+`Scenario::to_fixture()` writes it as a versioned text fixture (a version line, the seed, one line per fault, then `end`), and `Scenario::from_fixture` reads it back. Malformed input returns a `FixtureError` that names the line; a truncated fixture is never read as complete.
