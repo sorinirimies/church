@@ -51,11 +51,19 @@ tower = ["std", "dep:tower-layer", "dep:tower-service"]
 redis = ["tokio", "dep:redis"]
 
 [dev-dependencies]
-smol = { workspace = true }
 tower = { workspace = true }
 criterion = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+# smol's executor and I/O dependencies do not compile with cfg(loom); the model needs neither.
+[target.'cfg(not(loom))'.dev-dependencies]
+smol = { workspace = true }
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+# cfg(loom) also reaches async-lock and its event-listener dependency.
+async-lock = { workspace = true, features = ["loom"] }
 
 [[example]]
 name = "interop"

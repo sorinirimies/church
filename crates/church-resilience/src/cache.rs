@@ -403,19 +403,17 @@ where
     /// Whether a live entry exists for `key`. Does not count as a lookup and does not renew the entry.
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
+        let s = lock(&self.inner);
         let now = self.clock.now_ms();
-        lock(&self.inner)
-            .entries
-            .get(key)
-            .is_some_and(|e| !self.expired(e, now))
+        s.entries.get(key).is_some_and(|e| !self.expired(e, now))
     }
 
     /// The keys of live entries.
     #[must_use]
     pub fn keys(&self) -> Vec<K> {
+        let s = lock(&self.inner);
         let now = self.clock.now_ms();
-        lock(&self.inner)
-            .entries
+        s.entries
             .iter()
             .filter(|(_, e)| !self.expired(e, now))
             .map(|(k, _)| k.clone())
@@ -491,53 +489,49 @@ where
         if let Some(v) = self.get(&key) {
             return Ok(v);
         }
-        // ends the flight when this caller is done with it, however it ends (an answer, an error, a drop)
-        let flight = Flight {
-            flights: &self.loading,
-            key: &key,
-            cell: Some(Arc::clone(
-                lock(&self.loading)
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(OnceCell::new())),
-            )),
-        };
-        // the loader is taken by whichever caller runs the flight's load; `led` records that this caller ran it
+        // A follower retains its loader until it leads a flight of its own.
         let mut pending = Some(loader);
-        let mut led = false;
-        let outcome = {
-            let (led_slot, pending_slot, key_ref) = (&mut led, &mut pending, &key);
-            flight
-                .cell()
-                .get_or_try_init(move || async move {
-                    *led_slot = true;
-                    // another flight may have landed between the miss above and joining this one: its answer is in the cache
-                    if let Some(v) = self.peek(key_ref) {
+        loop {
+            // Ends the flight when this caller is done with it, however it ends (an answer, an error, a drop).
+            let flight = Flight {
+                flights: &self.loading,
+                key: &key,
+                cell: Some(Arc::clone(
+                    lock(&self.loading)
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(OnceCell::new())),
+                )),
+            };
+            let mut led = false;
+            let outcome = {
+                let (led_slot, pending_slot, key_ref) = (&mut led, &mut pending, &key);
+                flight
+                    .cell()
+                    .get_or_try_init(move || async move {
+                        *led_slot = true;
+                        // Another flight may have landed between the miss and joining this one.
+                        if let Some(v) = self.peek(key_ref) {
+                            return Ok(v);
+                        }
+                        let load = pending_slot.take().expect("the leader holds the loader");
+                        let v = load().await?;
+                        self.put(key_ref.clone(), v.clone());
+                        Ok(v)
+                    })
+                    .await
+                    .cloned()
+            };
+            drop(flight);
+            match outcome {
+                // The joined value may have been removed. Join a new flight instead of each
+                // follower independently loading the same key again.
+                Ok(_) if !led => {
+                    if let Some(v) = self.peek(&key) {
                         return Ok(v);
                     }
-                    let load = pending_slot.take().expect("the leader holds the loader");
-                    let v = load().await?;
-                    self.put(key_ref.clone(), v.clone());
-                    Ok(v)
-                })
-                .await
-                .cloned()
-        };
-        drop(flight);
-        match outcome {
-            // a load this caller joined answered: its value counts only while it is still cached, else it was removed after the answer and
-            // this caller loads for itself (the flight is over, so its cell is gone)
-            Ok(_) if !led => {
-                if let Some(v) = self.peek(&key) {
-                    return Ok(v);
                 }
-                let load = pending
-                    .take()
-                    .expect("a caller that did not lead still holds its loader");
-                let v = load().await?;
-                self.put(key.clone(), v.clone());
-                Ok(v)
+                outcome => return outcome,
             }
-            outcome => outcome,
         }
     }
 }

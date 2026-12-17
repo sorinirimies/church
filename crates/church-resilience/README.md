@@ -67,8 +67,8 @@ Breakers also take **state listeners**, and `PolicyExt::execute_or_fallback` run
 
 `with_timer(timer)` overrides the process-wide timer on `TimeLimiter`, `DeadlineLimit`, `Retry`, `Bulkhead`, `RateLimiter`, `SlidingWindowRateLimiter`, `Chaos` and `Observed`. `Hedge::with_timer` returns a `TimedHedge` (so `Hedge` stays `Copy`); `health_probing_with_timer` injects a probe timer. Clones retain their timer. For deadlines, rate limiters and probes, advance the supplied clock and timer consistently. The no_std default system clock still reads the global timer.
 
-Policies need two things from an async runtime: to sleep, and to know how much time has passed. Everything else is runtime-neutral (the state is
-transactional memory; the bulkhead and the cache use smol's `async-lock`, which works on any executor).
+Policies need two things from an async runtime: to sleep, and to know how much time has passed. Everything else is runtime-neutral: the bulkhead uses
+smol's `async-lock` semaphore; the cache uses a synchronous mutex and `async-lock` for single-flight loads.
 
 - **tokio** (the `tokio` feature, on by default): nothing to do, tokio's timer is used.
 - **Another executor** (`default-features = false, features = ["std"]`): implement `Timer` (two methods: `sleep` and `now`) on its timer and call
@@ -156,7 +156,8 @@ Edges that are decided, and tested:
 - **Rate limiter:** a call that waits for its token is one request in the statistics, and not a refusal.
 - **Hedge:** the next attempt starts one `delay` after the previous one started; an attempt failing in between does not push it back (if none is left running it starts at once).
 - **Cache:** a load that is dropped hands over to the next caller waiting on the same key and leaves nothing behind when there is none; finding an expired entry is a look
-  at the oldest one, not a walk over the cache.
+  at the oldest one, not a walk over the cache. An abstract loom model checks the clock/lock ordering and age index (not the production cache or loader):
+  `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 cargo test -p church-resilience --release --test loom_cache`.
 - **Adaptive limiter:** only what the dependency did moves the limit; a call turned away by a breaker or a bulkhead further in gives its slot back and leaves the limit alone.
 - **Distributed breaker and limiter:** a counter of any size in the store (another writer, a corrupt value) saturates instead of overflowing.
 
@@ -185,12 +186,12 @@ That is the fixed cost with no contention, next to calls that take milliseconds.
 | breaker + rate limiter + bulkhead | 3.5 µs (the rate limiter and the breaker write) |
 
 Here the STM shows, for the patterns that need it. A pattern that every call writes to (a rate limiter's tokens, a breaker's failure count) makes the callers' transactions conflict and
-run again. The bulkhead used to be one of them and cost ten times a semaphore; it is now a `tokio::sync::Semaphore` with atomic counts, because nothing else joins its decision, and
+run again. The bulkhead used to be one of them and cost ten times a semaphore; it is now an `async_lock::Semaphore` with atomic counts, because nothing else joins its decision, and
 it costs what the semaphore costs. A healthy breaker is as cheap as that because its calls only read. For calls to a network service this is noise; do not put a pattern around
 something that takes a microsecond.
 
-**No locks in the patterns:** every pattern's shared state is transactional variables, with two exceptions that say why: the cache (one structure that every lookup
-reorders; a lock around it is the honest tool, and it is never held across an await) and the per-call template of the `tower` adapter (never contended).
+**Where locks are used:** the cache keeps its entries behind a short synchronous mutex (never held across an await), and the `tower` adapter keeps a per-call template behind
+an uncontended mutex. The bulkhead uses a semaphore; its admission counts are atomic.
 **Where STM is used and where it is not:** the state that must change together (the breaker's state, counters and trial slots) is one
 transactional variable, so a decision and its effect are one step and two callers cannot both take the last slot. Hot counters that need no such guarantee would be plain
 atomics; see [the benchmark in church-stm](../church-stm/README.md) for what a transaction costs. These patterns guard calls that take milliseconds, where that cost is invisible.

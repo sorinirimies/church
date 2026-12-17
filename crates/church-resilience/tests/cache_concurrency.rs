@@ -118,6 +118,54 @@ fn a_put_that_read_the_clock_early_still_orders_expiry_by_its_time() {
     assert_eq!(cache.get(&"read-at-100"), None);
 }
 
+/// A keys snapshot must not combine an entry expired before the other was put with that newer entry.
+#[test]
+fn keys_uses_the_time_of_its_locked_snapshot() {
+    let clock = ManualClock::new();
+    let (read_seen, seen_rx) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel();
+    let cache = Cache::new(
+        CacheConfig {
+            ttl: Some(Duration::from_millis(10)),
+            ..CacheConfig::default()
+        },
+        Arc::new(PausingClock {
+            now: clock.clone(),
+            read_seen: Mutex::new(read_seen),
+            release: Mutex::new(release),
+        }),
+    );
+    cache.put("old", 1);
+    clock.set_ms(5);
+    let reader = {
+        let cache = cache.clone();
+        thread::spawn(move || {
+            PAUSE_NEXT_READ.with(|p| p.set(true));
+            cache.keys()
+        })
+    };
+    seen_rx.recv_timeout(WATCHDOG).expect("clock read");
+    clock.set_ms(10); // old is expired before new is inserted
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = {
+        let cache = cache.clone();
+        thread::spawn(move || {
+            cache.put("new", 2);
+            let _ = done_tx.send(());
+        })
+    };
+    // With the clock outside the lock, the writer finishes here. With it inside,
+    // the reader holds the lock and the writer must wait until the read returns.
+    let _ = done_rx.recv_timeout(Duration::from_millis(200));
+    release_tx.send(()).expect("release reader");
+    let keys = reader.join().expect("reader");
+    writer.join().expect("writer");
+    assert!(
+        !(keys.contains(&"old") && keys.contains(&"new")),
+        "there was never a time when both keys were live: {keys:?}"
+    );
+}
+
 /// One worker: the owner's puts and removes of its keys, and everyone's reads, checked as they happen.
 fn work(seed: u64, t: u64, cache: &Cache<u64, u64>, published: &[AtomicU64]) {
     let mut rng = Rng::new(seed.wrapping_mul(31).wrapping_add(t));
@@ -366,6 +414,66 @@ impl church_resilience::CacheListener<u64, u64> for PausingListener {
                 .recv_timeout(Duration::from_secs(1));
         }
     }
+}
+
+/// Two callers joining a removed load must share their replacement load as well.
+#[test]
+fn joined_callers_share_the_reload_after_removal() {
+    use std::future::{Future, poll_fn};
+    use std::task::{Context, Poll};
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cache: Cache<u64, u64> = Cache::new(
+        CacheConfig {
+            ttl: None,
+            ..CacheConfig::default()
+        },
+        Arc::new(ManualClock::new()),
+    );
+    cache.add_listener(Arc::new(PausingListener {
+        paused: Mutex::new(paused_tx),
+        release: Mutex::new(release_rx),
+    }));
+    let leader = {
+        let cache = cache.clone();
+        thread::spawn(move || {
+            PAUSE_ON_PUT.with(|p| p.set(true));
+            smol::block_on(cache.get_or_load(7, || async { Ok::<_, ()>(1) }))
+        })
+    };
+    paused_rx.recv_timeout(WATCHDOG).expect("leader put");
+    assert_eq!(cache.remove(&7), Some(1));
+    let loads = AtomicUsize::new(0);
+    let ready = AtomicBool::new(false);
+    let loader = || {
+        loads.fetch_add(1, Ordering::SeqCst);
+        poll_fn(|_| {
+            if ready.load(Ordering::SeqCst) {
+                Poll::Ready(Ok::<_, ()>(2))
+            } else {
+                Poll::Pending
+            }
+        })
+    };
+    let mut first = std::pin::pin!(cache.get_or_load(7, loader));
+    let mut second = std::pin::pin!(cache.get_or_load(7, loader));
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    assert!(matches!(first.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+    release_tx.send(()).expect("release leader");
+    assert_eq!(leader.join().expect("leader"), Ok(1));
+    assert!(matches!(first.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "replacement load must be single-flight"
+    );
+    ready.store(true, Ordering::SeqCst);
+    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
+    assert_eq!(cache.get(&7), Some(2));
 }
 
 /// A value that was removed is not handed out to a caller that asks after the removal. The loading caller has put its value and is held before its
