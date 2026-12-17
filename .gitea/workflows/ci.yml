@@ -74,3 +74,5 @@ jobs:
         run: cargo check --workspace --locked
       - name: cargo check (the crates that promise 1.90)
         run: rustup toolchain install 1.90 --profile minimal && cargo +1.90 check --locked --all-features -p church-clock -p church-stm -p church-schedule -p church-saga -p church-seal -p church-actor -p church-sim -p church-resilience && cargo +1.90 check --locked --no-default-features -p church-clock -p church-schedule -p church-saga -p church-resilience
+      - name: cargo test (resilience generic composition on 1.90)
+        run: cargo +1.90 test -p church-resilience --test generic_composition
