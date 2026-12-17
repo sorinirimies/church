@@ -4,6 +4,7 @@
 //! A message that was delivered just before the stop, whose acknowledgement was not written down, is sent again by the new life and **arrives twice**: with a
 //! journal, delivery across a restart is at-least-once, not once.
 
+use crate::durable::{CRC, checksum};
 use crate::wire::NodeId;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -96,13 +97,6 @@ impl std::fmt::Debug for FileJournal {
 const PUT: u8 = 1;
 const DEL: u8 = 2;
 
-/// FNV-1a: enough to tell a whole record from a torn one (not a defence against someone who can write the file).
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
-        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
-    })
-}
-
 fn record(body: &[u8]) -> Vec<u8> {
     let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
     [
@@ -144,7 +138,7 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
     let body = 1 + 8 + 2 + peer.len() + 2 + actor.len() + e.payload.len();
     let mut out = Vec::with_capacity(4 + body + 4);
     out.extend_from_slice(&u32::try_from(body).unwrap_or(u32::MAX).to_le_bytes());
-    out.push(PUT);
+    out.push(PUT | CRC);
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&short(peer)?);
     out.extend_from_slice(peer.as_bytes());
@@ -175,7 +169,7 @@ fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize) {
         let Some(((kind, id), fields)) = body
             .split_first()
             .and_then(|(kind, rest)| Some((kind, rest.split_first_chunk::<8>()?)))
-            .map(|(kind, (id, fields))| ((*kind, u64::from_le_bytes(*id)), fields))
+            .map(|(kind, (id, fields))| ((*kind & !CRC, u64::from_le_bytes(*id)), fields))
         else {
             skipped += 1;
             continue;
@@ -344,7 +338,7 @@ impl Journal for FileJournal {
     }
 
     fn remove(&self, id: u64) -> io::Result<()> {
-        self.write(&record(&[&[DEL][..], &id.to_le_bytes()].concat()))
+        self.write(&record(&[&[DEL | CRC][..], &id.to_le_bytes()].concat()))
     }
 
     fn pending(&self) -> io::Result<Vec<(u64, Entry)>> {

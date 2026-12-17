@@ -493,3 +493,55 @@ fn a_journal_refuses_a_name_it_cannot_write_and_a_path_it_cannot_open() {
     let under_a_file = dir.0.join("outbox.journal").join("inside");
     assert!(FileJournal::open(under_a_file, false).is_err());
 }
+
+/// CRC32C, bit by bit: the check value of "123456789" is the standard one. The journal writes it after the flag on each record's kind byte.
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0x82f6_3b78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A journal written before the flag (kind 1, FNV-1a) is read, and opening it writes what it keeps again in the current format: every record carries the
+/// flag and its CRC32C. A later append is read back after another open.
+#[test]
+fn a_journal_written_before_the_crc_flag_is_read_and_written_again_with_it() {
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    let dir = temp("legacy-format");
+    let path = dir.journal();
+    // a put of entry 7 to peer "b", actor "sink", payload "old", in the earlier format
+    let mut old = vec![1];
+    old.extend_from_slice(&7u64.to_le_bytes());
+    old.extend_from_slice(&[1, 0, b'b', 4, 0]);
+    old.extend_from_slice(b"sinkold");
+    std::fs::write(&path, raw_record(&old)).unwrap();
+
+    let journal = FileJournal::open(&path, false).unwrap();
+    assert_eq!(journal.pending().unwrap(), [(7, entry("b", b"old"))]);
+    // the open wrote the entry again: its kind byte has the flag, and its checksum is the CRC32C of the body
+    let bytes = std::fs::read(&path).unwrap();
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let body = &bytes[4..4 + len];
+    assert_eq!(body[0], 1 | 0x80);
+    assert_eq!(bytes.len(), 4 + len + 4);
+    assert_eq!(
+        u32::from_le_bytes(bytes[4 + len..].try_into().unwrap()),
+        crc32c(body)
+    );
+    journal.append(&entry("b", b"new")).unwrap();
+    drop(journal);
+    let again = FileJournal::open(&path, false).unwrap();
+    assert_eq!(
+        again.pending().unwrap(),
+        [(7, entry("b", b"old")), (8, entry("b", b"new"))]
+    );
+    assert_eq!(again.skipped_on_open(), 0);
+}

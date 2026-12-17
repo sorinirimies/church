@@ -544,3 +544,59 @@ fn a_torn_end_of_a_few_records_long_is_still_a_crashs_and_not_damage() {
     assert_eq!(m.recovery().dropped_bytes, 300);
     assert_eq!(m.len(), 10);
 }
+
+/// A record in the format before the CRC32C flag: kind byte with no flag, checksum FNV-1a.
+fn record_before_the_flag(kind: u8, key: &str, value: &str) -> Vec<u8> {
+    let mut body = vec![kind];
+    body.extend_from_slice(&u32::try_from(key.len()).expect("a short key").to_le_bytes());
+    body.extend_from_slice(key.as_bytes());
+    body.extend_from_slice(value.as_bytes());
+    let sum = body.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    let mut out = u32::try_from(body.len())
+        .expect("a short record")
+        .to_le_bytes()
+        .to_vec();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// A file written before the flag is read, and what is written after it carries the flag: the reading takes each record by its own kind byte, so the two
+/// kinds of record share one file, and both come back after a restart.
+#[test]
+fn a_file_written_before_the_crc_flag_is_read_and_new_records_carry_the_flag() {
+    let dir = temp("before-the-flag");
+    let mut old = record_before_the_flag(1, "a", "1");
+    old.extend(record_before_the_flag(1, "b", "2"));
+    std::fs::write(dir.file(), &old).unwrap();
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert_eq!(
+        sorted(&m),
+        [("a".into(), "1".into()), ("b".into(), "2".into())]
+    );
+    assert!(m.recovery().torn_tail_only);
+    assert_eq!(m.recovery().dropped_bytes, 0);
+    m.insert("c".into(), "3".into()).unwrap();
+    m.remove(&"a".to_string()).unwrap();
+    drop(m);
+
+    let bytes = std::fs::read(dir.file()).unwrap();
+    assert_eq!(
+        &bytes[..old.len()],
+        old.as_slice(),
+        "what was there is not rewritten"
+    );
+    let new = &bytes[old.len()..];
+    let len = u32::from_le_bytes(new[..4].try_into().unwrap()) as usize;
+    assert_eq!(new[4], 1 | 0x80, "an insert carries the flag");
+    assert!(new.len() > 4 + len);
+
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert_eq!(
+        sorted(&m),
+        [("b".into(), "2".into()), ("c".into(), "3".into())]
+    );
+    assert_eq!(m.recovery().dropped_bytes, 0);
+}

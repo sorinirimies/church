@@ -63,18 +63,53 @@ persist_int!(u8, u16, u32, u64, i32, i64);
 
 const PUT: u8 = 1;
 const DELETE: u8 = 2;
+/// Set on the kind byte of a record written with CRC32C. A record without it is the earlier format, checked with FNV-1a, and is still read (its kinds are 1 and 2).
+/// An older binary reads a record with this flag as damage and cuts the file there: see the crate README before upgrading.
+pub(crate) const CRC: u8 = 0x80;
 /// The log is compacted when it holds more than this many records and more than `COMPACT_RATIO` times what the map holds.
 const COMPACT_MIN: u64 = 1_024;
 const COMPACT_RATIO: u64 = 4;
 
-fn checksum(bytes: &[u8]) -> u32 {
+/// The checksum of a record's body: CRC32C when its kind byte has [`CRC`] set, FNV-1a (the earlier format) when it does not. It tells a whole record from a torn
+/// one, and is not a defence against someone who can write the file.
+pub(crate) fn checksum(body: &[u8]) -> u32 {
+    match body.first() {
+        Some(kind) if kind & CRC != 0 => crc32c(body),
+        _ => fnv1a(body),
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
     })
 }
 
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ if crc & 1 == 1 { 0x82f6_3b78 } else { 0 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    static TABLE: [u32; 256] = crc_table();
+    !bytes.iter().fold(u32::MAX, |crc, &byte| {
+        (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)]
+    })
+}
+
 fn record(kind: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
-    let mut body = vec![kind];
+    let mut body = vec![kind | CRC];
     body.extend_from_slice(&frame_len(key.len())?);
     body.extend_from_slice(key);
     body.extend_from_slice(value);
@@ -129,7 +164,7 @@ fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> Replayed<K, V> {
             let (klen, rest) = rest.split_first_chunk::<4>()?;
             let (key, value) = rest.split_at_checked(u32::from_le_bytes(*klen) as usize)?;
             let key = K::from_bytes(key)?;
-            match *kind {
+            match *kind & !CRC {
                 PUT => Some((key, Some(V::from_bytes(value)?))),
                 DELETE => Some((key, None)),
                 _ => None,
@@ -494,7 +529,7 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{checksum, frame_len};
+    use super::{CRC, PUT, checksum, crc32c, frame_len};
 
     /// The checksum is part of the file format: a value that changes makes every file written before unreadable.
     #[test]
@@ -503,6 +538,28 @@ mod tests {
         assert_eq!(checksum(b"a"), 0xe40c_292c);
         assert_eq!(checksum(b"foobar"), 0xbf9c_f968);
         assert_ne!(checksum(b"ab"), checksum(b"ba"));
+    }
+
+    /// A body whose kind byte has the flag is checked with CRC32C (the standard one: its check value for "123456789"); one without it is the earlier format and
+    /// is checked with FNV-1a, as every file written before the flag was.
+    #[test]
+    fn new_records_are_checked_with_crc32c_and_the_earlier_ones_with_fnv_1a() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        let new = [PUT | CRC, 1, 0, 0, 0, b'k'];
+        assert_eq!(checksum(&new), crc32c(&new));
+        assert_ne!(checksum(&new), super::fnv1a(&new));
+        let old = [PUT, 1, 0, 0, 0, b'k'];
+        assert_eq!(checksum(&old), super::fnv1a(&old));
+    }
+
+    /// What is written now carries the flag and the CRC32C of its body.
+    #[test]
+    fn a_record_is_written_with_the_flag_and_its_crc32c() {
+        let out = super::record(PUT, b"k", b"v").unwrap();
+        let body = &out[4..out.len() - 4];
+        assert_eq!(body[0], PUT | CRC);
+        let sum = u32::from_le_bytes(out[out.len() - 4..].try_into().unwrap());
+        assert_eq!(sum, crc32c(body));
     }
 
     /// A record past 4 GiB cannot be framed: `record` fails before it builds any bytes, so nothing reaches the file. Tested on the length alone,

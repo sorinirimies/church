@@ -85,6 +85,12 @@ with the guarantees above. Each failure has its own error: `Undelivered`, `NoRep
 **Across a restart** (`NodeConfig::journal`, `FileJournal`, `Node::recover`). A message is written down before it is sent and crossed out when it is delivered or given up
 on; the next life of the node sends what is left.
 
+**Log format and older binaries.** `FileJournal` and `DurableMap` write each new record with a flag (`0x80`) on its kind byte and a CRC32C checksum. Records written
+by earlier versions (no flag, FNV-1a) are still read. `FileJournal::open` writes what it keeps again in the new format, so an upgraded journal is one an older
+binary cannot read; a `DurableMap` file becomes unreadable by an older binary at its first new insert. An older binary reads a flagged record as damage and cuts the
+file there, so **back up the file before upgrading, and do not point an older binary at it**. Records of the earlier format are not rewritten until a `DurableMap`
+compacts or a `FileJournal` is opened.
+
 ### What is not promised
 
 - **Exactly-once across a restart.** A message delivered just before a stop, or resent while the receiver restarts, can arrive twice. No transport can promise otherwise
