@@ -4,11 +4,61 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
-## Unreleased
+## [0.13.0](https://github.com/sorinirimies/church/compare/v0.12.0...v0.13.0) — 2026-12-17
+
+### ⚠️ Breaking changes
+
+- **actor:** Journal and DurableMap write CRC32C-flagged records (0.12.0 cannot read them: back up before upgrading); journal keeps a synced .damaged-<time> copy; fix dedupe UTF-8 cut, torn length header, sim overflow, error sources; Kani proof of Frame::decode ([`e276205`](https://github.com/sorinirimies/church/commit/e276205d6f044c231d1a314229c3c21532ba4f19))
+- **seal:** RustCrypto stack to digest 0.11 (sha2 0.11, hmac/hkdf 0.13, chacha20poly1305 0.11), hello counter cannot be lowered after issue or import; docs: security status; register cfg(kani) ([`effa334`](https://github.com/sorinirimies/church/commit/effa334432880e74e0ae7d5bc4eede6661399a8d))
+
+### ✨ Features
+
+- **actor:** Journal and DurableMap write CRC32C-flagged records (0.12.0 cannot read them: back up before upgrading); journal keeps a synced .damaged-<time> copy; fix dedupe UTF-8 cut, torn length header, sim overflow, error sources; Kani proof of Frame::decode ([`e276205`](https://github.com/sorinirimies/church/commit/e276205d6f044c231d1a314229c3c21532ba4f19))
+- **seal:** RustCrypto stack to digest 0.11 (sha2 0.11, hmac/hkdf 0.13, chacha20poly1305 0.11), hello counter cannot be lowered after issue or import; docs: security status; register cfg(kani) ([`effa334`](https://github.com/sorinirimies/church/commit/effa334432880e74e0ae7d5bc4eede6661399a8d))
+- **saga:** Inspect recovery logs without repair ([`d9595ba`](https://github.com/sorinirimies/church/commit/d9595ba4d9c948c94532e1af9ded43e3ebf27e10))
+- **sim:** Storage faults for replayable scenarios: failed and torn writes and a failed fsync against an in-memory journal the scenario owns; node names with whitespace are escaped in fixtures, not refused ([`d387f76`](https://github.com/sorinirimies/church/commit/d387f76d516f95b2c1fd0cb917e05fc048d6b465))
+- **actor:** Journal and durable map records carry a flag and a CRC32C; FNV-1a records are still read; older binaries need a backup first ([`527db30`](https://github.com/sorinirimies/church/commit/527db30ba695955c9e6860b6349247c5b0d90706))
+- **saga:** An operator recovery report for recorded runs: describe_runs and the recover example, no step runs ([`52c7e7e`](https://github.com/sorinirimies/church/commit/52c7e7e13a30c397c042d89b096377ed8c33b4ec))
+- **sim:** Persist Scenario as a versioned text fixture ([`4728d52`](https://github.com/sorinirimies/church/commit/4728d5229385e1546ff7b2db875e24a315c7e8f8))
 
 ### 🐛 Bug fixes
 
-- **resilience:** church-resilience builds on Rust 1.90 (rust-version 1.90). The futures returned by `Then`, `Observed` and `execute_or_fallback` box the generic policy call, and `through_policy` and `PolicyLayer` do too: they allocate once per call and stay `Send`. The traits and public signatures are unchanged ([`aba1744`](https://github.com/sorinirimies/church/commit/aba1744b983d219aecaa94ec44613526f5160b99))
+- **cache:** Consistent snapshots and no duplicate reloads; loom model of the cache lock ([`3007391`](https://github.com/sorinirimies/church/commit/30073912d9dad2252564ccd6ab88eb8ea1f4aafd))
+- **actor:** Journal id exhaustion and zero-limit or huge-MTU segmentation ([`e2d2f48`](https://github.com/sorinirimies/church/commit/e2d2f4894585bcc37c2fd7f6c376db48781f8122))
+- **seal:** Truncate exported names on UTF-8 boundaries ([`f7b2ee4`](https://github.com/sorinirimies/church/commit/f7b2ee48b6a8eaba1ac81a6f2129a5f8d8c7dc5a))
+- **sim:** Reject noncanonical fixture numbers ([`c2a2f0a`](https://github.com/sorinirimies/church/commit/c2a2f0a8de6bcf4b1c64edaeae328944196b1a4e))
+- **resilience:** Build on Rust 1.90 by boxing the generic policy call ([`aba1744`](https://github.com/sorinirimies/church/commit/aba1744b983d219aecaa94ec44613526f5160b99))
+- **cache:** Read the clock under the lock, and do not hand a joined load's value out after its removal ([`289a295`](https://github.com/sorinirimies/church/commit/289a29566836992f57d55d882b2332b8e62f67da))
+- **seal:** State and session exports count the entries they write, so header and entries agree; test via the count seam ([`f9b1663`](https://github.com/sorinirimies/church/commit/f9b1663020fccf1cf7a3c5c88711e71a8533dd42))
+- **actor:** A dedupe snapshot counts the entries it writes, so header and entries agree; test via the count seam ([`6ce515c`](https://github.com/sorinirimies/church/commit/6ce515cd0d14defe1be0f5c4f0f58c61f4a7ac9d))
+- **actor,saga:** Refuse records past 4 GiB through one checked length seam, with tests ([`7e069c6`](https://github.com/sorinirimies/church/commit/7e069c669244ac3be12d187fc073781aa2739d3e))
+
+### 📚 Documentation
+
+- **actor:** Streaming ask design (parked); feat(actor): Core::peer_session ([`b8c9de9`](https://github.com/sorinirimies/church/commit/b8c9de9f4313af15a635fb123f60f693e1de7730))
+- **roadmap:** The cache has a loom model ([`0cb683b`](https://github.com/sorinirimies/church/commit/0cb683b5991708f53955fec2023fa02c77a96138))
+- Design notes for the lazy STM clock, post-quantum hello authentication and church-resilience on Rust 1.90 ([`03b14fb`](https://github.com/sorinirimies/church/commit/03b14fb783c7455de55ddb2bc79ce439bd86aa79))
+- **roadmap:** Mark the operator recovery report, the actor log checksum and the seal count fix done ([`753b820`](https://github.com/sorinirimies/church/commit/753b8203f6d7ab6093f6b452fb006c31dc162f47))
+- **roadmap:** Mark the fault fixture and LRU/LFU cache model done ([`040216d`](https://github.com/sorinirimies/church/commit/040216da1ff1c1667293ef7259680f6d2eafbc5d))
+
+### 🧪 Tests
+
+- **saga,stm:** Process-kill recovery for DurableSaga; no-default-feature fixes; docs corrections ([`685514d`](https://github.com/sorinirimies/church/commit/685514d083a48db9c82b2002ec4be570897dfb54))
+- **resilience,schedule,clock:** Composed policy, config round trip, deadline churn, no-default-feature tests; docs: cache follower limitation ([`525eb05`](https://github.com/sorinirimies/church/commit/525eb059be56c2cb33abe1860922dadd329ab1a0))
+- **fuzz:** Sim_scenario generates the storage faults, checks journal replay and fixture roundtrip; one short overhead bench run in the MSRV design note ([`bcf5c5a`](https://github.com/sorinirimies/church/commit/bcf5c5ac44ee365ff2c6ed33d3440874475d400c))
+- **resilience:** Guard the generic policy composition that Rust 1.90 rejected ([`5d50b22`](https://github.com/sorinirimies/church/commit/5d50b2256415c55793c36e0f763b8f2306e49f85))
+- **cache:** Check LRU, LFU and FIFO eviction and expiry against a list model ([`554f1e7`](https://github.com/sorinirimies/church/commit/554f1e7c7325f3f33e98199430ceed8045435060))
+- **seal,saga:** Reach the encryption-refused branch through finish_seal; an unconfirmed saga log write makes later use fail until reopened ([`e040ae0`](https://github.com/sorinirimies/church/commit/e040ae0639c1cea9e1b63862d29999abef5f1e67))
+- **mutants:** Exclude only the spin and backoff mutants of tx.rs commit_one, not its install ([`0328957`](https://github.com/sorinirimies/church/commit/0328957b5763fa9ef3d2fac1c2657e4d1fb79351))
+
+### 🔄 CI and release
+
+- Bump workflow actions ([`0227769`](https://github.com/sorinirimies/church/commit/02277694c0a70f2431bd940f7ac8c4fb3a0b1834))
+- Test resilience generic composition on Rust 1.90 ([`c8ec3c9`](https://github.com/sorinirimies/church/commit/c8ec3c94e56008ccb7100a2f00124f04a27cd8a9))
+
+### 🔧 Chores
+
+- Non_exhaustive on the new sim storage types, MSRV comments, loom roadmap wording ([`635865c`](https://github.com/sorinirimies/church/commit/635865c93aee99497962e49f874f049b69f3c8b7))
 
 ## [0.12.0](https://github.com/sorinirimies/church/compare/v0.11.2...v0.12.0) — 2026-12-16
 
