@@ -1,5 +1,6 @@
 //! What a channel must remember across a restart, and where to put it: the highest hello number taken from each peer (so a recording of a hello is refused even
 //! the first time after a restart) and the channel's own hello numbering (so a device without a clock numbers above its earlier life).
+//! Peer names in exports are limited to 65,535 bytes, cut at a UTF-8 boundary. Longer names do not round-trip and may collide; keep names within the limit.
 //!
 //! This is **not secret**: it holds peer names and numbers, never a key. Session keys are not stored at all: after a restart the peers make new ones.
 //!
@@ -47,6 +48,15 @@ pub(crate) struct Saved {
     pub seen: Vec<(String, u64)>,
 }
 
+/// The longest UTF-8 prefix that fits the format's two-byte name length.
+pub(crate) fn bounded_name(name: &str) -> &[u8] {
+    let mut end = name.len().min(usize::from(u16::MAX));
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name.as_bytes()[..end]
+}
+
 pub(crate) fn encode(hello_n: u64, seen: &[(&str, u64)]) -> Vec<u8> {
     encode_counted(hello_n, seen.len(), seen)
 }
@@ -61,7 +71,7 @@ fn encode_counted(hello_n: u64, count: usize, seen: &[(&str, u64)]) -> Vec<u8> {
     let mut written: u32 = 0;
     for (name, n) in seen.iter().take(count.min(u32::MAX as usize)) {
         written += 1;
-        let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
+        let name = bounded_name(name);
         out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         out.extend_from_slice(name);
         out.extend_from_slice(&n.to_le_bytes());
@@ -254,6 +264,17 @@ impl StateStore for FileStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_are_cut_at_a_character_boundary_through_the_count_seam() {
+        let prefix = "a".repeat(usize::from(u16::MAX) - 1);
+        let name = format!("{prefix}é-tail");
+        let exact = format!("{}é", "b".repeat(usize::from(u16::MAX) - 2));
+        let seen = [(name.as_str(), 17), (exact.as_str(), 23)];
+        let bytes = encode_counted(7, usize::MAX, &seen);
+        let back = decode(&bytes).expect("UTF-8 names and count match");
+        assert_eq!(back.seen, [(prefix, 17), (exact, 23)]);
+    }
 
     /// The header counts the entries it writes, whatever count the caller claims. A count past `u32::MAX` (a state of 4 billion peers) is tested with
     /// two entries, since that many would take far too much memory.

@@ -84,7 +84,7 @@ fn encode_sessions<'a>(
     let mut written: u32 = 0;
     for (name, binding, roots) in kept.into_iter().take(count.min(u32::MAX as usize)) {
         written += 1;
-        let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
+        let name = crate::state::bounded_name(name);
         let roots = &roots[..roots.len().min(usize::from(u8::MAX))];
         out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         out.extend_from_slice(name);
@@ -103,6 +103,41 @@ fn encode_sessions<'a>(
 #[cfg(test)]
 mod tests {
     use super::encode_sessions;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn long_session_names_are_cut_at_a_character_boundary_through_the_count_seam() {
+        let prefix = "a".repeat(usize::from(u16::MAX) - 1);
+        let name = format!("{prefix}é-tail");
+        let roots = [[1u8; 32]];
+        let peers = [
+            (name.as_str(), [9u8; 32], &roots[..]),
+            ("other", [8; 32], &roots[..]),
+        ];
+        let bytes = encode_sessions(usize::MAX, peers);
+        let settings = crate::Settings {
+            resume: true,
+            ..Default::default()
+        };
+        let mut channel = crate::Channel::with_settings(
+            "me",
+            crate::Identity::from_secret_bytes(&[7; 96]),
+            settings,
+        );
+        channel
+            .import_sessions(&bytes)
+            .expect("UTF-8 names and count match");
+        assert_eq!(
+            channel.export_sessions(),
+            encode_sessions(
+                2,
+                [
+                    (prefix.as_str(), [9u8; 32], &roots[..]),
+                    ("other", [8; 32], &roots[..])
+                ]
+            )
+        );
+    }
 
     /// The header counts the peers it writes, whatever count the caller claims (a count past `u32::MAX` is tested with two peers: that many would take
     /// far too much memory).
