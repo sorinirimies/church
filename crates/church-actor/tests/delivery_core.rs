@@ -119,6 +119,49 @@ fn a_message_is_sent_at_once_acknowledged_and_reported_with_its_token() {
 }
 
 #[test]
+fn peer_session_tracks_only_routable_data_and_ignores_stale_frames() {
+    let (mut core, _) = pair(Schedule::constant(ms(100)));
+    let peer = id("peer");
+    let other = id("other");
+    let mut inbox = Mailbox::default();
+    assert_eq!(core.peer_session(&peer), None);
+
+    // ACK sessions name the receiver's life, not the sender's.
+    core.on_frame(0, &peer, &Frame::ack(10, 1).encode(), &mut inbox);
+    assert_eq!(core.peer_session(&peer), None);
+    inbox.unknown.insert("missing".into());
+    core.on_frame(
+        0,
+        &peer,
+        &Frame::data(20, 1, "missing", vec![]).encode(),
+        &mut inbox,
+    );
+    assert_eq!(core.peer_session(&peer), None);
+
+    let data = |session| Frame::data(session, 1, "sink", vec![1]).encode();
+    core.on_frame(0, &peer, &data(20), &mut inbox);
+    core.on_frame(0, &other, &data(90), &mut inbox);
+    assert_eq!(core.peer_session(&peer), Some(20));
+    assert_eq!(core.peer_session(&other), Some(90));
+    core.on_frame(0, &peer, &data(19), &mut inbox);
+    assert_eq!(core.peer_session(&peer), Some(20));
+
+    // A new session is recorded even if the actor cannot take the message yet.
+    inbox.verdict = Some(Verdict::Full);
+    core.on_frame(0, &peer, &data(21), &mut inbox);
+    assert_eq!(core.peer_session(&peer), Some(21));
+    assert_eq!(core.peer_session(&other), Some(90));
+    core.on_frame(0, &peer, &data(20), &mut inbox);
+    assert_eq!(core.peer_session(&peer), Some(21));
+
+    let snapshot = core.export_dedupe();
+    let (mut restored, _) = pair(Schedule::constant(ms(100)));
+    restored.import_dedupe(&snapshot).expect("valid snapshot");
+    assert_eq!(restored.peer_session(&peer), Some(21));
+    assert_eq!(restored.peer_session(&other), Some(90));
+}
+
+#[test]
 fn sub_tick_resends_wait_for_the_next_tick() {
     for delay in [Duration::ZERO, Duration::from_micros(999)] {
         let (mut a, _) = pair(Schedule::constant(delay));

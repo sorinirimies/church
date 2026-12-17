@@ -394,6 +394,15 @@ impl Core {
         self.session
     }
 
+    /// The latest session remembered for a sender, or `None` if no routable data from it has been seen or restored from a deduplication snapshot.
+    ///
+    /// The session can change even if the inbox is full or refuses a message. ACKs do not identify their sender's session and do not change this value. A node name
+    /// and session do not authenticate a peer; use an authenticated transport when the network is not trusted.
+    #[must_use]
+    pub fn peer_session(&self, peer: &NodeId) -> Option<u64> {
+        self.seen.get(peer).map(|seen| seen.session)
+    }
+
     /// The counters so far.
     #[must_use]
     pub fn stats(&self) -> CoreStats {
