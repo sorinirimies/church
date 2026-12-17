@@ -70,7 +70,8 @@ impl fmt::Display for RunReport {
 /// Describe every run `log` holds, in name order. `saga` builds the saga of a run name with the plan that wrote it, reading the same log; the status is
 /// asked of that saga and no step is executed. A run whose saga cannot be built is reported with its error.
 ///
-/// Opening the log (before calling this) may cut a torn end and move damaged bytes aside: see [`FileSagaLog::open`].
+/// Use [`FileSagaLog::open_read_only`] to inspect without repair, and check [`FileSagaLog::has_unreadable_tail`] for records the report cannot see.
+/// [`FileSagaLog::open`] instead repairs a torn or damaged tail before this function is called.
 ///
 /// # Errors
 ///

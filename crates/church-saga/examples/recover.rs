@@ -4,7 +4,7 @@
 //! `cargo run -p church-saga --example recover -- <log-file>`
 //!
 //! Exit status: 0 when every run is completed or undone, 1 when a run needs reconciliation, 2 for a usage error or a log that cannot be read.
-//! Opening a log may cut a torn end and move damaged bytes aside (see `FileSagaLog::open`): copy the file first if it matters.
+//! Opens the log read-only. An unreadable tail needs reconciliation even if all visible runs appear complete.
 //!
 //! The plan below is the checkout's. A run is described against the plan that wrote it, so for your own saga copy this file and give it your steps.
 
@@ -43,12 +43,7 @@ fn main() -> ExitCode {
         eprintln!("usage: recover <log-file>");
         return ExitCode::from(2);
     };
-    // `open` creates a missing file: an operator's typo must not leave an empty log behind
-    if !std::path::Path::new(&path).is_file() {
-        eprintln!("no log file at {}", path.to_string_lossy());
-        return ExitCode::from(2);
-    }
-    let log = match FileSagaLog::open(&path, false) {
+    let log = match FileSagaLog::open_read_only(&path) {
         Ok(log) => Arc::new(log),
         Err(e) => {
             eprintln!("cannot open {}: {e}", path.to_string_lossy());
@@ -62,9 +57,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let unreadable_tail = log.has_unreadable_tail();
+    if unreadable_tail {
+        eprintln!("log has an unreadable tail; reconcile the missing records before resuming");
+    }
     if reports.is_empty() {
         println!("no runs recorded");
-        return ExitCode::SUCCESS;
+        return if unreadable_tail {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
     let mut needing = 0usize;
     for report in &reports {
@@ -73,11 +76,13 @@ fn main() -> ExitCode {
             needing += 1;
         }
     }
-    if needing == 0 {
+    if needing > 0 {
+        println!("{needing} run(s) need reconciliation before they are resumed");
+    }
+    if needing > 0 || unreadable_tail {
+        ExitCode::FAILURE
+    } else {
         println!("nothing to reconcile");
         ExitCode::SUCCESS
-    } else {
-        println!("{needing} run(s) need reconciliation before they are resumed");
-        ExitCode::FAILURE
     }
 }

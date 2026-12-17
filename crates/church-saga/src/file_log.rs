@@ -238,13 +238,15 @@ struct IndexedLog {
 /// process dying but possibly not the machine. One open instance owns the log; do not append or replace it externally while open.
 /// The index holds record locations, not output payloads. A read visits only that run's records. The file still grows: start a new file for a new period of runs.
 ///
-/// Opening cuts what a crash left half written at the end, so that what is written next is read back; damage in the middle (bit rot) also stops the reading
-/// there, and the bytes cut are kept in a `.damaged-<time>` file beside the log.
+/// [`open`](Self::open) cuts what a crash left half written at the end, so that what is written next is read back; damage in the middle (bit rot) also stops the reading
+/// there, and the bytes cut are kept in a `.damaged-<time>` file beside the log. [`open_read_only`](Self::open_read_only) does neither.
 #[derive(Debug)]
 pub struct FileSagaLog {
     path: PathBuf,
     log: Mutex<IndexedLog>,
     sync: bool,
+    read_only: bool,
+    unreadable_tail: bool,
 }
 
 impl FileSagaLog {
@@ -258,6 +260,42 @@ impl FileSagaLog {
             return Err("reopen saga log after an unconfirmed write".into());
         }
         Ok(log.by_run.keys().cloned().collect())
+    }
+
+    /// Whether opening found bytes after the last complete, valid record. Those bytes are not described by reads or reports.
+    #[must_use]
+    pub fn has_unreadable_tail(&self) -> bool {
+        self.unreadable_tail
+    }
+
+    /// Open an existing log for inspection without creating, truncating, replacing or moving any files.
+    /// Reads stop at the first incomplete or damaged record; check [`has_unreadable_tail`](Self::has_unreadable_tail) before drawing conclusions.
+    /// Appends and compaction are refused. Do not modify or replace the file externally while it is open.
+    ///
+    /// # Errors
+    /// The file could not be opened or read.
+    pub fn open_read_only(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let Replayed { whole, events, .. } = replay(&bytes);
+        let mut by_run: BTreeMap<String, Vec<RecordRange>> = BTreeMap::new();
+        for (run, _, record) in events {
+            by_run.entry(run).or_default().push(record);
+        }
+        Ok(Self {
+            path,
+            log: Mutex::new(IndexedLog {
+                file,
+                by_run,
+                end: whole as u64,
+                needs_reopen: false,
+            }),
+            sync: false,
+            read_only: true,
+            unreadable_tail: whole < bytes.len(),
+        })
     }
 
     /// Open the log at `path`, creating it when it is not there.
@@ -326,6 +364,8 @@ impl FileSagaLog {
                 needs_reopen: false,
             }),
             sync,
+            read_only: false,
+            unreadable_tail: whole < bytes.len(),
         })
     }
 }
@@ -357,6 +397,12 @@ impl FileSagaLog {
         &self,
         runs: impl IntoIterator<Item = R>,
     ) -> std::io::Result<u64> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "saga log is read-only",
+            ));
+        }
         let runs: Vec<R> = runs.into_iter().collect();
         let forget: BTreeSet<&str> = runs.iter().map(AsRef::as_ref).collect();
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -469,6 +515,9 @@ fn crc32c_matches_the_standard_check_value() {
 
 impl SagaLog for FileSagaLog {
     fn append(&self, run: &str, event: &LogEvent) -> Result<(), String> {
+        if self.read_only {
+            return Err("saga log is read-only".into());
+        }
         let bytes = encode(run, event)?;
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         if log.needs_reopen {

@@ -249,6 +249,61 @@ async fn describe_runs_says_what_to_reconcile_and_runs_no_step() {
 }
 
 #[test]
+fn read_only_description_preserves_torn_and_damaged_logs() {
+    let file = temp("read-only");
+    assert!(FileSagaLog::open_read_only(&file.0).is_err());
+    assert!(!file.0.exists(), "inspection does not create missing logs");
+    let writable = FileSagaLog::open(&file.0, false).expect("created");
+    writable
+        .append("only", &done("reserve stock", "reservation-1"))
+        .expect("written");
+    drop(writable);
+    let whole = std::fs::read(&file.0).expect("read");
+    let shape = Shape {
+        hang_charge: false,
+        fail_ship: false,
+    };
+    for tail in [&[40, 0, 0, 0, 1, 2][..], &[0, 0, 0, 0, 0, 0, 0, 0][..]] {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(tail);
+        std::fs::write(&file.0, &bytes).expect("append broken tail");
+        let log = Arc::new(FileSagaLog::open_read_only(&file.0).expect("inspect"));
+        assert!(log.has_unreadable_tail());
+        let reports = describe_runs(&log, |run, shared| plan(run, shared, shape)).expect("listed");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].completed, ["reserve stock"]);
+        assert!(matches!(
+            reports[0].status,
+            Ok(RecoveryStatus::Forward {
+                next: "charge card"
+            })
+        ));
+        assert!(log.append("only", &done("charge card", "charge")).is_err());
+        assert_eq!(
+            log.compact().expect_err("read-only").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&file.0).expect("unchanged"), bytes);
+        let name = file.0.file_name().expect("name").to_string_lossy();
+        assert!(
+            !std::fs::read_dir(file.0.parent().expect("parent"))
+                .expect("directory")
+                .any(|entry| entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.damaged-")))
+        );
+    }
+    std::fs::write(&file.0, &whole).expect("restore");
+    assert!(
+        !FileSagaLog::open_read_only(&file.0)
+            .expect("whole")
+            .has_unreadable_tail()
+    );
+}
+
+#[test]
 fn a_log_with_only_finished_runs_needs_nothing_and_an_empty_log_lists_nothing() {
     let file = temp("finished");
     let log = Arc::new(FileSagaLog::open(&file.0, false).expect("opened"));
