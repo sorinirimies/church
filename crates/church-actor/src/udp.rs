@@ -33,7 +33,14 @@ impl std::fmt::Display for UdpError {
     }
 }
 
-impl std::error::Error for UdpError {}
+impl std::error::Error for UdpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::UnknownPeer(_) | Self::NameTooLong => None,
+        }
+    }
+}
 
 /// Frames over one UDP socket: a datagram is the sender's name (one length byte, then the name) and the frame. Peers are given by address
 /// ([`add_peer`](Self::add_peer)); the address a datagram came from is never learned, so a forged source cannot redirect what is sent.
@@ -159,7 +166,14 @@ impl<E: std::fmt::Display> std::fmt::Display for SegmentError<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for SegmentError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for SegmentError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inner(error) => Some(error),
+            Self::TooLarge => None,
+        }
+    }
+}
 
 /// Segment header: message number (8), index (2), count (2).
 const HEADER: usize = 12;

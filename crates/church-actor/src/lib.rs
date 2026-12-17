@@ -17,7 +17,7 @@
 //! - **The delivery core** ([`delivery::Core`]): numbering, acknowledgements, resends, de-duplication and ordering as a state machine with no I/O, no clock and no runtime: what [`Node`]
 //!   runs on, and what a program with no tokio can drive by hand.
 //! - **Who may ask what** ([`Node::expose_if`], [`Node::expose_ask_if`]), and a map that survives a restart ([`DurableMap`]).
-//! - **Transports**: [`MemoryNetwork`], [`UdpTransport`] (with [`Segmented`] for frames larger than a datagram) (in one process, with injectable loss, duplication and partitions) and, behind the `mqtt` feature, MQTT.
+//! - **Transports**: [`MemoryNetwork`] (in one process, with injectable loss, duplication and partitions), [`UdpTransport`] (with [`Segmented`] for frames larger than a datagram), and, behind the `mqtt` feature, MQTT.
 
 // `Actor::handle` and `Transport` return `impl Future + Send` so an implementor's `async fn` must be `Send`: that is the point, and clippy would prefer `async fn` in the trait.
 #![allow(

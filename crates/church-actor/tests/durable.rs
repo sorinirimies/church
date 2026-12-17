@@ -600,3 +600,53 @@ fn a_file_written_before_the_crc_flag_is_read_and_new_records_carry_the_flag() {
     );
     assert_eq!(m.recovery().dropped_bytes, 0);
 }
+
+#[test]
+fn a_012_map_reader_would_cut_at_the_first_crc_record() {
+    let dir = temp("old-reader");
+    let old = record_before_the_flag(1, "old", "1");
+    std::fs::write(dir.file(), &old).unwrap();
+    let m = Registry::open(dir.file(), false).unwrap();
+    m.insert("new".into(), "2".into()).unwrap();
+    drop(m);
+    let bytes = std::fs::read(dir.file()).unwrap();
+    let new = &bytes[old.len()..];
+    let len = u32::from_le_bytes(new[..4].try_into().unwrap()) as usize;
+    let body = &new[4..4 + len];
+    let sum = u32::from_le_bytes(new[4 + len..8 + len].try_into().unwrap());
+    let fnv = body.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    assert_eq!(body[0], 0x81);
+    assert_ne!(sum, fnv, "0.12.0 stops on this checksum");
+    // Model its non-strict repair: it keeps the dropped suffix in a sidecar
+    // and truncates the original. This is not an execution of 0.12.0.
+    std::fs::write(dir.0.join("registry.log.damaged-model"), new).unwrap();
+    std::fs::write(dir.file(), &old).unwrap();
+    let m = Registry::open(dir.file(), false).unwrap();
+    assert_eq!(sorted(&m), [("old".into(), "1".into())]);
+    assert_eq!(
+        std::fs::read(dir.0.join("registry.log.damaged-model")).unwrap(),
+        new
+    );
+}
+
+#[test]
+fn a_partial_length_header_is_a_torn_tail_even_in_strict_mode() {
+    for n in 1..=3 {
+        let dir = temp(&format!("partial-length-{n}"));
+        let map = Registry::open(dir.file(), false).unwrap();
+        map.insert("a".into(), "1".into()).unwrap();
+        drop(map);
+        let whole = std::fs::read(dir.file()).unwrap();
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(&12u32.to_le_bytes()[..n]);
+        std::fs::write(dir.file(), bytes).unwrap();
+        let map = Registry::open_strict(dir.file(), false).expect("partial length is a torn tail");
+        assert_eq!(map.recovery().dropped_bytes, n as u64);
+        assert!(map.recovery().torn_tail_only);
+        assert_eq!(map.get(&"a".into()), Some("1".into()));
+        assert_eq!(std::fs::read(dir.file()).unwrap(), whole);
+        assert!(damaged_files(&dir).is_empty());
+    }
+}

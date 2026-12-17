@@ -387,19 +387,24 @@ impl Sim {
             };
             for _ in 0..copies {
                 let (min, max) = link.delay;
-                let delay = min + self.rng.below(max - min + 1);
+                // The inclusive range can span all u64 values, whose size is not itself a u64.
+                let offset = match (max - min).checked_add(1) {
+                    Some(width) => self.rng.below(width),
+                    None => self.rng.next(),
+                };
+                let delay = min + offset;
                 // a link with a bandwidth sends one frame after another: this one leaves when the link is free
                 let leaves = if let Some(rate) = link.bytes_per_ms {
                     let start = link.free_at.max(self.now);
                     let busy = (t.bytes.len() as u64).div_ceil(rate);
-                    link.free_at = start + busy;
-                    start + busy
+                    link.free_at = start.saturating_add(busy);
+                    link.free_at
                 } else {
                     self.now
                 };
                 self.seq += 1;
                 self.wire.push(Reverse(InFlight {
-                    due: leaves + delay,
+                    due: leaves.saturating_add(delay),
                     seq: self.seq,
                     from: from.to_string(),
                     to: to.clone(),
@@ -473,8 +478,9 @@ impl Sim {
     }
 
     /// Run until nothing is on the wire and no core is waiting for the time, or until `limit` ms of simulated time have passed. Whether it went quiet.
+    /// Times beyond `u64::MAX` saturate at the end of the simulated clock.
     pub fn run_until_idle(&mut self, limit: u64) -> bool {
-        let end = self.now + limit;
+        let end = self.now.saturating_add(limit);
         while self.next_event_at().is_some_and(|at| at <= end) {
             self.step();
         }

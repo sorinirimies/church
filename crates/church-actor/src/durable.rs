@@ -10,6 +10,9 @@
 //! ends the reading, **and the entries behind it are not read**: `open` reports it in [`Recovery::torn_tail_only`] and keeps the cut bytes in a `.damaged-<time>` file beside the
 //! log; [`DurableMap::open_strict`] refuses such a file instead. Check the recovery where a lost entry matters.
 //!
+//! New records carry a CRC32C flag; older FNV-1a records remain readable. An older binary cannot read the new records and may cut the file at the first one.
+//! Back up independently before upgrading and do not open upgraded files with 0.12.0; see the crate README for rollback details.
+//!
 //! With `sync` on, every record is flushed to the disk before the write returns (a power cut loses nothing acknowledged); off, only a crash of the process
 //! does not lose it.
 
@@ -181,7 +184,9 @@ fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> Replayed<K, V> {
         at = end + 4;
     }
     // a record being written when the process died is at most one record long: a "tear" far longer than the records before it is a length that was damaged
-    let torn = ran_out && bytes.len() - at <= 16 * largest.max(64);
+    let remaining = bytes.len() - at;
+    // The crash can also interrupt the four-byte length itself, before the loop can read it.
+    let torn = (ran_out || (1..4).contains(&remaining)) && remaining <= 16 * largest.max(64);
     Replayed {
         map,
         records,

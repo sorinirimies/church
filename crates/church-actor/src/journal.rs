@@ -52,6 +52,8 @@ pub trait Journal: Send + Sync + 'static {
 ///
 /// A record that was only half written when the process died (the last one) is recognised by its checksum and ignored. With `sync` every record is forced to
 /// the disk before the message is sent, which survives a power cut; without, a record survives the process dying but possibly not the machine.
+/// If opening discards a torn, damaged or malformed record, the entire original file is synced to a uniquely named `.damaged-<time>` copy before replacement.
+/// This does not protect against an older binary opening a new-format journal: back up separately before upgrading and do not open it with 0.12.0.
 ///
 /// **Group commit:** with `sync`, writers that arrive while a flush is running do not each start one: they write their record, and the first of them to find no flush
 /// running does one flush for all the records written so far, while the others wait for it. A burst of messages costs a few disk flushes, not one each, and no
@@ -151,7 +153,7 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
 }
 
 /// The entries a journal's bytes leave standing. Reading stops at the first record that is not whole.
-fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize) {
+fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize, bool) {
     let mut live = BTreeMap::new();
     let mut skipped = 0;
     while let Some((len, rest)) = bytes.split_first_chunk::<4>() {
@@ -200,7 +202,7 @@ fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize) {
             skipped += 1;
         }
     }
-    (live, skipped)
+    (live, skipped, !bytes.is_empty())
 }
 
 impl FileJournal {
@@ -219,7 +221,7 @@ impl FileJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let (live, skipped_on_open) = replay(&bytes);
+        let (live, skipped_on_open, damaged_tail) = replay(&bytes);
         // the next entry takes the number after the highest: a file that holds the last number there is has none left to give
         let next = match live.keys().next_back() {
             None => 1,
@@ -230,6 +232,21 @@ impl FileJournal {
                 )
             })?,
         };
+        if damaged_tail || skipped_on_open != 0 {
+            // Do not replace the only copy when replay discarded anything. Fail rather than overwrite an earlier backup.
+            let mut aside = path.clone().into_os_string();
+            aside.push(format!(
+                ".damaged-{}",
+                std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+            ));
+            let mut backup = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(aside)?;
+            backup.write_all(&bytes)?;
+            backup.sync_all()?;
+            crate::durable::sync_parent(&path)?;
+        }
         // rewritten beside the old file and moved over it: a crash in between leaves one of the two, whole
         let fresh = path.with_extension("journal-new");
         {

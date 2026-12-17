@@ -87,9 +87,9 @@ on; the next life of the node sends what is left.
 
 **Log format and older binaries.** `FileJournal` and `DurableMap` write each new record with a flag (`0x80`) on its kind byte and a CRC32C checksum. Records written
 by earlier versions (no flag, FNV-1a) are still read. `FileJournal::open` writes what it keeps again in the new format, so an upgraded journal is one an older
-binary cannot read; a `DurableMap` file becomes unreadable by an older binary at its first new insert. An older binary reads a flagged record as damage and cuts the
-file there, so **back up the file before upgrading, and do not point an older binary at it**. Records of the earlier format are not rewritten until a `DurableMap`
-compacts or a `FileJournal` is opened.
+binary cannot read; a `DurableMap` file becomes unreadable by an older binary at its first new write or compaction. An older binary reads a flagged record as damage and cuts the
+file there. In 0.12.0 the journal rewrites only the readable prefix **without a backup**, losing pending messages; non-strict `DurableMap::open` keeps the discarded suffix in a `.damaged-<time>` file. **Back up independently before upgrading, and never point 0.12.0 at the upgraded files.** Records of the earlier format are not rewritten until a `DurableMap`
+compacts or a `FileJournal` is opened. On recovery from torn, damaged or malformed journal records, the current `FileJournal::open` syncs a full `.damaged-<time>` copy before replacing the original; this does not protect against a later rollback.
 
 ### What is not promised
 

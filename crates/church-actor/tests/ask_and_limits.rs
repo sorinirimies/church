@@ -417,3 +417,24 @@ mod auth {
         assert!(shown.contains("rejected") && !shown.contains("0123456789"));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_questions_survive_loss_and_duplication_without_repeating_the_handler() {
+    let w = world(quick());
+    let ask = w.a.remote_ask(w.b.id(), "square", num(), text());
+    w.net.drop_next(1);
+    w.net.duplicate_next(8);
+    let tasks: Vec<_> = (20..68u32)
+        .map(|n| {
+            let ask = ask.clone();
+            tokio::spawn(async move { (n, ask.ask(&n, WAIT).await) })
+        })
+        .collect();
+    for task in tasks {
+        let (n, result) = task.await.expect("ask task");
+        assert_eq!(result, Ok(format!("{n} squared is {}", n * n)));
+    }
+    assert_eq!(w.asked.load(Ordering::SeqCst), 48);
+    assert!(w.a.stats().resent > 0);
+    assert!(w.b.stats().duplicates > 0);
+}

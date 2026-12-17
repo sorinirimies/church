@@ -473,3 +473,23 @@ fn bandwidth_set_for_every_link_holds_for_links_made_before_and_after() {
         );
     }
 }
+
+#[test]
+fn full_range_delay_is_representable() {
+    let mut sim = pair(19);
+    sim.link("a", "b").delay_ms(0, u64::MAX);
+    sim.send("a", "b", "sink", vec![1]);
+    assert!(sim.next_event_at().is_some());
+}
+
+#[test]
+fn simulated_time_saturates_instead_of_wrapping_at_the_end() {
+    let mut sim = pair(20);
+    sim.run_until(u64::MAX - 1);
+    sim.link("a", "b").delay_ms(10, 10).bandwidth(Some(1));
+    sim.send("a", "b", "sink", vec![1]);
+    assert_eq!(sim.next_event_at(), Some(u64::MAX));
+    assert!(sim.run_until_idle(100));
+    assert_eq!(sim.now(), u64::MAX);
+    assert_eq!(sim.received("b").len(), 1);
+}

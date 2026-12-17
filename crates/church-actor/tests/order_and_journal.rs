@@ -598,3 +598,100 @@ fn a_journal_written_before_the_crc_flag_is_read_and_written_again_with_it() {
     );
     assert_eq!(again.skipped_on_open(), 0);
 }
+
+#[test]
+fn journal_preserves_the_original_before_repairing_corruption_or_a_torn_tail() {
+    for torn in [false, true] {
+        let dir = temp(if torn {
+            "backup-torn"
+        } else {
+            "backup-corrupt"
+        });
+        let path = dir.journal();
+        let j = FileJournal::open(&path, false).unwrap();
+        for n in 0..3 {
+            j.append(&entry("b", &[n])).unwrap();
+        }
+        drop(j);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize + 8;
+        if torn {
+            bytes.truncate(bytes.len() - 2);
+        } else {
+            bytes[len + 5] ^= 1;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let j = FileJournal::open(&path, false).unwrap();
+        assert_eq!(j.pending().unwrap().len(), if torn { 2 } else { 1 });
+        let backups: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
+        assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        drop(j);
+        FileJournal::open(&path, false).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&dir.0)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".damaged-"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_012_journal_reader_would_discard_new_crc_records_without_a_backup() {
+    let dir = temp("old-reader");
+    let path = dir.journal();
+    let j = FileJournal::open(&path, false).unwrap();
+    j.append(&entry("b", b"pending")).unwrap();
+    drop(j);
+    let bytes = std::fs::read(&path).unwrap();
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let body = &bytes[4..4 + len];
+    let sum = u32::from_le_bytes(bytes[4 + len..8 + len].try_into().unwrap());
+    assert_eq!(body[0], 0x81);
+    assert_eq!(sum, crc32c(body));
+    // 0.12.0 checks every body with FNV-1a, stops at the mismatch, and
+    // rewrites its empty live set. This models that code, not an old binary.
+    assert_ne!(sum, fnv(body));
+    std::fs::write(&path, []).unwrap();
+    assert!(
+        FileJournal::open(&path, false)
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn a_checksum_valid_but_malformed_journal_record_is_backed_up_before_it_is_skipped() {
+    let dir = temp("backup-malformed");
+    let path = dir.journal();
+    let mut bytes = raw_record(&[99]);
+    let j = FileJournal::open(&path, false).unwrap();
+    j.append(&entry("b", b"kept")).unwrap();
+    drop(j);
+    bytes.extend(std::fs::read(&path).unwrap());
+    std::fs::write(&path, &bytes).unwrap();
+    let j = FileJournal::open(&path, false).unwrap();
+    assert_eq!(j.skipped_on_open(), 1);
+    assert_eq!(j.pending().unwrap(), [(1, entry("b", b"kept"))]);
+    let backup = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(".damaged-"))
+        .expect("backup");
+    assert_eq!(std::fs::read(backup).unwrap(), bytes);
+}

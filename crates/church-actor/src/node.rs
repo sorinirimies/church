@@ -1103,6 +1103,53 @@ fn ack_batches_are_opt_in_session_scoped_and_bounded() {
     assert_eq!(crate::wire::ack_parts(&out[4].bytes), Some((2, 5)));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_concurrent_asks_leave_no_answer_waiters() {
+    let net = crate::MemoryNetwork::new();
+    let me = NodeId::new("asker");
+    let peer = NodeId::new("offline");
+    let node = Node::new(
+        me.clone(),
+        net.endpoint(&me),
+        NodeConfig {
+            max_outstanding: 2,
+            ..NodeConfig::default()
+        },
+    );
+    let codec = || {
+        crate::FnCodec::new(
+            |n: &u8| vec![*n],
+            |b: &[u8]| b.first().copied().ok_or_else(|| CodecError("empty".into())),
+        )
+    };
+    let asker = node.remote_ask(&peer, "slow", codec(), codec());
+    let mut tasks = Vec::new();
+    for _ in 0..64 {
+        let asker = asker.clone();
+        tasks.push(tokio::spawn(async move {
+            asker.ask(&1, Duration::from_secs(60)).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if atomically_blocking(|tx| node.inner.asks.len(tx)) == 64 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all asks started");
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        assert!(task.await.expect_err("cancelled").is_cancelled());
+    }
+    assert_eq!(atomically_blocking(|tx| node.inner.asks.len(tx)), 0);
+}
+
 /// The address of an actor on another node.
 pub struct Remote<T: Transport, M> {
     node: Node<T>,
@@ -1224,7 +1271,14 @@ impl std::fmt::Display for RemoteAskError {
     }
 }
 
-impl std::error::Error for RemoteAskError {}
+impl std::error::Error for RemoteAskError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Undecodable(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// A way to ask an actor on another node. Made by [`Node::remote_ask`].
 pub struct Asker<T: Transport, Q, R> {

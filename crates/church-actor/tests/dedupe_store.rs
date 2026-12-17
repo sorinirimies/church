@@ -626,3 +626,19 @@ fn a_file_store_keeps_the_memory_across_a_new_handle_and_replaces_it_whole() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn long_multibyte_sender_does_not_make_the_snapshot_invalid_utf8() {
+    let mut first = Core::new(id("receiver"), 1, CoreConfig::default());
+    let name = format!("{}é", "a".repeat(65_534));
+    let sender = id(&name);
+    first.on_frame(0, &sender, &data(7, 1, 1, 1), &mut Mailbox(Vec::new()));
+    // Include another sender: a bad long name must not make the entire snapshot unreadable.
+    first.on_frame(0, &id("short"), &data(8, 1, 1, 2), &mut Mailbox(Vec::new()));
+    let mut restarted = Core::new(id("receiver"), 2, CoreConfig::default());
+    restarted
+        .import_dedupe(&first.export_dedupe())
+        .expect("valid UTF-8 snapshot");
+    assert_eq!(restarted.peer_session(&id("short")), Some(8));
+    assert_eq!(restarted.peer_session(&id(&"a".repeat(65_534))), Some(7));
+}

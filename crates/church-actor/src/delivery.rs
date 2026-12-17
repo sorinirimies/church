@@ -547,6 +547,7 @@ impl Core {
 
     /// What the receiver remembers of each sender (the session, the run of numbers seen, and the ones beyond it) as bytes, to keep across a restart: see
     /// [`DedupeStore`](crate::DedupeStore). Numbers held back for **ordered** delivery are not in it: they were never acknowledged, so their senders send them again.
+    /// Sender names longer than 65,535 bytes are shortened at a UTF-8 boundary. Use shorter unique names: shortened names can collide and do not identify the original sender.
     #[must_use]
     pub fn export_dedupe(&self) -> Vec<u8> {
         Self::encode_dedupe(self.seen.len(), self.seen.iter())
@@ -564,7 +565,12 @@ impl Core {
         let mut written: u32 = 0;
         for (name, seen) in records.into_iter().take(count.min(MAX_COUNT)) {
             written += 1;
-            let name = &name.as_str().as_bytes()[..name.as_str().len().min(usize::from(u16::MAX))];
+            let name = name.as_str();
+            let mut end = name.len().min(usize::from(u16::MAX));
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            let name = &name.as_bytes()[..end];
             out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
             out.extend_from_slice(name);
             out.extend_from_slice(&seen.session.to_le_bytes());
