@@ -4,6 +4,7 @@ use church_schedule::Deadlines;
 #[test]
 fn many_generations_keep_only_live_timers_in_deadline_and_insertion_order() {
     let mut deadlines = Deadlines::new();
+    #[cfg_attr(kani, allow(unused_variables))] // kani ignores assert messages
     for generation in 0..30_u64 {
         let mut expected = Vec::new();
         for n in 0..1_000_u64 {

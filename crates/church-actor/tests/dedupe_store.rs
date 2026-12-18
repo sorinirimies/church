@@ -219,6 +219,7 @@ fn saved_memory_that_is_cut_short_damaged_or_of_another_kind_is_refused_and_chan
     flipped[8] ^= 1;
     assert_eq!(fresh.import_dedupe(&flipped), Err(DedupeError::Damaged));
     // a count that says more senders than there are, with a right checksum; and bytes left over
+    #[cfg_attr(kani, allow(unused_variables))] // kani ignores assert messages
     for (cut, what) in [(0usize, "lying count"), (1, "left over")] {
         let mut body = good[..good.len() - 4].to_vec();
         if cut == 0 {

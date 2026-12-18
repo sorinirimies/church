@@ -4,6 +4,7 @@
 //! widening the public API. Checksums, authentication and allocation are not modelled.
 #![cfg(kani)]
 
+#[allow(unused_macros)] // used through the library; unused when built as its own test target
 macro_rules! frame_proofs {
     () => {
         mod frame_proofs {
