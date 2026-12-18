@@ -156,6 +156,21 @@ impl Default for NodeConfig {
     }
 }
 
+/// Additional admission limits for a node.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeLimits {
+    /// Maximum concurrent remote questions, including those waiting to send. Zero refuses all asks.
+    pub max_waiting_asks: usize,
+}
+
+impl Default for NodeLimits {
+    fn default() -> Self {
+        Self {
+            max_waiting_asks: 4096,
+        }
+    }
+}
+
 /// Counters of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -296,6 +311,7 @@ struct Inner<T> {
     /// The remote questions waiting for their answer, by the number each was sent with, and the node each was put to: only that node may answer it.
     asks: TMap<u64, (NodeId, Arc<watch::Sender<Answered>>)>,
     next_ask: AtomicU64,
+    ask_room: Semaphore,
     counters: Counters,
     /// Set by [`Node::drain`]: no new message or question is taken from this node's own callers.
     draining: AtomicBool,
@@ -368,6 +384,20 @@ impl<T: Transport> Node<T> {
     /// A node called `id` on `transport`. Nothing is received until [`start`](Self::start).
     #[must_use]
     pub fn new(id: NodeId, transport: T, config: NodeConfig) -> Self {
+        Self::new_with_limits(id, transport, config, NodeLimits::default())
+    }
+
+    /// Construct a node with explicit admission limits.
+    ///
+    /// # Panics
+    /// Panics if the ask limit exceeds [`Semaphore::MAX_PERMITS`].
+    #[must_use]
+    pub fn new_with_limits(
+        id: NodeId,
+        transport: T,
+        config: NodeConfig,
+        limits: NodeLimits,
+    ) -> Self {
         let room = Arc::new(Semaphore::new(config.max_outstanding.max(1)));
         let session = new_session();
         let mut core = Core::new(id.clone(), session, config.core_config());
@@ -405,6 +435,7 @@ impl<T: Transport> Node<T> {
                 routes: TMap::new(),
                 asks: TMap::new(),
                 next_ask: AtomicU64::new(1),
+                ask_room: Semaphore::new(limits.max_waiting_asks),
                 counters,
                 draining: AtomicBool::new(false),
                 ended: Notify::new(),
@@ -1255,6 +1286,8 @@ pub enum RemoteAskError {
     Denied,
     /// The question reached the node with no time left of the deadline it carried ([`Asker::ask_by`]): it was not given to the actor.
     Expired,
+    /// The node's limit on concurrently waiting questions has been reached.
+    TooManyWaiting,
 }
 
 impl std::fmt::Display for RemoteAskError {
@@ -1266,6 +1299,7 @@ impl std::fmt::Display for RemoteAskError {
             Self::TimedOut => f.write_str("no answer in time"),
             Self::Denied => f.write_str("the question was refused"),
             Self::Expired => f.write_str("the question arrived with no time left"),
+            Self::TooManyWaiting => f.write_str("too many remote questions are waiting"),
             Self::Undecodable(e) => write!(f, "the answer: {e}"),
         }
     }
@@ -1366,6 +1400,10 @@ impl<T: Transport, Q: 'static, R: 'static> Asker<T, Q, R> {
             return Err(RemoteAskError::Closed);
         }
         let inner = &self.node.inner;
+        let _admission = inner
+            .ask_room
+            .try_acquire()
+            .map_err(|_| RemoteAskError::TooManyWaiting)?;
         let id = inner.next_ask.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, mut answer_rx) = watch::channel(Answered::Waiting);
         let answer_tx = Arc::new(answer_tx);

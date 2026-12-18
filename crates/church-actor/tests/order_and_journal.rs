@@ -235,9 +235,8 @@ fn a_file_journal_keeps_what_is_not_crossed_out_across_reopening_and_ignores_a_t
     assert_eq!(left[0].1, entry("b", b"good"));
 
     // what cannot be written is refused, not cut
-    let j = FileJournal::open(&path, false).unwrap();
     let long = "x".repeat(70_000);
-    assert!(j.append(&entry(&long, b"")).is_err());
+    assert!(NodeId::try_new(&long).is_err());
     assert!(
         FileJournal::open(path.parent().unwrap(), false).is_err(),
         "a directory is not a journal"
@@ -487,15 +486,7 @@ fn a_journal_reads_what_is_whole_and_skips_what_makes_no_sense() {
 fn a_journal_refuses_a_name_it_cannot_write_and_a_path_it_cannot_open() {
     let dir = temp("refuse");
     let j = FileJournal::open(dir.journal(), false).unwrap();
-    let long = Entry {
-        peer: NodeId::new(&"n".repeat(70_000)),
-        actor: "sink".into(),
-        payload: vec![],
-    };
-    let err = j
-        .append(&long)
-        .expect_err("a name longer than 65 535 bytes");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(NodeId::try_new(&"n".repeat(70_000)).is_err());
     let long_actor = Entry {
         peer: NodeId::new("b"),
         actor: "a".repeat(70_000),
@@ -694,4 +685,27 @@ fn a_checksum_valid_but_malformed_journal_record_is_backed_up_before_it_is_skipp
         .find(|p| p.to_string_lossy().contains(".damaged-"))
         .expect("backup");
     assert_eq!(std::fs::read(backup).unwrap(), bytes);
+}
+
+#[test]
+fn legacy_journal_with_oversized_peer_does_not_panic_or_lose_backup() {
+    let dir = temp("legacy-oversized-peer");
+    let path = dir.journal();
+    let mut body = vec![1];
+    body.extend(1u64.to_le_bytes());
+    body.extend(u16::MAX.to_le_bytes());
+    body.extend(vec![b'x'; usize::from(u16::MAX)]);
+    body.extend([1, 0, b'a', b'p']);
+    let original = raw_record(&body);
+    std::fs::write(&path, &original).expect("legacy journal");
+    let journal = FileJournal::open(&path, false).expect("skip invalid peer");
+    assert_eq!(journal.skipped_on_open(), 1);
+    assert!(journal.pending().expect("pending").is_empty());
+    let backups = std::fs::read_dir(&dir.0)
+        .expect("directory")
+        .filter_map(Result::ok)
+        .filter(|f| f.file_name().to_string_lossy().contains(".damaged-"))
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(backups[0].path()).expect("backup"), original);
 }

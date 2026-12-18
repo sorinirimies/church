@@ -152,6 +152,10 @@ fn put(id: u64, e: &Entry) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(kani)]
+#[path = "kani_journal.rs"]
+mod kani_journal;
+
 /// The entries a journal's bytes leave standing. Reading stops at the first record that is not whole.
 fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize, bool) {
     let mut live = BTreeMap::new();
@@ -188,7 +192,7 @@ fn replay(mut bytes: &[u8]) -> (BTreeMap<u64, Entry>, usize, bool) {
             let entry = text(fields).and_then(|(peer, used)| {
                 let (actor, more) = text(&fields[used..])?;
                 Some(Entry {
-                    peer: NodeId::new(&peer),
+                    peer: NodeId::try_new(&peer).ok()?,
                     actor,
                     payload: fields[used + more..].to_vec(),
                 })

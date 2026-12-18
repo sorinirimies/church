@@ -7,10 +7,28 @@ use std::sync::Arc;
 pub struct NodeId(Arc<str>);
 
 impl NodeId {
+    /// Maximum name length in UTF-8 bytes. The last four values of the u16 range
+    /// are reserved because old snapshots may contain names truncated to those lengths.
+    pub const MAX_BYTES: usize = 65_531;
+
     /// The node called `name`.
+    ///
+    /// # Panics
+    /// Panics if the name exceeds [`Self::MAX_BYTES`]. For untrusted input use [`Self::try_new`].
     #[must_use]
     pub fn new(name: &str) -> Self {
-        Self(Arc::from(name))
+        Self::try_new(name).expect("node name exceeds the 65531-byte limit")
+    }
+
+    /// Construct a name from untrusted input.
+    ///
+    /// # Errors
+    /// The name exceeds the 65531-byte UTF-8 limit.
+    pub fn try_new(name: &str) -> Result<Self, &'static str> {
+        if name.len() > Self::MAX_BYTES {
+            return Err("node name exceeds the 65531-byte limit");
+        }
+        Ok(Self(Arc::from(name)))
     }
 
     /// The name.

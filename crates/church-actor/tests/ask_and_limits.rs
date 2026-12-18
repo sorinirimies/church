@@ -438,3 +438,58 @@ async fn concurrent_questions_survive_loss_and_duplication_without_repeating_the
     assert!(w.a.stats().resent > 0);
     assert!(w.b.stats().duplicates > 0);
 }
+
+#[tokio::test]
+async fn waiting_asks_are_bounded_and_cancelled_slots_return() {
+    use church_actor::node::NodeLimits;
+    use std::{future::Future, task::Poll};
+    let network = MemoryNetwork::new();
+    let a = NodeId::new("bounded-a");
+    let b = NodeId::new("bounded-b");
+    let node = Node::new_with_limits(
+        a.clone(),
+        network.endpoint(&a),
+        NodeConfig {
+            max_outstanding: 1,
+            ..quick()
+        },
+        NodeLimits {
+            max_waiting_asks: 2,
+        },
+    );
+    let ask = node.remote_ask(&b, "square", num(), text());
+    let mut first = Box::pin(ask.ask(&1, WAIT));
+    let mut second = Box::pin(ask.ask(&2, WAIT));
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let mut excess = Box::pin(ask.ask(&3, WAIT));
+    std::future::poll_fn(|cx| {
+        assert_eq!(
+            excess.as_mut().poll(cx),
+            Poll::Ready(Err(RemoteAskError::TooManyWaiting))
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(excess);
+    drop(second); // This question was still waiting for an outstanding-message permit.
+    let mut third = Box::pin(ask.ask(&3, WAIT));
+    std::future::poll_fn(|cx| {
+        assert!(third.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let mut excess = Box::pin(ask.ask(&4, WAIT));
+    std::future::poll_fn(|cx| {
+        assert_eq!(
+            excess.as_mut().poll(cx),
+            Poll::Ready(Err(RemoteAskError::TooManyWaiting))
+        );
+        Poll::Ready(())
+    })
+    .await;
+}

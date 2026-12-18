@@ -284,7 +284,7 @@ impl Seen {
 
     /// Whether `seq` (not seen yet) can be remembered within `window` numbers beyond the run. The next number of the run always can: it costs nothing.
     fn has_room_for(&self, seq: u64, window: usize) -> bool {
-        seq == self.floor + 1 || self.above.len() < window
+        window_has_room(self.floor, seq, self.above.len(), window)
     }
 
     fn mark(&mut self, seq: u64) {
@@ -294,6 +294,14 @@ impl Seen {
         }
     }
 }
+
+fn window_has_room(floor: u64, seq: u64, stored: usize, window: usize) -> bool {
+    seq == floor + 1 || stored < window
+}
+
+#[cfg(kani)]
+#[path = "kani_delivery.rs"]
+mod kani_delivery;
 
 /// A message sent and not yet finished.
 struct Sent {
@@ -547,7 +555,7 @@ impl Core {
 
     /// What the receiver remembers of each sender (the session, the run of numbers seen, and the ones beyond it) as bytes, to keep across a restart: see
     /// [`DedupeStore`](crate::DedupeStore). Numbers held back for **ordered** delivery are not in it: they were never acknowledged, so their senders send them again.
-    /// Sender names longer than 65,535 bytes are shortened at a UTF-8 boundary. Use shorter unique names: shortened names can collide and do not identify the original sender.
+    /// Sender names are limited to [`NodeId::MAX_BYTES`] bytes; older snapshots with ambiguous truncated names are rejected on import.
     #[must_use]
     pub fn export_dedupe(&self) -> Vec<u8> {
         Self::encode_dedupe(self.seen.len(), self.seen.iter())
@@ -566,12 +574,12 @@ impl Core {
         for (name, seen) in records.into_iter().take(count.min(MAX_COUNT)) {
             written += 1;
             let name = name.as_str();
-            let mut end = name.len().min(usize::from(u16::MAX));
-            while !name.is_char_boundary(end) {
-                end -= 1;
-            }
-            let name = &name.as_bytes()[..end];
-            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            let name = name.as_bytes();
+            out.extend_from_slice(
+                &u16::try_from(name.len())
+                    .expect("valid node name")
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(name);
             out.extend_from_slice(&seen.session.to_le_bytes());
             out.extend_from_slice(&seen.floor.to_le_bytes());
@@ -643,6 +651,9 @@ impl Core {
                     .try_into()
                     .map_err(|_| DedupeError::Damaged)?,
             );
+            if usize::from(len) > NodeId::MAX_BYTES {
+                return Err(DedupeError::Damaged);
+            }
             let name =
                 String::from_utf8(take(&mut rest, usize::from(len)).ok_or(DedupeError::Damaged)?)
                     .map_err(|_| DedupeError::Damaged)?;
@@ -1076,6 +1087,39 @@ mod tests {
         out.done.mark(5);
         out.done.mark(4);
         assert_eq!((out.low(), out.done.above.len()), (6, 0));
+    }
+
+    #[test]
+    fn legacy_truncated_names_are_rejected_without_changing_state() {
+        use super::{Core, CoreConfig, DedupeError, NodeId, checksum};
+        let mut core = Core::new(NodeId::new("receiver"), 1, CoreConfig::default());
+        // Recreate the legacy encoder for each possible UTF-8 truncation boundary.
+        for (len, next) in [(65_532, "💠"), (65_533, "€"), (65_534, "é"), (65_535, "a")] {
+            let mut original = "a".repeat(len) + next;
+            original.push_str(&"b".repeat(70_000 - original.len()));
+            assert_eq!(original.len(), 70_000);
+            let mut end = usize::from(u16::MAX);
+            while !original.is_char_boundary(end) {
+                end -= 1;
+            }
+            assert_eq!(end, len);
+            let mut snapshot = b"CDD1\x02\0\0\0".to_vec();
+            // A valid record before the bad one must not be partially imported.
+            snapshot.extend(5u16.to_le_bytes());
+            snapshot.extend(b"short");
+            snapshot.extend(8u64.to_le_bytes());
+            snapshot.extend(1u64.to_le_bytes());
+            snapshot.extend(0u32.to_le_bytes());
+            snapshot.extend((len as u16).to_le_bytes());
+            snapshot.extend(&original.as_bytes()[..end]);
+            snapshot.extend(1u64.to_le_bytes());
+            snapshot.extend(1u64.to_le_bytes());
+            snapshot.extend(0u32.to_le_bytes());
+            snapshot.extend(checksum(&snapshot).to_le_bytes());
+            assert_eq!(core.import_dedupe(&snapshot), Err(DedupeError::Damaged));
+            assert_eq!(core.export_dedupe().len(), 12);
+        }
+        assert!(std::panic::catch_unwind(|| NodeId::new(&"a".repeat(70_000))).is_err());
     }
 
     /// The header of a snapshot counts the entries after it, whatever count the caller gives: a count past what the format holds keeps the first

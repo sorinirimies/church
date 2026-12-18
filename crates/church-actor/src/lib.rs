@@ -9,7 +9,8 @@
 //!   transaction and does not order messages while frames are lost; see [`node`] for exactly what is and is not promised.
 //! - **Limits and trust**: a node bounds what a peer can make it hold ([`NodeConfig::max_frame_bytes`], [`NodeConfig::max_senders`], [`NodeConfig::dedupe_window`]) and can
 //!   refuse nodes it does not know ([`NodeConfig::accept_from`]). A name on the wire proves nothing: behind the `auth` feature, `Authenticated` wraps any transport so that
-//!   only holders of a shared key can make a frame this node will read.
+//!   only holders of a shared key can make a frame this node will read. [`NodeId`] names are limited to 65,531 UTF-8 bytes; snapshots containing ambiguous legacy
+//!   truncated names are rejected. [`NodeLimits::max_waiting_asks`] bounds local remote-ask admission (4,096 by default).
 //!   Behind the `secure` feature, `Sealed` gives every node its own identity and encrypts every frame, with keys agreed by X25519 and ML-KEM-768 together (post-quantum).
 //! - **Order and restarts**: [`NodeConfig::ordered`] hands an actor each sender's messages in the order they were sent; a [`Journal`] ([`FileJournal`]) keeps what is being
 //!   delivered, so a node that restarts sends it after all ([`Node::recover`]).
@@ -66,13 +67,16 @@ pub use mqtt::{MqttError, MqttTransport};
 #[cfg(feature = "mqtt")]
 pub use mqtt_client;
 pub use node::{
-    Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeStats, Remote, RemoteAskError,
-    RemoteError, Undelivered, UndeliveredHook,
+    Asker, Confirmation, Node, NodeConfig, NodeHandle, NodeLimits, NodeStats, Remote,
+    RemoteAskError, RemoteError, Undelivered, UndeliveredHook,
 };
 pub use pool::{Failover, FailoverError, Pick, Pool, RemotePool};
 #[cfg(feature = "secure")]
 pub use secure::Sealed;
-pub use transport::{MemoryError, MemoryNetwork, MemoryTransport, Transport};
+pub use transport::{
+    BoundedMemoryError, BoundedMemoryNetwork, BoundedMemoryTransport, MemoryError, MemoryNetwork,
+    MemoryTransport, Transport,
+};
 pub use udp::{SegmentError, Segmented, UdpError, UdpTransport};
 pub use wire::{Codec, CodecError, FnCodec, Frame, FrameError, Kind, NodeId, Versioned};
 

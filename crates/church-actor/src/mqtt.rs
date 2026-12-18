@@ -58,7 +58,7 @@ fn wrap(from: &NodeId, frame: &[u8]) -> Result<Vec<u8>, MqttError> {
 fn unwrap_payload(payload: &[u8]) -> Option<(NodeId, Vec<u8>)> {
     let len = usize::from(u16::from_le_bytes([*payload.first()?, *payload.get(1)?]));
     let name = std::str::from_utf8(payload.get(2..2 + len)?).ok()?;
-    Some((NodeId::new(name), payload[2 + len..].to_vec()))
+    Some((NodeId::try_new(name).ok()?, payload[2 + len..].to_vec()))
 }
 
 /// A [`Transport`] over an MQTT broker.
@@ -187,20 +187,13 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_does_not_fit_the_two_byte_length_is_refused_not_cut() {
-        let longest = "é".repeat(32_767) + "a";
-        assert_eq!(longest.len(), 65_535);
-        let w = wrap(&NodeId::new(&longest), &[1]).expect("the longest name that fits");
+    fn oversized_payload_sender_is_refused_not_cut() {
+        let longest = "a".repeat(NodeId::MAX_BYTES);
+        let w = wrap(&NodeId::new(&longest), &[1]).expect("the longest valid name");
         assert_eq!(unwrap_payload(&w), Some((NodeId::new(&longest), vec![1])));
-        // one byte more, and the cut would fall inside a character
-        let too_long = "é".repeat(32_768);
-        assert_eq!(too_long.len(), 65_536);
-        assert_eq!(
-            wrap(&NodeId::new(&too_long), &[1]),
-            Err(MqttError(
-                "the node name is longer than 65 535 bytes".into()
-            ))
-        );
+        let mut bad = u16::MAX.to_le_bytes().to_vec();
+        bad.extend(vec![b'a'; usize::from(u16::MAX)]);
+        assert_eq!(unwrap_payload(&bad), None);
     }
 
     #[test]

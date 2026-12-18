@@ -99,6 +99,8 @@ compacts or a `FileJournal` is opened. On recovery from torn, damaged or malform
 - **Order between different senders.**
 - **Agreement.** This is message passing, not a distributed transaction: nothing here makes two nodes agree.
 
+When repairing `DurableMap` damage, the sidecar file is synced before truncating the original, as is its directory on Unix (directory sync is unavailable on other platforms). A sync failure leaves the original intact, even with `sync = false`.
+
 ### Pools, failover, versions, deadlines
 
 - `Pool` sends to one of several local actors (round robin, least loaded, or by key, so one key always meets the same member). `RemotePool` does the same for questions to other nodes: a member that fails is passed over within the one time budget, and a member a monitor calls down is not asked.
@@ -108,7 +110,7 @@ compacts or a `FileJournal` is opened. On recovery from torn, damaged or malform
 - `NodeConfig::dedupe_store` keeps the receiver's memory of what it has handled across a restart. Use `FileDedupeStore` for full snapshots, or `IncrementalDedupeStore::open(path, max_senders)` on a new file to sync only the changed sender and compact obsolete records. Give each receiver its own store and match its `max_senders` limit. The node holds ACKs until the save returns, without blocking unrelated sends in the delivery driver. A failed save is counted and the ACK still goes out. Handlers should still be idempotent: handing over and recording are two steps.
 - `NodeConfig::ack_batch_peers` opts known compatible peers into combining ACKs already ready in the same flush. Batches are capped at 32 sequence numbers from one sender session. No timer delays ACKs, and peers not explicitly listed still receive ordinary ACKs. Enable only after those peers upgrade; older decoders ignore the batch frame.
 - Resend delays below 1 ms are treated as one tick of the delivery clock, so even a zero-delay schedule cannot keep a single poll busy forever.
-- `NodeId::from_fingerprint` makes a name nobody else can choose from a public identity's fingerprint.
+- `NodeId::from_fingerprint` makes a name nobody else can choose from a public identity's fingerprint. Node names are limited to **65,531 UTF-8 bytes**; use `NodeId::try_new` for untrusted input. Old snapshots with names of 65,532–65,535 bytes are rejected, even if originally valid: the old format cannot distinguish them from truncated longer names. Recovery counts these as dedupe errors; restore a trusted backup or reconcile duplicates before restarting. Old journal entries with a now-invalid peer name are skipped and counted in `skipped_on_open`, with the original journal backed up before rewriting; inspect and reconcile them.
 
 ## Limits and trust
 
@@ -120,6 +122,8 @@ compacts or a `FileJournal` is opened. On recovery from torn, damaged or malform
 | `max_senders` | 4 096 | how many senders are remembered, so made-up names cannot grow memory |
 | `dedupe_window` | 4 096 | numbers held per sender while an earlier one is missing; beyond it the sender is made to wait, never guessed at |
 | `accept_from` | everyone | a list of nodes; frames from any other are dropped |
+
+`Node::new_with_limits` accepts `NodeLimits` to cap waiting remote asks (default 4,096), including those awaiting a send permit. Excess asks fail with `RemoteAskError::TooManyWaiting`; cancellation frees a slot.
 
 **Who is speaking, and who can read** (feature `secure`). A name on the wire proves nothing by itself. `Sealed::new(transport, &me, identity)` wraps any transport, and
 `sealed.trust(&peer, &public_identity)` says whom to talk to. Every frame then goes through a [`church-seal`](../church-seal) channel:
@@ -136,7 +140,7 @@ What it does not give is said in [its README](../church-seal).
 
 ## Transports
 
-- **`MemoryNetwork`**: in process, and it can lose, duplicate and partition frames. For tests, yours included.
+- **`MemoryNetwork`**: in process, and it can lose, duplicate and partition frames. `new()` is unbounded; `bounded(capacity)` gives each endpoint a bounded queue and returns `BoundedMemoryError::Full` when a send encounters a full inbox, retaining queued frames. A duplicated send can enqueue one copy before failing. `try_inject` reports full; the legacy `inject` drops the new frame silently. For tests, yours included.
 - **`MqttTransport`** (feature `mqtt`): each node subscribes to `church/<node>/in` on a broker, over TCP or TLS (`connect_tls`), and reconnects by itself. A node's name
   is one topic level whatever it contains, so a node called `+` does not read everyone's inbox. Frames go at QoS 0: the node acknowledges end to end already.
 - **Your own**: one `impl Transport`.
@@ -149,6 +153,7 @@ What it does not give is said in [its README](../church-seal).
 - Each safeguard was switched off in turn to see a test fail: de-duplication, the session check, the sender bound, and the tag check. (The channel's own safeguards are tested in `church-seal`.)
 - `MqttTransport` runs against `stem-mqtt-broker` started in the test process, a broker restart included.
 - A node that dies with messages undelivered sends them in its next life (two runtimes, one journal file).
+- `just kani` checks the frame decoder on inputs up to 32 bytes, CRC32C against a bit-at-a-time reference up to 8 bytes and single-bit changes up to 2 bytes, and journal replay for a partial 1–3-byte length header. These bounds do not cover the full parsers, delivery protocol or storage; see the [verification roadmap](../../docs/roadmap.md#verification).
 
 **Scale, as far as it is tested:** 10 000 actors in one process; 2 000 nodes in one process sending to a hub and to each other with nothing lost, in about 3 s. That is
 an in-memory network. Over real TCP: 100 nodes, each with its own connection to an MQTT broker, reach a hub with nothing lost or doubled. Thousands of nodes on

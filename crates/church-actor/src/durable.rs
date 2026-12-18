@@ -8,7 +8,8 @@
 //! leaves the old or the new, never half), and the log grows from there. It compacts by itself when the log has grown far past what the map holds.
 //! A record cut short by a crash ends the reading and is cut off (the normal result of a crash, reported by [`DurableMap::recovery`]). A record that is damaged (bit rot, a bad block) also
 //! ends the reading, **and the entries behind it are not read**: `open` reports it in [`Recovery::torn_tail_only`] and keeps the cut bytes in a `.damaged-<time>` file beside the
-//! log; [`DurableMap::open_strict`] refuses such a file instead. Check the recovery where a lost entry matters.
+//! log; [`DurableMap::open_strict`] refuses such a file instead. Before truncation, the sidecar is synced and its directory synced on Unix, even when `sync` is false;
+//! on platforms without directory sync support only the file is synced. A failed sync leaves the original intact. Check the recovery where a lost entry matters.
 //!
 //! New records carry a CRC32C flag; older FNV-1a records remain readable. An older binary cannot read the new records and may cut the file at the first one.
 //! Back up independently before upgrading and do not open upgraded files with 0.12.0; see the crate README for rollback details.
@@ -111,6 +112,10 @@ fn crc32c(bytes: &[u8]) -> u32 {
     })
 }
 
+#[cfg(kani)]
+#[path = "kani_crc.rs"]
+mod kani_crc;
+
 fn record(kind: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
     let mut body = vec![kind | CRC];
     body.extend_from_slice(&frame_len(key.len())?);
@@ -135,24 +140,36 @@ fn frame_len(len: usize) -> io::Result<[u8; 4]> {
     })
 }
 
+/// Body start, body end and checksum end, bounded by the address width of the reader.
+fn record_bounds(at: u64, len: u32, max: u64) -> Option<(u64, u64, u64)> {
+    let body_at = at.checked_add(4)?;
+    let end = body_at.checked_add(u64::from(len))?;
+    let whole = end.checked_add(4)?;
+    (whole <= max).then_some((body_at, end, whole))
+}
+
 /// What the whole records of `bytes` say, and how many bytes they take (the rest is a torn or damaged end).
 fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> Replayed<K, V> {
     let (mut map, mut records, mut at, mut largest) = (HashMap::new(), 0u64, 0usize, 0usize);
     // why the reading stopped before the end: it ran out of bytes (a record being written when the process died) or found what cannot be a record
     let mut ran_out = false;
     while let Some(len) = bytes
-        .get(at..at + 4)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
+        .get(at..)
+        .and_then(|b| b.split_first_chunk::<4>())
+        .map(|(len, _)| u32::from_le_bytes(*len))
     {
-        let body_at = at + 4;
-        let Some(end) = body_at.checked_add(len as usize) else {
+        let Some((body_at, end, whole)) = record_bounds(at as u64, len, usize::MAX as u64) else {
+            ran_out = true;
             break;
         };
+        // All three offsets fit the target's usize.
+        let body_at = body_at as usize;
+        let end = end as usize;
+        let whole = whole as usize;
         let (Some(body), Some(sum)) = (
             bytes.get(body_at..end),
             bytes
-                .get(end..end + 4)
+                .get(end..whole)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_le_bytes),
         ) else {
@@ -180,13 +197,14 @@ fn replay<K: Persist + Hash + Eq, V: Persist>(bytes: &[u8]) -> Replayed<K, V> {
             None => map.remove(&key),
         };
         records += 1;
-        largest = largest.max(end + 4 - at);
-        at = end + 4;
+        largest = largest.max(whole - at);
+        at = whole;
     }
     // a record being written when the process died is at most one record long: a "tear" far longer than the records before it is a length that was damaged
     let remaining = bytes.len() - at;
     // The crash can also interrupt the four-byte length itself, before the loop can read it.
-    let torn = (ran_out || (1..4).contains(&remaining)) && remaining <= 16 * largest.max(64);
+    let torn =
+        (ran_out || (1..4).contains(&remaining)) && remaining <= largest.max(64).saturating_mul(16);
     Replayed {
         map,
         records,
@@ -267,6 +285,16 @@ where
     }
 
     fn open_with(path: &Path, sync: bool, strict: bool) -> io::Result<Self> {
+        Self::open_with_repair_sync(path, sync, strict, File::sync_all, sync_parent)
+    }
+
+    fn open_with_repair_sync(
+        path: &Path,
+        sync: bool,
+        strict: bool,
+        sync_copy: impl FnOnce(&File) -> io::Result<()>,
+        sync_copy_parent: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let path = path.to_path_buf();
         let mut bytes = Vec::new();
         match File::open(&path) {
@@ -308,8 +336,10 @@ where
             let mut copy = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(aside)?;
+                .open(&aside)?;
             copy.write_all(&bytes[whole..])?;
+            sync_copy(&copy)?;
+            sync_copy_parent(Path::new(&aside))?;
         }
         if dropped > 0 {
             // a torn or damaged end: cut it off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
@@ -535,6 +565,66 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{CRC, PUT, checksum, crc32c, frame_len};
+
+    #[test]
+    fn record_bounds_respect_32_bit_address_space() {
+        let max = u64::from(u32::MAX);
+        assert_eq!(
+            super::record_bounds(0, 0xffff_fff7, max),
+            Some((4, 0xffff_fffb, max))
+        );
+        assert_eq!(super::record_bounds(0, 0xffff_fffb, max), None);
+        assert_eq!(super::record_bounds(u64::MAX - 2, 0, u64::MAX), None);
+        let replayed = super::replay::<String, String>(&0xffff_fffbu32.to_le_bytes());
+        assert_eq!((replayed.whole, replayed.torn), (0, true));
+    }
+
+    #[test]
+    fn damaged_sidecar_sync_failures_leave_original_intact() {
+        use super::{DurableMap, record};
+        use std::{cell::RefCell, fs, io};
+        let dir = std::env::temp_dir().join(format!("church-damage-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("directory");
+        let path = dir.join("map");
+        let mut bytes = record(PUT, b"key", b"value").expect("record");
+        bytes[6] ^= 1;
+        for fail_file in [true, false] {
+            fs::write(&path, &bytes).expect("damaged original");
+            let calls = RefCell::new(Vec::new());
+            let result = DurableMap::<String, String>::open_with_repair_sync(
+                &path,
+                false,
+                false,
+                |file| {
+                    calls.borrow_mut().push("file");
+                    assert_eq!(fs::read(&path).expect("original"), bytes);
+                    if fail_file {
+                        Err(io::Error::other("file sync"))
+                    } else {
+                        file.sync_all()
+                    }
+                },
+                |sidecar| {
+                    calls.borrow_mut().push("dir");
+                    assert_eq!(fs::read(&path).expect("original"), bytes);
+                    assert_eq!(fs::read(sidecar).expect("sidecar"), bytes);
+                    Err(io::Error::other("directory sync"))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).expect("original intact"), bytes);
+            assert_eq!(
+                *calls.borrow(),
+                if fail_file {
+                    vec!["file"]
+                } else {
+                    vec!["file", "dir"]
+                }
+            );
+        }
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     /// The checksum is part of the file format: a value that changes makes every file written before unreadable.
     #[test]
