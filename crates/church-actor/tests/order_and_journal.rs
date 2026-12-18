@@ -174,6 +174,34 @@ fn entry(peer: &str, payload: &[u8]) -> Entry {
 }
 
 #[test]
+fn journal_rewrite_keeps_many_small_and_large_records_and_allows_later_appends() {
+    let dir = temp("buffered-rewrite");
+    let path = dir.journal();
+    let journal = FileJournal::open(&path, false).unwrap();
+    for i in 0..512_u32 {
+        journal.append(&entry("peer", &i.to_le_bytes())).unwrap();
+    }
+    let removed = journal.append(&entry("peer", b"discard")).unwrap();
+    journal.remove(removed).unwrap();
+    journal.append(&entry("peer", &[3; 16_384])).unwrap();
+    let before = journal.pending().unwrap();
+    drop(journal);
+
+    let journal = FileJournal::open(&path, false).unwrap();
+    assert_eq!(journal.pending().unwrap(), before);
+    let rewritten = std::fs::read(&path).unwrap();
+    drop(journal);
+    let journal = FileJournal::open(&path, true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), rewritten);
+    assert_eq!(journal.pending().unwrap(), before);
+    let after_id = journal.append(&entry("peer", b"after")).unwrap();
+    drop(journal);
+    let recovered = FileJournal::open(&path, false).unwrap().pending().unwrap();
+    assert_eq!(&recovered[..before.len()], before);
+    assert_eq!(recovered.last(), Some(&(after_id, entry("peer", b"after"))));
+}
+
+#[test]
 fn a_file_journal_keeps_what_is_not_crossed_out_across_reopening_and_ignores_a_torn_end() {
     let dir = temp("file");
     let path = dir.journal();

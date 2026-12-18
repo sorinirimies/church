@@ -254,11 +254,12 @@ impl FileJournal {
         // rewritten beside the old file and moved over it: a crash in between leaves one of the two, whole
         let fresh = path.with_extension("journal-new");
         {
-            let mut out = File::create(&fresh)?;
+            let mut out = io::BufWriter::new(File::create(&fresh)?);
             for (id, entry) in &live {
                 out.write_all(&put(*id, entry)?)?;
             }
-            out.sync_all()?;
+            out.flush()?;
+            out.get_ref().sync_all()?;
         }
         std::fs::rename(&fresh, &path)?;
         crate::durable::sync_parent(&path)?;
