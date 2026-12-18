@@ -100,68 +100,6 @@ fn encode_sessions<'a>(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::encode_sessions;
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn long_session_names_are_cut_at_a_character_boundary_through_the_count_seam() {
-        let prefix = "a".repeat(usize::from(u16::MAX) - 1);
-        let name = format!("{prefix}é-tail");
-        let roots = [[1u8; 32]];
-        let peers = [
-            (name.as_str(), [9u8; 32], &roots[..]),
-            ("other", [8; 32], &roots[..]),
-        ];
-        let bytes = encode_sessions(usize::MAX, peers);
-        let settings = crate::Settings {
-            resume: true,
-            ..Default::default()
-        };
-        let mut channel = crate::Channel::with_settings(
-            "me",
-            crate::Identity::from_secret_bytes(&[7; 96]),
-            settings,
-        );
-        channel
-            .import_sessions(&bytes)
-            .expect("UTF-8 names and count match");
-        assert_eq!(
-            channel.export_sessions(),
-            encode_sessions(
-                2,
-                [
-                    (prefix.as_str(), [9u8; 32], &roots[..]),
-                    ("other", [8; 32], &roots[..])
-                ]
-            )
-        );
-    }
-
-    /// The header counts the peers it writes, whatever count the caller claims (a count past `u32::MAX` is tested with two peers: that many would take
-    /// far too much memory).
-    #[test]
-    fn the_session_header_counts_the_peers_it_writes() {
-        let roots = [[1u8; 32], [2; 32]];
-        let peers = [("a", [9u8; 32], &roots[..]), ("bb", [8; 32], &roots[..1])];
-        // magic (4), then the count
-        let count_at = |bytes: &[u8]| u32::from_le_bytes(bytes[4..8].try_into().expect("header"));
-        assert_eq!(count_at(&encode_sessions(1, peers)), 1);
-        let past_u32 = (u32::MAX as usize).saturating_add(1);
-        let whole = encode_sessions(past_u32, peers);
-        assert_eq!(count_at(&whole), 2);
-        // magic, count, then per peer: name (2 + len), binding (32), root count (1), roots (32 each), then the checksum (8)
-        assert_eq!(
-            whole.len(),
-            4 + 4 + (2 + 1 + 32 + 1 + 64) + (2 + 2 + 32 + 1 + 32) + 8
-        );
-        let empty = encode_sessions(past_u32, core::iter::empty());
-        assert_eq!(count_at(&empty), 0);
-        assert_eq!(empty.len(), 4 + 4 + 8);
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Pending {
     n: u64,
@@ -493,5 +431,67 @@ fn apply_binding(
         for root in saved.roots.iter().rev() {
             remember(peer, *root);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_sessions;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn long_session_names_are_cut_at_a_character_boundary_through_the_count_seam() {
+        let prefix = "a".repeat(usize::from(u16::MAX) - 1);
+        let name = format!("{prefix}é-tail");
+        let roots = [[1u8; 32]];
+        let peers = [
+            (name.as_str(), [9u8; 32], &roots[..]),
+            ("other", [8; 32], &roots[..]),
+        ];
+        let bytes = encode_sessions(usize::MAX, peers);
+        let settings = crate::Settings {
+            resume: true,
+            ..Default::default()
+        };
+        let mut channel = crate::Channel::with_settings(
+            "me",
+            crate::Identity::from_secret_bytes(&[7; 96]),
+            settings,
+        );
+        channel
+            .import_sessions(&bytes)
+            .expect("UTF-8 names and count match");
+        assert_eq!(
+            channel.export_sessions(),
+            encode_sessions(
+                2,
+                [
+                    (prefix.as_str(), [9u8; 32], &roots[..]),
+                    ("other", [8; 32], &roots[..])
+                ]
+            )
+        );
+    }
+
+    /// The header counts the peers it writes, whatever count the caller claims (a count past `u32::MAX` is tested with two peers: that many would take
+    /// far too much memory).
+    #[test]
+    fn the_session_header_counts_the_peers_it_writes() {
+        let roots = [[1u8; 32], [2; 32]];
+        let peers = [("a", [9u8; 32], &roots[..]), ("bb", [8; 32], &roots[..1])];
+        // magic (4), then the count
+        let count_at = |bytes: &[u8]| u32::from_le_bytes(bytes[4..8].try_into().expect("header"));
+        assert_eq!(count_at(&encode_sessions(1, peers)), 1);
+        let past_u32 = (u32::MAX as usize).saturating_add(1);
+        let whole = encode_sessions(past_u32, peers);
+        assert_eq!(count_at(&whole), 2);
+        // magic, count, then per peer: name (2 + len), binding (32), root count (1), roots (32 each), then the checksum (8)
+        assert_eq!(
+            whole.len(),
+            4 + 4 + (2 + 1 + 32 + 1 + 64) + (2 + 2 + 32 + 1 + 32) + 8
+        );
+        let empty = encode_sessions(past_u32, core::iter::empty());
+        assert_eq!(count_at(&empty), 0);
+        assert_eq!(empty.len(), 4 + 4 + 8);
     }
 }

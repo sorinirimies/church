@@ -122,7 +122,7 @@ fn a_site_counts_the_attempt_it_ran_alone_and_the_conflicts_before_it() {
 fn poll_losing(read_again: bool) {
     let (var, out) = (TVar::new(0u64), TVar::new(0u64));
     let mut attempts = 0u32;
-    let mut run = Box::pin(atomically(|tx| {
+    let mut run = std::pin::pin!(atomically(|tx| {
         attempts += 1;
         let seen = tx.read(&var)?;
         if attempts <= CONFLICTS_BEFORE_YIELD {
