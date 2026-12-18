@@ -9,6 +9,7 @@ Shared state without locks, actors that talk across machines, and calls that sur
 <a href="https://github.com/sorinirimies/church/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/sorinirimies/church/actions/workflows/ci.yml/badge.svg"></a>
 <a href="https://github.com/sorinirimies/church/actions/workflows/security.yml"><img alt="Security" src="https://github.com/sorinirimies/church/actions/workflows/security.yml/badge.svg"></a>
 <a href="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml"><img alt="Fuzz" src="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml/badge.svg"></a>
+<a href="https://github.com/sorinirimies/church/actions/workflows/kani.yml"><img alt="Kani" src="https://github.com/sorinirimies/church/actions/workflows/kani.yml/badge.svg"></a>
 <a href="https://crates.io/crates/church-stm"><img alt="crates.io" src="https://img.shields.io/crates/v/church-stm.svg"></a>
 <a href="https://docs.rs/church-stm"><img alt="docs.rs" src="https://img.shields.io/docsrs/church-stm"></a>
 <a href="https://crates.io/users/sorinirimies"><img alt="downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsorinirimies%2Fchurch%2Fbadges%2Fdownloads.json"></a>

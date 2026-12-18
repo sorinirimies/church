@@ -1,9 +1,9 @@
-# Optional bounded checks, independent of the release gate.
+# Nightly bounded model checking (about 3 minutes of checking plus the Kani install), independent of the release gate.
 name: Kani
 
 on:
   schedule:
-    - cron: "0 5 * * 1"
+    - cron: "30 4 * * *"
   workflow_dispatch:
 
 jobs:
