@@ -128,6 +128,15 @@ semver:
 loom:
     with-env { RUSTFLAGS: "--cfg loom", LOOM_MAX_PREEMPTIONS: "2" } { cargo test -p church-stm --release --test loom }
 
+# Bounded checks (Kani 0.68.0): cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup
+kani:
+    @if (which cargo-kani | is-empty) { error make {msg: "Install Kani: cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup"} }
+    cargo kani -p church-actor --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani -p church-clock --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani -p church-schedule --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani -p church-saga --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani -p church-seal --tests -Z unstable-options --harness-timeout 120s --output-format terse
+
 # Fuzz one target (e.g. just fuzz parse 60); needs nightly + cargo-fuzz
 fuzz target secs="60":
     cargo +nightly fuzz run {{ target }} -- -max_total_time={{ secs }}

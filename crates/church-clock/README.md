@@ -22,3 +22,5 @@ assert_eq!(clock.now_ms() - started, 250);
   They all mean this: never the wall clock, which jumps.
 - `SystemClock` is the real one (`Instant`), `ManualClock` is for tests. Both need the default `std` feature; without it the crate provides `Clock` and `Deadline`, for a chip with its own timer.
 - Part of [church](https://github.com/sorinirimies/church).
+
+`just kani` checks `Deadline::is_expired` and `earlier` for every pair of `u64` millisecond readings, including equality. It does not check clock concurrency or duration arithmetic; see the [verification roadmap](../../docs/roadmap.md#verification).

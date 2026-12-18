@@ -308,6 +308,7 @@ just                  # list tasks
 just check-all        # the quality gate: fmt, clippy, tests, docs, versions, script tests
 just coverage-check   # isolated line coverage, fails below 95 % (also enforced in Linux CI)
 just loom             # the STM core under every interleaving
+just kani             # bounded checks, optional; Kani 0.68.0 (see docs/roadmap.md)
 just features         # every feature on its own
 just test-redis       # the Redis store against a server in Docker
 just fuzz-all         # every fuzz target (nightly)

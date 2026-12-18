@@ -1,0 +1,24 @@
+# Optional bounded checks, independent of the release gate.
+name: Kani
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install just and Kani
+        run: |
+          cargo install just --locked
+          cargo install kani-verifier --locked --version 0.68.0
+          cargo kani setup
+      - name: Bounded checks
+        run: just kani

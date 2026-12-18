@@ -146,15 +146,24 @@ struct Replayed {
     torn: bool,
 }
 
+#[cfg(kani)]
+#[path = "kani_file_log.rs"]
+mod kani_file_log;
+
+type RecordParts<'a> = (&'a [u8], &'a [u8; 4], &'a [u8]);
+
+/// Split a record after its length, without interpreting the body.
+fn split_record(rest: &[u8], len: u32) -> Option<RecordParts<'_>> {
+    let (body, rest) = rest.split_at_checked(len as usize)?;
+    let (sum, rest) = rest.split_first_chunk::<4>()?;
+    Some((body, sum, rest))
+}
+
 /// Reading stops at the first record that is not whole.
 fn replay(bytes: &[u8]) -> Replayed {
     let (mut events, mut at, mut largest, mut ran_out) = (Vec::new(), 0usize, 0usize, false);
     while let Some((len, rest)) = bytes[at..].split_first_chunk::<4>() {
-        let Some((body, rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
-            ran_out = true;
-            break;
-        };
-        let Some((sum, _)) = rest.split_first_chunk::<4>() else {
+        let Some((body, sum, _)) = split_record(rest, u32::from_le_bytes(*len)) else {
             ran_out = true;
             break;
         };

@@ -31,6 +31,19 @@ Church [0.11.1](https://github.com/sorinirimies/church/releases/tag/v0.11.1) shi
 | ~~Durable sagas: progress in a journal, compensations resumed after a crash~~ done (`DurableSaga`, `SagaLog`, `FileSagaLog`) | saga | The property a saga exists for |
 | ~~MSRV 1.90 for church-resilience and church-actor~~ done | resilience, actor | `church-actor`, `church-sim` and `church-resilience` declare 1.90, and CI checks all three on 1.90. The failure was a compiler limit (rust-lang/rust#100013) in five generic call sites: the policy composition (`Then`, `Observed`, `execute_or_fallback`), `through_policy` and `PolicyLayer`, plus a benchmark. Each now boxes the inner policy's future where it is awaited (`boxed_execute`), so no signature changed and the `Policy` trait is as before; the cost is one allocation per such call. The compiler fix had landed in 1.92, not 1.93 as this row and the README said. [Design note](design/resilience-msrv-190.md) |
 
+## Verification
+
+`just kani` runs Kani 0.68.0 separately from the quality gate, with a two-minute limit per harness. Actor checks cover `Frame::decode` on inputs up to 32 bytes, CRC32C against a bit-at-a-time reference up to 8 bytes and single-bit detection for 1–2 bytes, partial 1–3-byte journal headers, and each bit of the first checksum byte in one fixed 17-byte CRC delete record. The delivery window arithmetic is checked for floors, sequences and counts 0–7, not the set, session or protocol. Clock deadline comparison and `earlier` cover all `u64` pairs. Schedule's capped linear delay covers the first two attempts with arbitrary `u32` millisecond bases and caps. Saga checks framing at every cut of a five-byte body and four-byte checksum, one-bit changes to a one-byte CRC input, and each bit of the first checksum byte of a fixed 13-byte record. Seal checks byte-layout parsers on buffers up to 40 bytes and one fixed 2304-byte offer with up to 40 answer bytes. Each file has a deliberate-bug sanity harness.
+
+These are bounded checks, not proofs of protocols, cryptography, all parser inputs, storage, concurrent execution, or behavior beyond the stated bounds. The earlier journal proof over all bits and both formats timed out; the narrower checksum-byte proof excludes other bytes, bodies, lengths and legacy checksums. A saga replay proof over all bits of a fixed record and a two-timer `Deadlines` ordering proof (even with deadlines 0–1) both exceeded two minutes and were dropped. Torn saga framing is checked without replay, event parsing or filesystem operations. Earlier full-delivery and DurableMap replay attempts stalled in collection paths; timer ordering, arbitrary saga bit flips, general journal corruption, delivery invariants and arbitrary-attempt schedule arithmetic remain unchecked. DurableMap's 32-bit offset boundary is instead covered by a host unit test simulating a 32-bit maximum; no actual 32-bit replay was run. STM's atomic global clock is covered by loom for small concurrent cases.
+
+Next steps:
+
+1. Expand bounded parser and arithmetic checks, and investigate solver-friendly seams for delivery and timer state without replacing the real implementation with a toy.
+2. Model the church-seal protocol in Tamarin or ProVerif; this does not replace cryptographic review.
+3. Model delivery in TLA+ or Stateright, including loss, duplicates, sessions and liveness assumptions.
+4. Consider Verus for one small kernel only if a stronger unbounded argument is wanted.
+
 ## Design notes for the open items
 
 - [docs/design/stm-lazy-clock.md](design/stm-lazy-clock.md): TL2 GV5/GV6 for church-stm: options, the memory-ordering argument, the loom model, the benchmark gates, and a measured spike.
