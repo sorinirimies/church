@@ -1,8 +1,8 @@
-# Release preparation: 0.13.1 (not released)
+# Release notes: 0.14.0
 
-## Compatibility and version recommendation
+## Compatibility
 
-**Recommend 0.14.0**, despite the working title: `cargo semver-checks --workspace --baseline-rev v0.13.0 --release-type patch` reports no API break, but cannot detect behavioral changes. `NodeId::new` previously accepted names of any length and now panics for names longer than 65,531 bytes; legacy dedupe snapshots in the reserved range are rejected. The default node also refuses more than 4,096 concurrent waiting asks. These can break existing users and persisted data. Under the workspace's 0.x rule, a breaking change calls for a minor bump. `NodeLimits` and `NodeId::try_new` are additive; they do not themselves require a minor bump. The owner should decide whether to accept these compatibility breaks or defer them before releasing a patch.
+**0.14.0 is a breaking release:** `cargo semver-checks --workspace --baseline-rev v0.13.0 --release-type patch` reports no API break, but cannot detect behavioral changes. `NodeId::new` previously accepted names of any length and now panics for names longer than 65,531 bytes; legacy dedupe snapshots in the reserved range are rejected. The default node also refuses more than 4,096 concurrent waiting asks. These can break existing users and persisted data. Under the workspace's 0.x rule, a breaking change calls for a minor bump. `NodeLimits` and `NodeId::try_new` are additive; they do not themselves require a minor bump.
 
 ## Changes
 
@@ -27,32 +27,3 @@
 
 New actor durable-map and journal and saga file-log records use CRC32C; readers still accept legacy FNV-1a records. Older binaries cannot read the new records and may cut a log at the first one. Back up independently before upgrading, and do not open upgraded files with 0.12.0. Actor journal recovery in 0.12.0 can rewrite the readable prefix without a backup. A damage copy is not a substitute for an independent rollback backup.
 
-## Proposed conventional commits
-
-These are suggestions for grouping the uncommitted changes, not commits already made. Keep the generated `CHANGELOG.md` out of this preparation; git-cliff derives it from commits.
-
-### church-actor
-
-- `feat(actor): bound node names and waiting remote asks`
-- `feat(actor): add bounded in-memory transport queues`
-- `fix(actor): sync recovery copies and check durable record bounds`
-- `test(actor): model-check frame, checksum, journal and window bounds`
-
-### church-seal
-
-- `fix(seal): prevent lowering hello counters after use`
-- `test(seal): check bounded byte layouts without changing vectors`
-
-### church-saga
-
-- `test(saga): check bounded file-log framing and checksums`
-
-### church-clock and church-schedule
-
-- `test(clock): model-check deadline comparisons`
-- `test(schedule): model-check capped linear delays`
-
-### Workspace
-
-- `ci: add optional time-bounded Kani workflows`
-- `docs: describe bounded verification and release compatibility`

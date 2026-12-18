@@ -556,11 +556,23 @@ dependencies = [
 
 [[package]]
 name = "church-actor"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f17a767e5de10ca4c0e9eae33757a3b0a845a7b281cff63566fc5a0013e894b7"
+dependencies = [
+ "church-schedule 0.13.0",
+ "church-seal 0.13.0",
+ "church-stm 0.13.0",
+ "tokio",
+]
+
+[[package]]
+name = "church-actor"
 version = "0.14.1"
 dependencies = [
- "church-schedule",
- "church-seal",
- "church-stm",
+ "church-schedule 0.14.1",
+ "church-seal 0.14.1",
+ "church-stm 0.14.1",
  "criterion",
  "hmac",
  "proptest",
@@ -572,20 +584,28 @@ dependencies = [
 
 [[package]]
 name = "church-clock"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c66dcfd4fe6f24f0a7d0abb114ede86bedf8381b47b2955230317c58db2827c"
+
+[[package]]
+name = "church-clock"
 version = "0.14.1"
 
 [[package]]
 name = "church-integration"
 version = "0.14.1"
 dependencies = [
- "church-actor",
- "church-clock",
+ "church-actor 0.13.0",
+ "church-actor 0.14.1",
+ "church-clock 0.14.1",
  "church-resilience",
  "church-saga",
- "church-schedule",
- "church-seal",
+ "church-schedule 0.14.1",
+ "church-seal 0.13.0",
+ "church-seal 0.14.1",
  "church-sim",
- "church-stm",
+ "church-stm 0.14.1",
  "stem-mqtt-broker",
  "tokio",
 ]
@@ -595,9 +615,9 @@ name = "church-resilience"
 version = "0.14.1"
 dependencies = [
  "async-lock",
- "church-clock",
- "church-schedule",
- "church-stm",
+ "church-clock 0.14.1",
+ "church-schedule 0.14.1",
+ "church-stm 0.14.1",
  "criterion",
  "futures-core",
  "futures-util",
@@ -618,8 +638,17 @@ dependencies = [
 name = "church-saga"
 version = "0.14.1"
 dependencies = [
- "church-schedule",
+ "church-schedule 0.14.1",
  "miniz_oxide",
+ "tokio",
+]
+
+[[package]]
+name = "church-schedule"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e8cae90c74d292928723d83c229995ea700cd7fca32c2c98c1d5441f354340b"
+dependencies = [
  "tokio",
 ]
 
@@ -635,10 +664,28 @@ dependencies = [
 
 [[package]]
 name = "church-seal"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "731adb26fae4802e69861d4c73a73c60fafd3d76398a195da593978057b633f0"
+dependencies = [
+ "chacha20poly1305",
+ "church-clock 0.13.0",
+ "hkdf",
+ "hmac",
+ "ml-kem",
+ "rand_core 0.6.4",
+ "sha2",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "church-seal"
 version = "0.14.1"
 dependencies = [
  "chacha20poly1305",
- "church-clock",
+ "church-clock 0.14.1",
  "criterion",
  "hkdf",
  "hmac",
@@ -654,9 +701,21 @@ dependencies = [
 name = "church-sim"
 version = "0.14.1"
 dependencies = [
- "church-actor",
- "church-schedule",
+ "church-actor 0.14.1",
+ "church-schedule 0.14.1",
  "proptest",
+]
+
+[[package]]
+name = "church-stm"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a24d98a2fb3056bfb5a981400653027544a137ddf2897832077fee63f492e33"
+dependencies = [
+ "hashbrown",
+ "loom",
+ "smallvec",
+ "spin",
 ]
 
 [[package]]

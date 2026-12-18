@@ -16,8 +16,10 @@ church-stm = { workspace = true, features = ["std"] }
 church-schedule = { workspace = true, features = ["std", "runners"] }
 church-saga = { path = "../church-saga" }
 church-seal = { workspace = true }
+church-seal-v013 = { package = "church-seal", version = "=0.13.0" }
 church-resilience = { path = "../church-resilience" }
 church-actor = { path = "../church-actor", features = ["mqtt", "secure"] }
+church-actor-v013 = { package = "church-actor", version = "=0.13.0", features = ["secure"] }
 stem-mqtt-broker = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "test-util"] }
 
