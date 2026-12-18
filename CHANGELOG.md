@@ -4,6 +4,20 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.14.1](https://github.com/sorinirimies/church/compare/v0.14.0...v0.14.1) — 2026-12-18
+
+### ⚡ Performance
+
+- Buffer journal recovery writes ([`50863f3`](https://github.com/sorinirimies/church/commit/50863f35688b978e73656bffc72d6e8b5dd9c3ee))
+
+### 🧪 Tests
+
+- Fix nightly clippy warnings ([`86c8021`](https://github.com/sorinirimies/church/commit/86c80214681020aad0451380b2e821ec56224469))
+
+### 📦 Dependencies
+
+- Nightly cargo update 2026-12-18 ([`02927b2`](https://github.com/sorinirimies/church/commit/02927b2d849bacc56df6dc0292a13fe7e0da53a3))
+
 ## [0.14.0](https://github.com/sorinirimies/church/compare/v0.13.0...v0.14.0) — 2026-12-18
 
 ### ⚠️ Breaking changes
