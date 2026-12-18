@@ -402,27 +402,20 @@ impl Channel {
     ///
     /// The bytes are not sessions of this version, or are damaged. Nothing is changed then.
     pub fn import_sessions(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        let body_len = bytes.len().checked_sub(SUM).ok_or(StateError::Format)?;
-        let (body, sum) = bytes.split_at(body_len);
-        let rest = body.strip_prefix(MAGIC).ok_or(StateError::Format)?;
+        let (body, sum, rest) = crate::state::split_export(bytes, MAGIC)?;
         if Sha256::digest(body)[..SUM] != *sum {
             return Err(StateError::Damaged);
         }
-        let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(StateError::Damaged)?;
+        let (count, mut rest) = split_sessions_header(rest)?;
         let mut parsed = BTreeMap::new();
         for _ in 0..u32::from_le_bytes(*count) {
-            let (len, r) = rest.split_first_chunk::<2>().ok_or(StateError::Damaged)?;
-            let (name, r) = r
-                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
-                .ok_or(StateError::Damaged)?;
-            let (binding, r) = r.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
-            let (n, mut r) = r.split_first().ok_or(StateError::Damaged)?;
+            let (name, binding, n, mut r) = split_session_entry(rest)?;
             if usize::from(*n) > MAX_ROOTS || *n == 0 {
                 return Err(StateError::Damaged);
             }
             let mut roots = Zeroizing::new(Vec::with_capacity(usize::from(*n)));
             for _ in 0..*n {
-                let (root, r2) = r.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
+                let (root, r2) = split_session_root(r)?;
                 roots.push(*root);
                 r = r2;
             }
@@ -470,6 +463,23 @@ impl Channel {
             apply_binding(&self.me, &self.identity, name, peer, &saved);
         }
     }
+}
+
+pub(crate) fn split_sessions_header(bytes: &[u8]) -> Result<(&[u8; 4], &[u8]), StateError> {
+    bytes.split_first_chunk::<4>().ok_or(StateError::Damaged)
+}
+
+pub(crate) fn split_session_root(bytes: &[u8]) -> Result<(&[u8; 32], &[u8]), StateError> {
+    bytes.split_first_chunk::<32>().ok_or(StateError::Damaged)
+}
+
+type SessionEntry<'a> = (&'a [u8], &'a [u8; 32], &'a u8, &'a [u8]);
+
+pub(crate) fn split_session_entry(bytes: &[u8]) -> Result<SessionEntry<'_>, StateError> {
+    let (name, rest) = crate::state::split_name(bytes)?;
+    let (binding, rest) = rest.split_first_chunk::<32>().ok_or(StateError::Damaged)?;
+    let (n, rest) = rest.split_first().ok_or(StateError::Damaged)?;
+    Ok((name, binding, n, rest))
 }
 
 fn apply_binding(

@@ -82,22 +82,49 @@ fn encode_counted(hello_n: u64, count: usize, seen: &[(&str, u64)]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<Saved, StateError> {
+type ExportParts<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+
+pub(crate) fn split_export<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 4],
+) -> Result<ExportParts<'a>, StateError> {
     let body_len = bytes.len().checked_sub(SUM).ok_or(StateError::Format)?;
     let (body, sum) = bytes.split_at(body_len);
-    let rest = body.strip_prefix(MAGIC).ok_or(StateError::Format)?;
+    let rest = body.strip_prefix(magic).ok_or(StateError::Format)?;
+    Ok((body, sum, rest))
+}
+
+pub(crate) fn split_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), StateError> {
+    let (len, rest) = bytes.split_first_chunk::<2>().ok_or(StateError::Damaged)?;
+    rest.split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        .ok_or(StateError::Damaged)
+}
+
+type ReplayHeader<'a> = (&'a [u8; 8], &'a [u8; 4], &'a [u8]);
+
+pub(crate) fn split_replay_header(bytes: &[u8]) -> Result<ReplayHeader<'_>, StateError> {
+    let (n, rest) = bytes.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
+    let (count, rest) = rest.split_first_chunk::<4>().ok_or(StateError::Damaged)?;
+    Ok((n, count, rest))
+}
+
+type ReplayEntry<'a> = (&'a [u8], &'a [u8; 8], &'a [u8]);
+
+pub(crate) fn split_replay_entry(bytes: &[u8]) -> Result<ReplayEntry<'_>, StateError> {
+    let (name, rest) = split_name(bytes)?;
+    let (value, rest) = rest.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
+    Ok((name, value, rest))
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Saved, StateError> {
+    let (body, sum, rest) = split_export(bytes, MAGIC)?;
     if Sha256::digest(body)[..SUM] != *sum {
         return Err(StateError::Damaged);
     }
-    let (n, rest) = rest.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
-    let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(StateError::Damaged)?;
+    let (n, count, mut rest) = split_replay_header(rest)?;
     let mut seen = Vec::new();
     for _ in 0..u32::from_le_bytes(*count) {
-        let (len, r) = rest.split_first_chunk::<2>().ok_or(StateError::Damaged)?;
-        let (name, r) = r
-            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
-            .ok_or(StateError::Damaged)?;
-        let (v, r) = r.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
+        let (name, v, r) = split_replay_entry(rest)?;
         seen.push((
             core::str::from_utf8(name)
                 .map_err(|_| StateError::Damaged)?
@@ -132,16 +159,20 @@ pub trait StateStore: Send + Sync {
     fn save(&self, state: &[u8]) -> Result<(), String>;
 }
 
+pub(crate) fn split_checkpoint(bytes: &[u8]) -> Result<(&[u8], &[u8]), StateError> {
+    let data = bytes.strip_prefix(CHECKPOINT).ok_or(StateError::Format)?;
+    let (len, body) = data.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| StateError::Damaged)?;
+    body.split_at_checked(len).ok_or(StateError::Damaged)
+}
+
 impl crate::Channel {
     /// Restore a checkpoint written by [`Self::persist_checkpoint`]. Restore only at startup, from a trusted store. A checksum is not rollback protection.
     ///
     /// # Errors
     /// An invalid checkpoint is rejected without changing the channel.
     pub fn restore_checkpoint(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        let data = bytes.strip_prefix(CHECKPOINT).ok_or(StateError::Format)?;
-        let (len, body) = data.split_first_chunk::<8>().ok_or(StateError::Damaged)?;
-        let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| StateError::Damaged)?;
-        let (state, sessions) = body.split_at_checked(len).ok_or(StateError::Damaged)?;
+        let (state, sessions) = split_checkpoint(bytes)?;
         decode(state)?;
         self.import_sessions(sessions)?;
         self.import_state(state)

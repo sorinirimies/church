@@ -893,8 +893,7 @@ fn hello(me: &str, node: &str, peer: &Peer, n: u64) -> Vec<u8> {
 
 /// Whether `frame` is a hello `from` could have made for `me`.
 fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
-    let base = HELLO_HEAD + OFFER + HASH + 1 + TAG;
-    if frame.len() != base && frame.len() != base + CT_LEN {
+    if !hello_has_length(frame) {
         return false;
     }
     let Some((body, tag)) = frame.split_last_chunk::<TAG>() else {
@@ -904,6 +903,37 @@ fn hello_is_from(peer: &Peer, from: &str, me: &str, frame: &[u8]) -> bool {
     let right = tag_is_right(&key, &[body], tag);
     key.zeroize();
     right
+}
+
+/// The two permitted hello layouts, checked before authentication and field parsing.
+fn hello_has_length(frame: &[u8]) -> bool {
+    let base = HELLO_HEAD + OFFER + HASH + 1 + TAG;
+    frame.len() == base || frame.len() == base + CT_LEN
+}
+
+fn hello_number(frame: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        frame.get(1..HELLO_HEAD)?.try_into().ok()?,
+    ))
+}
+
+type HelloOffer<'a> = (&'a [u8], &'a [u8; HASH], &'a u8, &'a [u8]);
+
+fn parse_hello_offer(bytes: &[u8]) -> Option<HelloOffer<'_>> {
+    let (offer, rest) = bytes.split_at_checked(OFFER)?;
+    let (answers, rest) = rest.split_first_chunk::<HASH>()?;
+    let (has_my_answer, their_answer) = rest.split_first()?;
+    Some((offer, answers, has_my_answer, their_answer))
+}
+
+type DataLayout<'a> = (&'a [u8; HEADER], &'a [u8; TAG], &'a [u8], [u8; KEY_ID], u64);
+
+fn parse_data(frame: &[u8]) -> Option<DataLayout<'_>> {
+    let (header, rest) = frame.split_first_chunk::<HEADER>()?;
+    let (header_tag, sealed) = rest.split_first_chunk::<TAG>()?;
+    let kid: [u8; KEY_ID] = header[1..=KEY_ID].try_into().ok()?;
+    let n = u64::from_le_bytes(header[1 + KEY_ID..].try_into().ok()?);
+    Some((header, header_tag, sealed, kid, n))
 }
 
 /// An answer to `offer`: a secret encapsulated to its one-time ML-KEM key.
@@ -1825,7 +1855,7 @@ impl Channel {
         if !hello_is_from(peer, from, &self.me, frame) {
             return None;
         }
-        let n = u64::from_le_bytes(frame.get(1..HELLO_HEAD)?.try_into().ok()?);
+        let n = hello_number(frame)?;
         // a hello numbered no higher than one taken already is a recording played back (or a copy that came late): refused, with no work done
         if peer.hello_seen.is_some_and(|seen| n <= seen) {
             return None;
@@ -1838,9 +1868,7 @@ impl Channel {
         let peer = self.peers.get_mut(from)?;
         peer.hello_seen = Some(n);
         let rest = frame.get(HELLO_HEAD..frame.len() - TAG)?;
-        let (offer, rest) = rest.split_at_checked(OFFER)?;
-        let (answers, rest) = rest.split_first_chunk::<HASH>()?;
-        let (has_my_answer, their_answer) = rest.split_first()?;
+        let (offer, answers, has_my_answer, their_answer) = parse_hello_offer(rest)?;
         let hash: [u8; HASH] = short(&Sha256::digest(offer));
         let known = peer.theirs.iter().position(|t| t.hash == hash);
         let settings = self.settings;
@@ -1994,13 +2022,7 @@ impl Channel {
         let Some(peer) = self.peers.get_mut(from) else {
             return refused;
         };
-        let parsed = (|| {
-            let (header, rest) = frame.split_first_chunk::<HEADER>()?;
-            let (header_tag, sealed) = rest.split_first_chunk::<TAG>()?;
-            let kid: [u8; KEY_ID] = header[1..=KEY_ID].try_into().ok()?;
-            let n = u64::from_le_bytes(header[1 + KEY_ID..].try_into().ok()?);
-            Some((header, header_tag, sealed, kid, n))
-        })();
+        let parsed = parse_data(frame);
         let Some((header, header_tag, sealed, kid, n)) = parsed else {
             return refused;
         };
@@ -2128,6 +2150,13 @@ fn finish_seal(
         }
     }
 }
+
+#[cfg(kani)]
+#[macro_use]
+#[path = "../tests/kani_frames.rs"]
+mod kani_frames;
+#[cfg(kani)]
+frame_proofs!();
 
 #[cfg(test)]
 mod finish_seal_tests {
