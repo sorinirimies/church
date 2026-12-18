@@ -4,6 +4,28 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.14.0](https://github.com/sorinirimies/church/compare/v0.13.0...v0.14.0) — 2026-12-18
+
+### ⚠️ Breaking changes
+
+- **actor:** Node names limited to 65,531 bytes (NodeId::try_new, new panics), legacy dedupe names in the reserved length range rejected, NodeLimits bounds waiting asks, damage sidecar synced before repair, MemoryNetwork::bounded, checked 32-bit record bounds ([`c5a250c`](https://github.com/sorinirimies/church/commit/c5a250c8d0fa862350ef99d08cd14d8de7ed57c7))
+
+### ✨ Features
+
+- **actor:** Node names limited to 65,531 bytes (NodeId::try_new, new panics), legacy dedupe names in the reserved length range rejected, NodeLimits bounds waiting asks, damage sidecar synced before repair, MemoryNetwork::bounded, checked 32-bit record bounds ([`c5a250c`](https://github.com/sorinirimies/church/commit/c5a250c8d0fa862350ef99d08cd14d8de7ed57c7))
+
+### ♻️ Refactor
+
+- **seal:** Split byte-layout parsing into pure functions (no behaviour change) and check them with bounded Kani harnesses ([`6e82def`](https://github.com/sorinirimies/church/commit/6e82def6b9ade2110a370a7372f2426d124cccca))
+
+### 🧪 Tests
+
+- **saga,schedule,clock:** Bounded Kani harnesses for log framing, delay arithmetic and deadlines; just kani recipe, weekly Kani workflows, roadmap Verification section, release notes ([`1c6b94c`](https://github.com/sorinirimies/church/commit/1c6b94c1bbb71393dac71c125da309f622695a76))
+
+### 🔄 CI and release
+
+- **kani:** Run nightly; docs(readme): Kani badge ([`ea3554b`](https://github.com/sorinirimies/church/commit/ea3554b7b4b04631a9e8571a03950442e2b83e09))
+
 ## [0.13.0](https://github.com/sorinirimies/church/compare/v0.12.0...v0.13.0) — 2026-12-17
 
 ### ⚠️ Breaking changes
