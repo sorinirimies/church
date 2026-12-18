@@ -115,19 +115,6 @@ Every no_std crate is built for a RISC-V and an ARM microcontroller in the quali
 for a chip without atomics, and the no_std builds of church-stm, church-seal and church-resilience run their own tests on the host. They have not
 been run on hardware yet.
 
-## Upgrading sealed peers from 0.8
-
-Upgrade both ends together. The key schedule and resumption frames changed; establish fresh sessions instead of restoring older roots. For opt-in resumption, use one protected checkpoint for replay counters and roots. See the [seal README](crates/church-seal/README.md).
-
-## Release compatibility
-
-- **Default features never lose anything.** A minor release may add a feature, or move something behind one that is on by default.
-- **`default-features = false` can mean less over time.** church-stm (0.7) and church-resilience (0.8) became `no_std` without their defaults; if you
-  had turned the defaults off before, add `features = ["std"]` (and `"tokio"` for church-resilience) to keep what you had.
-- **Wire formats** (church-seal, church-actor) may change in a minor release before 1.0, and the changelog says so. Peers on different minor versions
-  may not talk.
-- **Minimum Rust** may rise in a minor release, never in a patch.
-
 ## A taste of each
 
 ### `church-stm`: state that changes together
