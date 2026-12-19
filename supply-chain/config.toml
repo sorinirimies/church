@@ -123,7 +123,7 @@ version = "2.3.0"
 criteria = "safe-to-run"
 
 [[exemptions.async-io]]
-version = "2.6.0"
+version = "2.7.0"
 criteria = "safe-to-run"
 
 [[exemptions.async-lock]]
@@ -175,7 +175,7 @@ version = "2.13.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.block-buffer]]
-version = "0.12.2"
+version = "0.12.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.blocking]]
@@ -195,7 +195,7 @@ version = "1.12.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
-version = "1.14.0"
+version = "1.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.cfg-if]]
@@ -211,27 +211,47 @@ version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-actor]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-actor]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.church-clock]]
+version = "0.13.0"
+criteria = "safe-to-run"
+
 [[exemptions.church-resilience]]
-version = "0.14.0"
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-saga]]
-version = "0.14.0"
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-schedule]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-schedule]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-seal]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-seal]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-stm]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-stm]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.cipher]]
