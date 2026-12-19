@@ -17,8 +17,19 @@ Shared state without locks, actors that talk across machines, and calls that sur
 <img alt="license" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg">
 </p>
 
-Named for Alonzo Church, whose lambda calculus is where composing small functions into large ones began. The crates follow that idea, as Haskell
-does: values that describe what should happen, combined with a few operators, with the effects at the edge.
+Named after Alonzo Church, who discovered the lambda calculus, where building large functions out of small ones began. The crates follow that idea, as Haskell does: values describe what should happen, a few operators combine them, and effects live at the edge.
+
+Known for:
+
+- Lambda calculus
+- Simply typed lambda calculus
+- Church encoding
+- Church's theorem
+- Church–Kleene ordinal
+- Church–Turing thesis
+- Frege–Church ontology
+- Church–Rosser theorem
+- Intensional logic
 
 ## The crates
 
