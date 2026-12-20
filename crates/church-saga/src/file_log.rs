@@ -327,7 +327,8 @@ impl FileSagaLog {
             torn,
             events,
         } = replay(&bytes);
-        if whole < bytes.len() && !torn {
+        let unreadable_tail = whole < bytes.len();
+        if unreadable_tail && !torn {
             // damage: what is cut is kept beside the file, so that a person can still read it
             let mut aside = path.clone().into_os_string();
             aside.push(format!(
@@ -344,7 +345,7 @@ impl FileSagaLog {
             #[cfg(unix)]
             sync_parent(&path)?;
         }
-        if whole < bytes.len() {
+        if unreadable_tail {
             // a torn or damaged end is cut off, or what is written next would hide behind it. Through a handle of its own: on Windows a file opened to append
             // to has no right to be shortened.
             let repair = OpenOptions::new().write(true).open(&path)?;
@@ -374,7 +375,7 @@ impl FileSagaLog {
             }),
             sync,
             read_only: false,
-            unreadable_tail: whole < bytes.len(),
+            unreadable_tail,
         })
     }
 }

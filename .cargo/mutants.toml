@@ -1,6 +1,7 @@
 # cargo-mutants: the nightly Security workflow runs it on the crates where a surviving mutant is a safeguard nobody tests (church-seal, church-stm, church-clock, church-schedule, church-saga).
 # A mutant that survives is a missing test or an equivalent change: fix the test, or say here why it is equivalent.
-exclude_globs = ["**/tests/**", "**/tests.rs", "**/benches/**", "**/examples/**"]
+# Kani-only proofs in src are not compiled by the ordinary Rust test runner.
+exclude_globs = ["**/tests/**", "**/tests.rs", "**/benches/**", "**/examples/**", "**/src/kani_*.rs"]
 # fmt/Debug output and the like say nothing about behaviour
 # equivalent mutants, checked by hand: the result cannot differ
 exclude_re = [
@@ -51,9 +52,8 @@ exclude_re = [
   "replace \\+= with \\*= in GroupLink::crashed",
   # `p > 0` or `p >= 0`: with p of 0 the draw is never below 0, so the answer is the same
   "replace > with >= in Rng::percent",
-  # as for DurableMap: an error from File::open that is not NotFound still fails at the create that follows; a cut to the length the file has is a no-op
+  # as for DurableMap: an error from File::open that is not NotFound still fails at the create that follows
   "replace match guard e.kind\\(\\) == std::io::ErrorKind::NotFound with true in FileSagaLog::open",
-  "replace < with <= in FileSagaLog::open",
   # church-stm. What follows changes how fast a transaction gets through, or is checked a level down; no result of a transaction can differ.
   # (TOML literal strings: a backslash is a backslash)
   # the backoff between lost attempts: how long a transaction spins before it runs again

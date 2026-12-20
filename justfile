@@ -131,11 +131,12 @@ loom:
 # Bounded checks (Kani 0.68.0): cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup
 kani:
     @if (which cargo-kani | is-empty) { error make {msg: "Install Kani: cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup"} }
-    cargo kani -p church-actor --tests -Z unstable-options --harness-timeout 120s --output-format terse
-    cargo kani -p church-clock --tests -Z unstable-options --harness-timeout 120s --output-format terse
-    cargo kani -p church-schedule --tests -Z unstable-options --harness-timeout 120s --output-format terse
-    cargo kani -p church-saga --tests -Z unstable-options --harness-timeout 120s --output-format terse
-    cargo kani -p church-seal --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    # Select local manifests: legacy registry crates make bare package names ambiguous.
+    cargo kani --manifest-path crates/church-actor/Cargo.toml --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani --manifest-path crates/church-clock/Cargo.toml --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani --manifest-path crates/church-schedule/Cargo.toml --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani --manifest-path crates/church-saga/Cargo.toml --tests -Z unstable-options --harness-timeout 120s --output-format terse
+    cargo kani --manifest-path crates/church-seal/Cargo.toml --tests -Z unstable-options --harness-timeout 120s --output-format terse
 
 # Fuzz one target (e.g. just fuzz parse 60); needs nightly + cargo-fuzz
 fuzz target secs="60":

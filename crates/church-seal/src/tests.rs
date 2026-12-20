@@ -5,6 +5,16 @@ use super::*;
 mod bounds;
 mod persistence;
 
+#[test]
+fn hello_accepts_only_the_two_wire_lengths() {
+    for expected in [2_346, 3_434] {
+        assert!(hello_has_length(&vec![0; expected]));
+        assert!(!hello_has_length(&vec![0; expected - 1]));
+        assert!(!hello_has_length(&vec![0; expected + 1]));
+    }
+    assert!(!hello_has_length(&[]));
+}
+
 fn channel(name: &str) -> Channel {
     Channel::new(name, Identity::generate())
 }

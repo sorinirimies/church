@@ -653,11 +653,18 @@ fn a_file_log_ignores_a_torn_end_and_stops_at_damage_and_refuses_what_cannot_be_
     .expect("written");
     drop(log);
     let whole = std::fs::read(&file.0).expect("read");
+    assert!(
+        !FileSagaLog::open(&file.0, false)
+            .expect("clean reopen")
+            .has_unreadable_tail()
+    );
     // a torn end
     let mut torn = whole.clone();
     torn.extend_from_slice(&[40, 0, 0, 0, 1, 2]);
     std::fs::write(&file.0, &torn).expect("written");
     let log = FileSagaLog::open(&file.0, false).expect("opened");
+    assert!(log.has_unreadable_tail());
+    assert_eq!(std::fs::read(&file.0).expect("repaired log"), whole);
     assert_eq!(log.read("r").expect("read").len(), 3);
     assert!(log.read("someone else").expect("read").is_empty());
     drop(log);
