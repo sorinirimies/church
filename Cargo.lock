@@ -568,11 +568,11 @@ dependencies = [
 
 [[package]]
 name = "church-actor"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
- "church-schedule 0.14.1",
- "church-seal 0.14.1",
- "church-stm 0.14.1",
+ "church-schedule 0.14.2",
+ "church-seal 0.14.2",
+ "church-stm 0.14.2",
  "criterion",
  "hmac",
  "proptest",
@@ -590,34 +590,34 @@ checksum = "7c66dcfd4fe6f24f0a7d0abb114ede86bedf8381b47b2955230317c58db2827c"
 
 [[package]]
 name = "church-clock"
-version = "0.14.1"
+version = "0.14.2"
 
 [[package]]
 name = "church-integration"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "church-actor 0.13.0",
- "church-actor 0.14.1",
- "church-clock 0.14.1",
+ "church-actor 0.14.2",
+ "church-clock 0.14.2",
  "church-resilience",
  "church-saga",
- "church-schedule 0.14.1",
+ "church-schedule 0.14.2",
  "church-seal 0.13.0",
- "church-seal 0.14.1",
+ "church-seal 0.14.2",
  "church-sim",
- "church-stm 0.14.1",
+ "church-stm 0.14.2",
  "stem-mqtt-broker",
  "tokio",
 ]
 
 [[package]]
 name = "church-resilience"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "async-lock",
- "church-clock 0.14.1",
- "church-schedule 0.14.1",
- "church-stm 0.14.1",
+ "church-clock 0.14.2",
+ "church-schedule 0.14.2",
+ "church-stm 0.14.2",
  "criterion",
  "futures-core",
  "futures-util",
@@ -636,9 +636,9 @@ dependencies = [
 
 [[package]]
 name = "church-saga"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
- "church-schedule 0.14.1",
+ "church-schedule 0.14.2",
  "miniz_oxide",
  "tokio",
 ]
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "church-schedule"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -682,10 +682,10 @@ dependencies = [
 
 [[package]]
 name = "church-seal"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "chacha20poly1305",
- "church-clock 0.14.1",
+ "church-clock 0.14.2",
  "criterion",
  "hkdf",
  "hmac",
@@ -699,10 +699,10 @@ dependencies = [
 
 [[package]]
 name = "church-sim"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
- "church-actor 0.14.1",
- "church-schedule 0.14.1",
+ "church-actor 0.14.2",
+ "church-schedule 0.14.2",
  "proptest",
 ]
 
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "church-stm"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "async-stm",
  "criterion",

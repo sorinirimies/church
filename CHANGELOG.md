@@ -4,6 +4,22 @@ All notable changes to this project are documented here. It is generated from
 [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org) — do not edit it by hand.
 
+## [0.14.2](https://github.com/sorinirimies/church/compare/v0.14.1...v0.14.2) — 2026-12-20
+
+### 🐛 Bug fixes
+
+- **ci:** Restore Kani and nightly mutation checks ([`6469325`](https://github.com/sorinirimies/church/commit/6469325e466d50e98936ee422b2713ead76ab84d))
+
+### 📚 Documentation
+
+- Expand README intro with Church's known-for list ([`253af40`](https://github.com/sorinirimies/church/commit/253af402b12194e09cece9c160f257a11043fddc))
+- Remove compatibility sections from README ([`6c51c23`](https://github.com/sorinirimies/church/commit/6c51c23ce89520cfc75a89272f39831c793c0190))
+
+### 🧪 Tests
+
+- Silence kani-only unused warnings ([`a1b6018`](https://github.com/sorinirimies/church/commit/a1b6018bbaec84575c6687fd2f9f876399f6809e))
+- **integration:** Mixed 0.13/0.14 seal channels and sealed asks across versions; docs: release notes renamed to 0.14.0 ([`1c80cf4`](https://github.com/sorinirimies/church/commit/1c80cf4d51a080c0b12a195af9952bb0d981623a))
+
 ## [0.14.1](https://github.com/sorinirimies/church/compare/v0.14.0...v0.14.1) — 2026-12-18
 
 ### ⚡ Performance
