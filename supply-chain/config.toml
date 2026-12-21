@@ -123,7 +123,7 @@ version = "2.3.0"
 criteria = "safe-to-run"
 
 [[exemptions.async-io]]
-version = "2.6.0"
+version = "2.7.0"
 criteria = "safe-to-run"
 
 [[exemptions.async-lock]]
@@ -175,7 +175,7 @@ version = "2.13.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.block-buffer]]
-version = "0.12.2"
+version = "0.12.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.blocking]]
@@ -195,7 +195,7 @@ version = "1.12.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
-version = "1.14.0"
+version = "1.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.cfg-if]]
@@ -211,27 +211,47 @@ version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-actor]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-actor]]
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.church-clock]]
+version = "0.13.0"
+criteria = "safe-to-run"
+
 [[exemptions.church-resilience]]
-version = "0.14.0"
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-saga]]
-version = "0.14.0"
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-schedule]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-schedule]]
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-seal]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-seal]]
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.church-stm]]
-version = "0.14.0"
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.church-stm]]
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cipher]]
@@ -500,7 +520,7 @@ version = "1.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.libc]]
-version = "0.2.191"
+version = "0.2.192"
 criteria = "safe-to-deploy"
 
 [[exemptions.linux-raw-sys]]
@@ -513,7 +533,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.lock_api]]
 version = "0.4.14"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.log]]
 version = "0.4.35"
@@ -577,11 +597,11 @@ criteria = "safe-to-run"
 
 [[exemptions.parking_lot]]
 version = "0.12.5"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.parking_lot_core]]
 version = "0.9.12"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.pin-project-lite]]
 version = "0.2.19"
@@ -645,7 +665,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.redox_syscall]]
 version = "0.5.18"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.regex]]
 version = "1.13.2"
@@ -705,7 +725,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.scopeguard]]
 version = "1.2.0"
-criteria = "safe-to-deploy"
+criteria = "safe-to-run"
 
 [[exemptions.scroll]]
 version = "0.12.0"
@@ -764,7 +784,7 @@ version = "0.4.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.smallvec]]
-version = "1.16.6"
+version = "1.16.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.smawk]]
@@ -868,7 +888,7 @@ version = "0.8.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
-version = "1.54.2"
+version = "1.55.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
@@ -1001,7 +1021,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-link]]
 version = "0.101.0"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.windows-result]]
 version = "0.4.1"
