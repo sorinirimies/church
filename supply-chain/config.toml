@@ -388,7 +388,7 @@ version = "1.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.fs-err]]
-version = "3.3.2"
+version = "3.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures-lite]]
@@ -860,11 +860,11 @@ version = "0.16.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror]]
-version = "2.0.21"
+version = "2.0.23"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror-impl]]
-version = "2.0.21"
+version = "2.0.23"
 criteria = "safe-to-deploy"
 
 [[exemptions.thread_local]]
