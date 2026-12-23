@@ -10,6 +10,8 @@ Shared state without locks, actors that talk across machines, and calls that sur
 <a href="https://github.com/sorinirimies/church/actions/workflows/security.yml"><img alt="Security" src="https://github.com/sorinirimies/church/actions/workflows/security.yml/badge.svg"></a>
 <a href="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml"><img alt="Fuzz" src="https://github.com/sorinirimies/church/actions/workflows/fuzz.yml/badge.svg"></a>
 <a href="https://github.com/sorinirimies/church/actions/workflows/kani.yml"><img alt="Kani" src="https://github.com/sorinirimies/church/actions/workflows/kani.yml/badge.svg"></a>
+<a href="https://github.com/sorinirimies/church/actions/workflows/shuttle.yml"><img alt="Shuttle" src="https://github.com/sorinirimies/church/actions/workflows/shuttle.yml/badge.svg"></a>
+<a href="https://github.com/sorinirimies/church/actions/workflows/verus.yml"><img alt="Verus" src="https://github.com/sorinirimies/church/actions/workflows/verus.yml/badge.svg"></a>
 <a href="https://crates.io/crates/church-stm"><img alt="crates.io" src="https://img.shields.io/crates/v/church-stm.svg"></a>
 <a href="https://docs.rs/church-stm"><img alt="docs.rs" src="https://img.shields.io/docsrs/church-stm"></a>
 <a href="https://crates.io/users/sorinirimies"><img alt="downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsorinirimies%2Fchurch%2Fbadges%2Fdownloads.json"></a>
@@ -259,7 +261,7 @@ benchmarks: [stm](crates/church-stm), [actor](crates/church-actor), [resilience]
 |---|---|
 | **Tests** | Unit, integration and doc tests in every crate; the examples in the crate READMEs are doc tests. Time is a hand-moved clock or paused tokio time: no test sleeps to make time pass |
 | **Coverage** | About **95.5 % of lines**; the gate fails below 95 % |
-| **Interleavings** | [loom](https://github.com/tokio-rs/loom) explores every ordering of the small cases of the STM core; a stress suite, a model-based property test and a fuzz target cover the rest |
+| **Interleavings** | [loom](https://github.com/tokio-rs/loom) explores bounded interleavings of small STM cases. [Shuttle](https://github.com/awslabs/shuttle) samples schedules of the STM synchronization backend: atomic paired commits, retry/wakeup and fast-path contention. Shuttle uses sequentially consistent atomics and a simplified gate, so does not cover weak-memory behavior or every production schedule |
 | **Together** | `church-integration` (not published) uses the crates as a program would: a checkout saga over actors on three nodes behind retry, time limit and a breaker per service, through a network that loses frames; a sealed fleet through a real MQTT broker while an eavesdropper subscribed to everything reads nothing; `church-seal` over real UDP sockets (a moved peer, forged-source reflection, a restart); eight actors moving money in one `TMap` while an auditor never sees it half moved; a durable saga whose steps are remote asks, cut off at every event and finished by the next life; a circuit breaker and a monitor agreeing on one clock that a node is gone; a hello flood on real UDP that cannot lock a real peer out; the simulation and a real `Node` doing the same thing to the millisecond; a registry and a saga log after a power cut. The gate fails when a published crate is in no integration test |
 | **Fuzzing** | four targets, run nightly: STM transaction scripts, `church-seal` fed arbitrary and altered frames, the actor wire decoder, and the resilience TOML configuration |
 | **Mutation testing** | `cargo mutants` runs nightly on `church-seal` and `church-stm`, and on every new module before it ships: a mutant that survives is a missing test, or an equivalent change written down with its reason |
@@ -294,7 +296,9 @@ What maps to what, and where Rust does it differently: [`docs/haskell-map.md`](d
 just                  # list tasks
 just check-all        # the quality gate: fmt, clippy, tests, docs, versions, script tests
 just coverage-check   # isolated line coverage, fails below 95 % (also enforced in Linux CI)
-just loom             # the STM core under every interleaving
+just loom             # bounded STM interleavings
+just shuttle          # sampled STM schedules
+just verus            # actor window helper proof; pinned tool required (checks/verus/README.md)
 just kani             # bounded checks, optional; Kani 0.68.0 (see docs/roadmap.md)
 just features         # every feature on its own
 just test-redis       # the Redis store against a server in Docker

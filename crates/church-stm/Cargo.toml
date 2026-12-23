@@ -58,6 +58,9 @@ harness = false
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle = { workspace = true }
+
 [package.metadata.docs.rs]
 all-features = true
 

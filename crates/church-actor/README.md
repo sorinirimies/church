@@ -154,6 +154,7 @@ What it does not give is said in [its README](../church-seal).
 - `MqttTransport` runs against `stem-mqtt-broker` started in the test process, a broker restart included.
 - A node that dies with messages undelivered sends them in its next life (two runtimes, one journal file).
 - `just kani` checks the frame decoder on inputs up to 32 bytes, CRC32C against a bit-at-a-time reference up to 8 bytes and single-bit changes up to 2 bytes, and journal replay for a partial 1–3-byte length header. These bounds do not cover the full parsers, delivery protocol or storage; see the [verification roadmap](../../docs/roadmap.md#verification).
+- `just verus` verifies the actual receiver-window helper body under the assumption `floor < u64::MAX`; it does not prove that callers satisfy this assumption or verify the actor protocol. Setup and exact properties: [Verus checks](../../checks/verus/README.md).
 
 **Scale, as far as it is tested:** 10 000 actors in one process; 2 000 nodes in one process sending to a hub and to each other with nothing lost, in about 3 s. That is
 an in-memory network. Over real TCP: 100 nodes, each with its own connection to an MQTT broker, reach a hub with nothing lost or doubled. Thousands of nodes on

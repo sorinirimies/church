@@ -62,7 +62,7 @@ assert_eq!(next, 99);
 waker back from every variable it read. **Containers:** `TQueue` is two persistent lists (push and pop are constant time, nothing is copied, pushers do not conflict with poppers while the front has items).
 `TMap` has one variable per key: reading or changing a key's value touches that key only. Which keys exist is kept in buckets (64 to start with, and the table doubles when a bucket fills up and the map holds more than two keys per bucket, so adding a key stays
 cheap however big the map gets); adding or removing a key copies its bucket's list of keys, not the values. Both are checked against `VecDeque` and `HashMap` by property tests.
-**Checked** with stress tests, a model-based property test, a fuzz target and loom (exhaustive interleavings). `unsafe` is forbidden.
+**Checked** with stress tests, a model-based property test, a fuzz target, bounded loom interleavings and sampled Shuttle schedules (`just shuttle`). Shuttle instruments the STM synchronization seam, but uses sequentially consistent atomics and a simplified gate; it does not cover weak memory or every production schedule. `unsafe` is forbidden.
 
 ## Waiting with a limit, and seeing the cost
 

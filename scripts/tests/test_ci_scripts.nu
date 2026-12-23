@@ -8,6 +8,8 @@ use ../ci/deps_update.nu [present commit_message series lock_versions downgrades
 use ../ci/publish_crate.nu [already_published package_args]
 use ../ci/apt.nu [commands]
 use ../ci/extra_checks.nu [has_features semver_skip]
+use ../ci/shuttle.nu [shuttle_args shuttle_flags]
+use ../ci/verus_linux.nu [verified_archive SHA256]
 use ../ci/size_budget.nu [profile_problems budget_kb verdicts]
 use ../ci/lint_audit.nu [allows_in to_expect]
 use ../ci/gitea_release.nu [release_payload]
@@ -18,6 +20,20 @@ use ../ci/mutants.nu [passes mutants_args missed_count]
 use ../ci/no_std.nu [TARGETS NO_ATOMICS CRATES build_args]
 use ../ci/integration_coverage.nu [uncovered appearances]
 use ../project.nu [PUBLISH]
+
+def "test shuttle: retain flags and target only the instrumented integration test" [] {
+    assert equal (shuttle_flags "") "--cfg shuttle"
+    assert equal (shuttle_flags "-C opt-level=1") "-C opt-level=1 --cfg shuttle"
+    assert equal (shuttle_args) [test --locked -p church-stm --test shuttle]
+}
+
+def "test verus: refuse archives that do not match the pinned digest" [] {
+    let sample = 0x[61 62 63]
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert (verified_archive $sample $hash)
+    assert not (verified_archive 0x[61 62 64] $hash)
+    assert not (verified_archive $sample $SHA256)
+}
 
 def "test mutants: survivors and errors fail the night, timeouts do not" [] {
     assert (passes 0 0)

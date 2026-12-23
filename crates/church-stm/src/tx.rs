@@ -13,19 +13,23 @@ use core::any::Any;
 use core::task::Waker;
 use smallvec::SmallVec;
 
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 #[cfg(loom)]
 loom::lazy_static! {
+    static ref CLOCK: AtomicU64 = AtomicU64::new(0);
+}
+#[cfg(shuttle)]
+shuttle::lazy_static! {
     static ref CLOCK: AtomicU64 = AtomicU64::new(0);
 }
 
 /// How many counters the commits in flight are spread over. With many threads one shared counter is a cache line that every write commit must own in turn, which
 /// makes commits to different variables wait for each other: each thread counts on a counter of its own (several threads may share one), and the rare transaction that
 /// has to know that no commit is in flight adds them up. Loom and chips without threads have one.
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 const STRIPES: usize = 64;
-#[cfg(not(all(not(loom), feature = "std")))]
+#[cfg(not(all(not(any(loom, shuttle)), feature = "std")))]
 const STRIPES: usize = 1;
 
 /// A counter alone on its cache line (128 bytes covers the adjacent-line prefetch of x86 and the lines of Apple chips).
@@ -43,7 +47,7 @@ struct Gate {
 }
 
 impl Gate {
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     const fn new() -> Self {
         Self {
             alone: AtomicU64::new(0),
@@ -51,7 +55,7 @@ impl Gate {
         }
     }
 
-    #[cfg(loom)]
+    #[cfg(any(loom, shuttle))]
     fn new() -> Self {
         Self {
             alone: AtomicU64::new(0),
@@ -64,15 +68,19 @@ impl Gate {
     }
 }
 
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 static GATE: Gate = Gate::new();
 #[cfg(loom)]
 loom::lazy_static! {
     static ref GATE: Gate = Gate::new();
 }
+#[cfg(shuttle)]
+shuttle::lazy_static! {
+    static ref GATE: Gate = Gate::new();
+}
 
 /// The stripe of the calling thread: threads are dealt the stripes in turn the first time they commit.
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 fn my_stripe() -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::thread_local! {
@@ -80,7 +88,7 @@ fn my_stripe() -> usize {
     }
     MINE.with(|m| *m)
 }
-#[cfg(not(all(not(loom), feature = "std")))]
+#[cfg(not(all(not(any(loom, shuttle)), feature = "std")))]
 fn my_stripe() -> usize {
     0
 }
@@ -168,8 +176,8 @@ pub(crate) fn commit_one(
             Err(Locked::Busy) if spins < SPINS => {
                 spins += 1;
                 core::hint::spin_loop();
-                #[cfg(loom)]
-                loom::thread::yield_now();
+                #[cfg(any(loom, shuttle))]
+                crate::sync::pause();
             }
             other => return other,
         }
@@ -242,11 +250,14 @@ where
 }
 
 /// How many times a commit tries a lock another commit holds before it gives up and runs again.
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 const SPINS: u32 = 64;
 /// Under loom a spin is a wasted interleaving to explore.
 #[cfg(loom)]
 const SPINS: u32 = 0;
+/// Shuttle explores sampled schedules; one spin also keeps the retry path exercised.
+#[cfg(shuttle)]
+const SPINS: u32 = 1;
 
 /// Why a transaction attempt stopped without a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,7 +623,7 @@ impl Tx {
     }
 }
 
-#[cfg(all(test, not(loom), feature = "std"))]
+#[cfg(all(test, not(any(loom, shuttle)), feature = "std"))]
 mod gate_tests {
     use super::*;
     use std::sync::Mutex as StdMutex;

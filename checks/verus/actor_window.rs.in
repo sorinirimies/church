@@ -1,0 +1,16 @@
+// The body below is inserted verbatim from church-actor/src/delivery.rs by
+// scripts/ci/verus.nu. Only this helper is verified, not its callers.
+use vstd::prelude::*;
+
+verus! {
+fn window_has_room(floor: u64, seq: u64, stored: usize, window: usize) -> (room: bool)
+    requires floor < u64::MAX,
+    ensures
+        room == (seq == floor + 1 || stored < window),
+        seq == floor + 1 ==> room,
+        stored >= window ==> (room == (seq == floor + 1)),
+{
+/* PRODUCTION_BODY */
+}
+}
+fn main() {}

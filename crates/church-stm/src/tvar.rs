@@ -7,10 +7,14 @@ use core::any::Any;
 use core::fmt;
 use core::task::Waker;
 
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(loom)]
 loom::lazy_static! {
+    static ref NEXT_ID: AtomicU64 = AtomicU64::new(1);
+}
+#[cfg(shuttle)]
+shuttle::lazy_static! {
     static ref NEXT_ID: AtomicU64 = AtomicU64::new(1);
 }
 

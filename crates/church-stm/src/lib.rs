@@ -62,10 +62,10 @@ mod tx;
 pub use chan::{TChan, TReceiver};
 pub use containers::{TArray, TBQueue, TMVar, TMap, TQueue, TSet};
 pub use helpers::{Counter, Gauge, RateWindow, Semaphore, StateMachine};
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 pub use run::atomically_timeout_blocking;
 pub use run::{atomically, atomically_now, atomically_timeout, atomically_try};
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 pub use run::{atomically_blocking, atomically_try_blocking};
 pub use site::{Site, SiteStats};
 pub use tvar::TVar;

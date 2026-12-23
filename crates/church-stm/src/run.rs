@@ -7,18 +7,20 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 use core::pin::pin;
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 use core::task::Waker;
 use core::task::{Context, Poll};
 #[cfg(loom)]
 use loom::thread::{self, Thread};
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(shuttle)]
+use shuttle::thread::{self, Thread};
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 use std::task::Wake;
-#[cfg(loom)]
+#[cfg(any(loom, shuttle))]
 use std::task::Wake;
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 use std::thread::{self, Thread};
 
 /// After this many conflicts in a row, give the executor a turn instead of spinning.
@@ -26,10 +28,10 @@ const CONFLICTS_BEFORE_YIELD: u32 = 64;
 
 /// After this many lost attempts a transaction asks to run its next attempt alone, with no commit beside it. Without this a long read under a steady
 /// stream of writes never ends: every write makes something it has read too new. High enough that ordinary contention never gets here.
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 const STARVED_AFTER: u32 = 24;
 /// Under loom, at once: so that the model explores running alone against every interleaving of the others.
-#[cfg(loom)]
+#[cfg(any(loom, shuttle))]
 const STARVED_AFTER: u32 = 1;
 
 pub(crate) struct Run<F, T> {
@@ -120,8 +122,8 @@ where
                     this.count(Counters::conflict);
                     conflicts += 1;
                     this.lost += 1;
-                    #[cfg(loom)]
-                    loom::thread::yield_now();
+                    #[cfg(any(loom, shuttle))]
+                    crate::sync::pause();
                 }
                 Err(abort) if abort.0 == Kind::Retry => {
                     // nothing was read, so nothing can ever change to wake it: say so now instead of sleeping forever (Arrow's `BlockedIndefinitely`)
@@ -137,8 +139,8 @@ where
                         return Poll::Pending;
                     }
                     // something it read has changed already: run again now
-                    #[cfg(loom)]
-                    loom::thread::yield_now();
+                    #[cfg(any(loom, shuttle))]
+                    crate::sync::pause();
                 }
                 Err(_) => {
                     this.count(Counters::conflict);
@@ -148,11 +150,11 @@ where
             }
             drop(alone);
             // the other transaction that caused the conflict needs the processor to finish: give it up (and tell loom that this loop makes no progress alone)
-            #[cfg(loom)]
-            loom::thread::yield_now();
+            #[cfg(any(loom, shuttle))]
+            crate::sync::pause();
             // a conflict means another transaction is committing over the same variables: backing off a little (growing with each repeat) lets it
             // finish instead of everyone running again at once
-            #[cfg(not(loom))]
+            #[cfg(not(any(loom, shuttle)))]
             if conflicts > 0 {
                 for _ in 0..(1u32 << conflicts.min(8)) {
                     core::hint::spin_loop();
@@ -226,10 +228,10 @@ where
     }
 }
 
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 struct ThreadWaker(Thread);
 
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
         self.0.unpark();
@@ -237,7 +239,7 @@ impl Wake for ThreadWaker {
 }
 
 /// Run a future to its end on this thread, parked while it waits.
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
@@ -258,7 +260,7 @@ pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
 /// let n = atomically_blocking(|tx| tx.modify(&counter, |n| n + 1));
 /// assert_eq!(n, 1);
 /// ```
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 pub fn atomically_blocking<T, F>(f: F) -> T
 where
     F: FnMut(&mut Tx) -> Stm<T>,
@@ -283,7 +285,7 @@ where
 /// assert_eq!(result, Err("overdrawn"));
 /// assert_eq!(balance.read_atomic(), 10, "the write was undone");
 /// ```
-#[cfg(any(loom, feature = "std"))]
+#[cfg(any(loom, shuttle, feature = "std"))]
 pub fn atomically_try_blocking<T, E, F>(f: F) -> Result<T, E>
 where
     F: FnMut(&mut Tx) -> Stm<Result<T, E>>,
@@ -329,7 +331,7 @@ where
 /// });
 /// assert_eq!(got, None);
 /// ```
-#[cfg(all(not(loom), feature = "std"))]
+#[cfg(all(not(any(loom, shuttle)), feature = "std"))]
 pub fn atomically_timeout_blocking<T, F>(limit: core::time::Duration, f: F) -> Option<T>
 where
     F: FnMut(&mut Tx) -> Stm<T>,

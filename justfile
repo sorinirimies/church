@@ -128,6 +128,14 @@ semver:
 loom:
     with-env { RUSTFLAGS: "--cfg loom", LOOM_MAX_PREEMPTIONS: "2" } { cargo test -p church-stm --release --test loom }
 
+# Sample concurrent STM interleavings with Shuttle
+shuttle:
+    nu scripts/ci/shuttle.nu
+
+# Verify actor window arithmetic with the pinned Verus tool (see checks/verus/README.md)
+verus:
+    nu scripts/ci/verus.nu
+
 # Bounded checks (Kani 0.68.0): cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup
 kani:
     @if (which cargo-kani | is-empty) { error make {msg: "Install Kani: cargo install --locked --version 0.68.0 kani-verifier; cargo kani setup"} }

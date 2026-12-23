@@ -1,0 +1,23 @@
+name: Verus
+
+on:
+  pull_request:
+  push:
+    branches: [main, master, develop]
+  workflow_dispatch:
+
+jobs:
+  verus:
+    name: actor window proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Verify actor window
+        run: nu scripts/ci/verus_linux.nu
