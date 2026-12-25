@@ -832,7 +832,7 @@ version = "1.4.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.siphasher]]
-version = "1.0.5"
+version = "1.0.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.slab]]
