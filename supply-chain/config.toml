@@ -203,7 +203,7 @@ version = "1.12.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
-version = "1.15.0"
+version = "1.16.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.cfg-if]]
@@ -664,7 +664,7 @@ version = "3.5.0"
 criteria = "safe-to-run"
 
 [[exemptions.proc-macro2]]
-version = "1.0.107"
+version = "1.0.109"
 criteria = "safe-to-deploy"
 
 [[exemptions.proptest]]
