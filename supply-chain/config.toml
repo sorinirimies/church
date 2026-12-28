@@ -663,7 +663,7 @@ version = "3.5.0"
 criteria = "safe-to-run"
 
 [[exemptions.proc-macro2]]
-version = "1.0.112"
+version = "1.0.113"
 criteria = "safe-to-deploy"
 
 [[exemptions.proptest]]
@@ -887,7 +887,7 @@ version = "2.0.119"
 criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
-version = "3.0.10"
+version = "3.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.sync_wrapper]]
@@ -915,11 +915,11 @@ version = "0.16.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror]]
-version = "2.0.24"
+version = "2.0.27"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror-impl]]
-version = "2.0.24"
+version = "2.0.27"
 criteria = "safe-to-deploy"
 
 [[exemptions.thread_local]]
@@ -943,7 +943,7 @@ version = "0.8.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
-version = "1.55.0"
+version = "1.55.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
