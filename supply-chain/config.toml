@@ -67,7 +67,7 @@ version = "3.0.12"
 criteria = "safe-to-run"
 
 [[exemptions.anyhow]]
-version = "1.0.105"
+version = "1.0.106"
 criteria = "safe-to-deploy"
 
 [[exemptions.arc-swap]]
@@ -155,7 +155,7 @@ version = "4.8.0"
 criteria = "safe-to-run"
 
 [[exemptions.async-trait]]
-version = "0.1.95"
+version = "0.1.96"
 criteria = "safe-to-deploy"
 
 [[exemptions.autocfg]]
@@ -755,7 +755,7 @@ version = "0.3.1"
 criteria = "safe-to-run"
 
 [[exemptions.ryu]]
-version = "1.0.23"
+version = "1.0.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.scoped-tls]]
@@ -839,7 +839,7 @@ version = "0.4.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.smallvec]]
-version = "1.16.7"
+version = "1.16.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.smawk]]
@@ -887,7 +887,7 @@ version = "2.0.119"
 criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
-version = "3.0.14"
+version = "3.0.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.sync_wrapper]]
@@ -915,11 +915,11 @@ version = "0.16.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror]]
-version = "2.0.28"
+version = "2.0.30"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror-impl]]
-version = "2.0.28"
+version = "2.0.30"
 criteria = "safe-to-deploy"
 
 [[exemptions.thread_local]]
